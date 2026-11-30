@@ -432,3 +432,37 @@ TEST(IndexIvfPqTest, block_cache_get_ids_returns_8byte_aligned_pointers) {
     verify_lists(lists);
   }
 }
+
+TEST(IndexIvfPqTest, block_cache_get_ids_rejects_mismatched_layout) {
+  constexpr size_t kCodeSize = 2;
+  constexpr size_t kOneEntrySize = kCodeSize + sizeof(faiss::idx_t);
+  std::string payload(64, '\0');
+  tenann::DefaultIndexCache cache(1024 * 1024);
+  auto reader = std::make_shared<ConcurrentIndexFileReader>(payload);
+
+  // Mismatched one_entry_size (e.g. raw byte payload without trailing idx_t).
+  {
+    faiss::BlockCacheInvertedLists lists(1, kCodeSize, "bad-entry-size", &cache);
+    lists.file_reader = reader;
+    lists.totsize = payload.size();
+    lists.one_entry_size = kCodeSize;
+    lists.lists[0].offset = 0;
+    lists.lists[0].size = 3;
+    lists.lists[0].capacity = 3;
+    lists.cache_keys[0] = "bad-entry-size-0";
+    EXPECT_ANY_THROW(lists.get_ids(0));
+  }
+
+  // Mismatched capacity != size.
+  {
+    faiss::BlockCacheInvertedLists lists(1, kCodeSize, "bad-capacity", &cache);
+    lists.file_reader = reader;
+    lists.totsize = payload.size();
+    lists.one_entry_size = kOneEntrySize;
+    lists.lists[0].offset = 0;
+    lists.lists[0].size = 3;
+    lists.lists[0].capacity = 0;
+    lists.cache_keys[0] = "bad-capacity-0";
+    EXPECT_ANY_THROW(lists.get_ids(0));
+  }
+}

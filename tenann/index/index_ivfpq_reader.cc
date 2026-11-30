@@ -390,9 +390,12 @@ const uint8_t* BlockCacheInvertedLists::get_codes(size_t list_no) const {
 }
 
 const idx_t* BlockCacheInvertedLists::get_ids(size_t list_no) const {
+  T_CHECK(list_no < nlist);
   if (lists[list_no].offset == INVALID_OFFSET || lists[list_no].size == 0) {
     return nullptr;
   }
+  T_CHECK_EQ(one_entry_size, code_size + sizeof(idx_t));
+  T_CHECK_EQ(lists[list_no].capacity, lists[list_no].size);
 
   const uint8_t* codes_ptr = get_ptr(list_no);
   const size_t codes_offset = file_reader ? 0 : offset_difference[list_no];
