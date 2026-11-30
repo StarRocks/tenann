@@ -138,12 +138,12 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
     if (stageable && l2norm_only && index_hnsw->own_fields) {
       normalize_rows_ = transform != nullptr;
       graph_on_codes_ = dynamic_cast<const faiss::IndexScalarQuantizer*>(storage) != nullptr;
-      const bool unit_range =
+      const bool normalized =
           normalize_rows_ || (common_params_.metric_type == MetricType::kCosineSimilarity &&
                               common_params_.is_vector_normed);
       auto build_storage = std::make_unique<HnswBuildStorage>(
           common_params_.dim, faiss_metric, memory_accountant_,
-          index_writer_options_.hnsw_int8_build && !graph_on_codes_, unit_range);
+          index_writer_options_.hnsw_int8_build && !graph_on_codes_, normalized);
       if (flat) {
         delete index_hnsw->storage;
       } else {
