@@ -63,7 +63,7 @@ const float* AnnSearcher::PrepareCosineQuery(const float* query, size_t dim,
 
 float AnnSearcher::PrepareCosineRange(float range, MetricType physical_metric) const {
   if (NeedsL2ToCosine(static_cast<MetricType>(common_params_.metric_type), physical_metric)) {
-    return CosineSimilarityThresholdToL2Distance(range);
+    return CosineSimilarityThresholdToL2Distance(range) + cosine_l2_error_;
   }
   ValidateCosineSimilarityThreshold(range);
   return range;
@@ -79,7 +79,7 @@ void AnnSearcher::FinalizeScores(const int64_t* ids, float* scores, size_t n,
       continue;
     }
     if (NeedsL2ToCosine(static_cast<MetricType>(common_params_.metric_type), physical_metric)) {
-      scores[i] = 1.0f - scores[i] * 0.5f;
+      scores[i] = 1.0f - (scores[i] - cosine_l2_error_) * 0.5f;
     }
     scores[i] = std::clamp(scores[i], -1.0f, 1.0f);
   }

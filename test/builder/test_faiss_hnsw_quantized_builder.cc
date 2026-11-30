@@ -992,6 +992,59 @@ TEST(FaissHnswCosineScoreTest, SelfQueryNeverExceedsOne) {
   }
 }
 
+// An L2-backed cosine index over SQ reads its score off the L2 distance to a reconstruction, which
+// is longer than its row by the quantization error on average, so 1 - d^2/2 sits about E|e|^2 / 2
+// below the cosine on every row and a threshold drops rows it should keep. The searcher adds that
+// expectation back. Averaged over every row (top-k with k = all rows, so no row is picked for its
+// score), what is left must be centred on 0.
+TEST(FaissHnswCosineScoreTest, L2BackedSqScoreIsUnbiased) {
+  for (auto q : {ScalarQuantizerType::kSQ8, ScalarQuantizerType::kSQ4}) {
+    auto f = BuildCosIndex(q, /*normed=*/true, "unbiased", /*cosine_backend=*/"l2");
+    // efSearch bounds how far the walk goes past its best results, so it must cover every row too.
+    f.searcher->SetSearchParamItem(FaissHnswSearchParams::efSearch_key, static_cast<int>(kNb));
+    std::vector<int64_t> ids(kNb);
+    std::vector<float> scores(kNb);
+    double sum = 0;
+    size_t n = 0;
+    for (uint32_t i = 0; i < kNq; ++i) {
+      const float* qptr = f.queries.data() + static_cast<size_t>(i) * kDim;
+      f.searcher->AnnSearch(ViewOf(qptr), kNb, ids.data(),
+                            reinterpret_cast<uint8_t*>(scores.data()));
+      for (uint32_t j = 0; j < kNb; ++j) {
+        if (ids[j] < 0) continue;
+        sum +=
+            scores[j] - ExactCosine(qptr, f.base.data() + static_cast<size_t>(ids[j]) * kDim, kDim);
+        ++n;
+      }
+    }
+    ASSERT_GT(n, static_cast<size_t>(kNq) * kNb * 9 / 10) << "quantizer=" << static_cast<int>(q);
+    EXPECT_NEAR(sum / n, 0.0, 1e-3) << "quantizer=" << static_cast<int>(q) << " rows=" << n;
+  }
+}
+
+// An SQ index that never got a row is written untrained, without trained ranges. It must still
+// load and find nothing.
+TEST(FaissHnswCosineScoreTest, EmptyL2BackedSqIndexLoads) {
+  for (auto q : {ScalarQuantizerType::kSQ8, ScalarQuantizerType::kSQ4}) {
+    SCOPED_TRACE(static_cast<int>(q));
+    auto meta = MakeHnswMeta(q, 0, 8, MetricType::kCosineSimilarity, false, "l2");
+    auto path = MakeIndexPath("empty_l2_sq");
+    std::make_unique<FaissHnswIndexBuilder>(meta)->EnableCustomRowId().Open(path).Flush().Close();
+    auto searcher = AnnSearcherFactory::CreateSearcherFromMeta(meta);
+    ASSERT_NO_THROW(searcher->ReadIndex(path));
+    auto query = RandomSignedVectors(1, kDim, /*seed=*/5);
+    int64_t id = 0;
+    float score = 0;
+    searcher->AnnSearch(ViewOf(query.data()), 1, &id, reinterpret_cast<uint8_t*>(&score));
+    EXPECT_EQ(id, -1);
+    std::vector<int64_t> ids;
+    std::vector<float> scores;
+    searcher->RangeSearch(ViewOf(query.data()), 0.5f, -1, AnnSearcher::ResultOrder::kDescending,
+                          &ids, &scores);
+    EXPECT_TRUE(ids.empty());
+  }
+}
+
 // Cosine is defined on directions, so scaling the query must not move the score. An index with a
 // normalizing pre-transform gets this for free; one built with is_vector_normed=true does not, and
 // relies on the searcher normalizing the query itself.
