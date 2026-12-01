@@ -25,6 +25,7 @@
 
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
+#include "faiss/IndexScalarQuantizer.h"
 #include "faiss/MetricType.h"
 #include "faiss/impl/DistanceComputer.h"
 #include "faiss/impl/FaissException.h"
@@ -261,6 +262,51 @@ void IndexHnswRangeSearch(const IndexHNSW& index, idx_t n, const float* x, float
 
 }  // namespace detail
 
+namespace {
+
+// E|x - x_hat|^2 of a scalar quantizer that rounds each component to one of 2^b - 1 equal steps of
+// its trained range: the rounding error is uniform over a step, so each component carries
+// step^2 / 12. Known from the trained ranges alone. 0 for any other quantizer.
+float ExpectedSquaredError(const faiss::ScalarQuantizer& sq) {
+  int bits = 0;
+  bool uniform = false;
+  switch (sq.qtype) {
+    case faiss::ScalarQuantizer::QT_8bit:
+      bits = 8;
+      break;
+    case faiss::ScalarQuantizer::QT_6bit:
+      bits = 6;
+      break;
+    case faiss::ScalarQuantizer::QT_4bit:
+      bits = 4;
+      break;
+    case faiss::ScalarQuantizer::QT_8bit_uniform:
+      bits = 8, uniform = true;
+      break;
+    case faiss::ScalarQuantizer::QT_4bit_uniform:
+      bits = 4, uniform = true;
+      break;
+    default:
+      return 0.0f;
+  }
+  const double steps = (1 << bits) - 1;
+  double error = 0;
+  if (uniform) {
+    T_CHECK_EQ(sq.trained.size(), 2u);
+    const double step = sq.trained[1] / steps;
+    error = sq.d * step * step / 12;
+  } else {
+    T_CHECK_EQ(sq.trained.size(), 2 * sq.d);
+    for (size_t j = 0; j < sq.d; ++j) {
+      const double step = sq.trained[sq.d + j] / steps;
+      error += step * step / 12;
+    }
+  }
+  return static_cast<float>(error);
+}
+
+}  // namespace
+
 FaissHnswAnnSearcher::FaissHnswAnnSearcher(const IndexMeta& meta) : AnnSearcher(meta) {
   FetchParameters(meta, &search_params_);
 }
@@ -450,6 +496,12 @@ void FaissHnswAnnSearcher::OnIndexLoaded() {
       << "HNSW metric does not match its storage metric";
   physical_metric_ = FromFaissMetric(hnsw->storage->metric_type);
   ValidateLoadedMetric(static_cast<MetricType>(common_params_.metric_type), physical_metric_);
+  cosine_l2_error_ = 0.0f;
+  if (NeedsL2ToCosine(static_cast<MetricType>(common_params_.metric_type), physical_metric_)) {
+    // An index that never got a row is untrained: it has no ranges, and no codes to correct.
+    const auto* sq = dynamic_cast<const faiss::IndexScalarQuantizer*>(hnsw->storage);
+    if (sq != nullptr && sq->is_trained) cosine_l2_error_ = ExpectedSquaredError(sq->sq);
+  }
 }
 
 }  // namespace tenann

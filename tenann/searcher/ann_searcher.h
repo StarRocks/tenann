@@ -112,6 +112,14 @@ class AnnSearcher : public Searcher<AnnSearcher> {
                       MetricType physical_metric) const;
 
   VectorIndexCommonParams common_params_;
+
+  /**
+   * Expected squared quantization error E|a - a_hat|^2 of the storage of an L2-backed cosine index,
+   * 0 when the storage is exact. The L2 distance to a reconstruction carries it on average, so the
+   * cosine read off that distance is 1 - (d^2 - error) / 2, and a threshold T bounds d^2 by
+   * 2 (1 - T) + error.
+   */
+  float cosine_l2_error_ = 0.0f;
 };
 
 using AnnSearcherRef = std::shared_ptr<AnnSearcher>;
