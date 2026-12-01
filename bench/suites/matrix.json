@@ -1,0 +1,44 @@
+{
+  "_doc": "Correctness matrix. Every config x metric runs once with `defaults`; then each axis value is swapped in one at a time (one-factor-at-a-time) for every config x metric; then `random` adds seeded combinations of everything. Case names are built from the fields, and each case's data seed is a hash of its name.",
+  "defaults": {
+    "dim": 64,
+    "n": 2000,
+    "data": "gauss",
+    "ids": "ids-null",
+    "flush_rows": 1000,
+    "flushes": "once",
+    "batch": 97,
+    "int8": true,
+    "acct": true
+  },
+  "configs": [
+    {"index": "hnsw", "quant": "flat"},
+    {"index": "hnsw", "quant": "sq8"},
+    {"index": "hnsw", "quant": "sq4"},
+    {"index": "hnsw", "quant": "pq", "params": {"m_pq": 8, "nbits_pq": 8}},
+    {"index": "hnsw", "quant": "pq", "params": {"m_pq": 8, "nbits_pq": 4}},
+    {"index": "ivfpq", "params": {"nlist": 8, "M": 8, "nbits": 8}},
+    {"index": "ivfsq", "params": {"nlist": 8, "nbits": 8}},
+    {"index": "ivfsq", "params": {"nlist": 8, "nbits": 4}}
+  ],
+  "metrics": [
+    {"metric": "l2"},
+    {"metric": "ip"},
+    {"metric": "cos", "backend": "l2"},
+    {"metric": "cos", "backend": "ip"},
+    {"metric": "cos", "backend": "l2", "normed": true},
+    {"metric": "cos", "backend": "ip", "normed": true}
+  ],
+  "axes": {
+    "ids": ["none", "ids", "offset-null", "rowid-zero-null"],
+    "flushes": ["twice", "empty-first"],
+    "flush_rows": [0, 1, 7, 1999, 2001],
+    "data": ["clustered", "constant", "dups", "huge", "tiny", "inf", "nan", "zerorows", "skewed", "dominant", "tight"],
+    "n": [0, 1, 5, 300, 5000],
+    "dim": [1, 3, 16, 33, 128, 768],
+    "batch": [4096],
+    "int8": [false],
+    "acct": [false]
+  },
+  "random": {"count": 200, "seed": 4242}
+}

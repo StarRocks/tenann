@@ -1,0 +1,70 @@
+{
+  "_doc": "What each tier runs and the thresholds compare.py applies. Paths may use {data_dir} (--data-dir or $TENANN_BENCH_DATA) and {cache_dir}.",
+  "datasets": {
+    "cohere100k": {"data": "{data_dir}/cohere1m.f32", "queries": "{data_dir}/cohere1m_q.f32",
+                   "dim": 768, "n": 100000, "nq": 1000, "metric": "cos", "configs": "cohere"},
+    "cohere1m":   {"data": "{data_dir}/cohere1m.f32", "queries": "{data_dir}/cohere1m_q.f32",
+                   "dim": 768, "n": 1000000, "nq": 1000, "metric": "cos", "configs": "cohere"},
+    "dominant100k": {"synthetic": "dominant", "dim": 128, "n": 100000, "nq": 500, "metric": "l2", "seed": 7,
+                     "configs": "int8"},
+    "tight100k":  {"synthetic": "tight", "dim": 128, "n": 100000, "nq": 500, "metric": "l2", "seed": 8,
+                   "configs": "int8"}
+  },
+  "configs": {
+    "_doc": "Fed the way StarRocks does: 4096-row batches, custom row ids = offsets, null flags all zero, flush every 262144 rows. metric comes from the dataset unless set.",
+    "cohere": [
+      {"index": "hnsw", "quant": "flat", "backend": "l2"},
+      {"index": "hnsw", "quant": "flat", "backend": "ip"},
+      {"index": "hnsw", "quant": "sq8", "backend": "l2"},
+      {"index": "hnsw", "quant": "sq8", "backend": "ip"},
+      {"index": "hnsw", "quant": "sq4", "backend": "l2"},
+      {"index": "hnsw", "quant": "sq4", "backend": "ip"},
+      {"index": "hnsw", "quant": "pq", "backend": "l2", "params": {"m_pq": 96, "nbits_pq": 8}},
+      {"index": "hnsw", "quant": "pq", "backend": "ip", "params": {"m_pq": 96, "nbits_pq": 8}},
+      {"index": "hnsw", "quant": "flat", "metric": "l2"},
+      {"index": "ivfpq", "backend": "l2", "params": {"nlist": 256, "M": 96, "nbits": 8}},
+      {"index": "ivfsq", "backend": "l2", "params": {"nlist": 256, "nbits": 8}}
+    ],
+    "int8": [
+      {"index": "hnsw", "quant": "flat"},
+      {"index": "hnsw", "quant": "flat", "int8": false},
+      {"index": "hnsw", "quant": "sq8"}
+    ]
+  },
+  "feed": {"ids": "offset-null", "batch": 4096, "flush_rows": 262144, "flushes": "once"},
+  "tiers": {
+    "quick": {
+      "matrix": ["base", "cand", "cross", "omp4", "cache", "asan", "asan_omp4", "asan_concurrent"],
+      "ut": {"rel": 1, "asan": 1},
+      "datasets": ["cohere100k", "dominant100k", "tight100k"],
+      "rounds": 2,
+      "build_omp": 4,
+      "search_threads": 4,
+      "perf_can_fail": false,
+      "thresholds": {"time_warn": 0.15}
+    },
+    "full": {
+      "matrix": ["base", "cand", "cross", "omp4", "cache", "asan", "asan_omp4", "asan_concurrent"],
+      "ut": {"rel": 10, "asan": 1},
+      "datasets": ["cohere1m", "dominant100k", "tight100k"],
+      "rounds": 2,
+      "build_omp": 4,
+      "search_threads": 4,
+      "perf_can_fail": true
+    }
+  },
+  "thresholds": {
+    "recall_drop_min": 0.005,
+    "range_drop_min": 0.01,
+    "noise_factor": 2.0,
+    "score_abs_rise": 0.005,
+    "score_abs_rel": 0.05,
+    "memory_rise": 0.02,
+    "time_warn": 0.10,
+    "time_fail": 0.20,
+    "p99_factor": 2.0,
+    "matrix_recall_drop": 0.1,
+    "matrix_self_drop": 3
+  },
+  "machine": {"max_load_per_core": 0.5, "min_mem_gb": {"quick": 16, "full": 40}}
+}
