@@ -134,6 +134,20 @@ inline void FetchParameters(const IndexMeta& meta, FaissIvfSqSearchParams* out_p
   out_params->Validate();
 }
 
+inline void FetchParameters(const IndexMeta& meta, FaissIvfRaBitQIndexParams* out_params) {
+  GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, nlist);
+  GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, rabitq_nbits);
+
+  out_params->Validate();
+}
+
+inline void FetchParameters(const IndexMeta& meta, FaissIvfRaBitQSearchParams* out_params) {
+  GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, nprobe);
+  GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, max_codes);
+
+  out_params->Validate();
+}
+
 inline void FetchParameters(const IndexMeta& meta, IndexWriterOptions* out_params) {
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, write_index_cache);
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, hnsw_int8_build);

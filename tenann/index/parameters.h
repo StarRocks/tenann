@@ -108,6 +108,25 @@ struct FaissIvfSqSearchParams {
   void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
 };
 
+struct FaissIvfRaBitQIndexParams {
+  DEFINE_OPTIONAL_PARAM(size_t, nlist, 16);
+  // Bits stored per (rotated) dimension. Only 1 is accepted for now.
+  DEFINE_OPTIONAL_PARAM(int, rabitq_nbits, 1);
+
+  void Validate() {
+    ASSERT_PARAM_IN_RANGE(nlist, 1, INT_MAX);
+    T_CHECK(rabitq_nbits == 1) << "only 1-bit RaBitQ is supported, got rabitq_nbits "
+                               << rabitq_nbits;
+  }
+};
+
+struct FaissIvfRaBitQSearchParams {
+  DEFINE_OPTIONAL_PARAM(size_t, nprobe, 1);
+  DEFINE_OPTIONAL_PARAM(size_t, max_codes, 0);
+
+  void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
+};
+
 /// Bits the query is quantized to when it is compared with RaBitQ codes. Fixed for now: the file
 /// records it, so a later version can let a query override it without changing old files.
 constexpr int kRaBitQQueryBits = 4;

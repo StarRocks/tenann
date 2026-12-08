@@ -22,6 +22,7 @@
 #include "tenann/common/logging.h"
 #include "tenann/searcher/faiss_hnsw_ann_searcher.h"
 #include "tenann/searcher/faiss_ivf_pq_ann_searcher.h"
+#include "tenann/searcher/faiss_ivf_rabitq_ann_searcher.h"
 #include "tenann/searcher/faiss_ivf_sq_ann_searcher.h"
 
 namespace tenann {
@@ -33,6 +34,8 @@ std::shared_ptr<AnnSearcher> AnnSearcherFactory::CreateSearcherFromMeta(const In
     return std::make_unique<FaissIvfPqAnnSearcher>(meta);
   } else if (meta.index_type() == IndexType::kFaissIvfSq) {
     return std::make_unique<FaissIvfSqAnnSearcher>(meta);
+  } else if (meta.index_type() == IndexType::kFaissIvfRaBitQ) {
+    return std::make_unique<FaissIvfRaBitQAnnSearcher>(meta);
   } else {
     T_LOG(ERROR) << "Unsupported index type: " << static_cast<int>(meta.index_type());
   }

@@ -24,6 +24,7 @@
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
 #include "faiss/IndexIVFPQ.h"
+#include "faiss/IndexIVFRaBitQ.h"
 #include "faiss/IndexPQ.h"
 #include "faiss/IndexRaBitQ.h"
 #include "faiss/IndexScalarQuantizer.h"
@@ -231,6 +232,43 @@ size_t Index::EstimateMemoryUsage() {
     }
     mem_usage += index_ivf_sq->direct_map.array.capacity() * sizeof(faiss::idx_t);
     auto& direct_map = index_ivf_sq->direct_map.hashtable;
+    mem_usage += (direct_map.size() * (sizeof(faiss::idx_t) + sizeof(faiss::idx_t)) +
+                  direct_map.bucket_count() * (sizeof(void*) + sizeof(size_t))) *
+                 1.5;
+    return mem_usage;
+  }
+
+  // IndexType::kFaissIvfRaBitQ
+  if (index_type_ == IndexType::kFaissIvfRaBitQ) {
+    auto* faiss_index = static_cast<faiss::Index*>(index_raw_);
+    const auto* transform = dynamic_cast<const faiss::IndexPreTransform*>(faiss_index);
+    const auto* ivf = transform != nullptr
+                          ? dynamic_cast<const faiss::IndexIVFRaBitQ*>(transform->index)
+                          : nullptr;
+    if (ivf == nullptr) {
+      T_LOG(WARNING)
+          << "estimating memory usage for unsupported index types would always get result 1";
+      return 1;
+    }
+
+    mem_usage += TransformChainBytes(transform);
+    mem_usage += sizeof(*ivf);
+    // The coarse centroids, nlist of the rotated dimension.
+    if (const auto* centroids = dynamic_cast<const faiss::IndexFlatCodes*>(ivf->quantizer)) {
+      mem_usage += sizeof(*centroids) + centroids->codes.size();
+    }
+    if (ivf->invlists != nullptr) {
+      if (const auto* block_cache_invlists =
+              dynamic_cast<const faiss::BlockCacheInvertedLists*>(ivf->invlists)) {
+        // The lists are charged by their own cache entries as they are loaded.
+        mem_usage += block_cache_invlists->EstimateMemoryUsage();
+      } else {
+        mem_usage += sizeof(*ivf->invlists);
+        mem_usage += ivf->invlists->compute_ntotal() * (ivf->code_size + sizeof(faiss::idx_t));
+      }
+    }
+    mem_usage += ivf->direct_map.array.capacity() * sizeof(faiss::idx_t);
+    auto& direct_map = ivf->direct_map.hashtable;
     mem_usage += (direct_map.size() * (sizeof(faiss::idx_t) + sizeof(faiss::idx_t)) +
                   direct_map.bucket_count() * (sizeof(void*) + sizeof(size_t))) *
                  1.5;
