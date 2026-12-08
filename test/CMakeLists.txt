@@ -29,6 +29,9 @@ set(TENANN_TEST_SRC
     index/test_hnsw_quantizer_params.cc
     index/test_hnsw_factory_string.cc
     index/test_ivf_sq_params.cc
+    index/test_rabitq_rotation.cc
+    index/test_hnsw_rabitq.cc
+    index/test_ivf_rabitq.cc
     index/test_ivfpq_pq8_simd.cc
     common/test_logging.cc
     common/test_simd_info.cc

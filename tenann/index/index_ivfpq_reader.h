@@ -36,6 +36,12 @@ namespace faiss {
 
 Index* read_index_with_block_cache(const char* fname);
 
+/// Reads an IVF-RaBitQ index (IndexPreTransform over IndexIVFRaBitQ) whose inverted lists are
+/// loaded list by list into the block cache on first access. Local files need `f` to be a
+/// FileIOReader named after the file; remote ones pass the reader `f` wraps as `file_reader`.
+Index* read_ivf_rabitq_with_block_cache(IOReader* f, tenann::IndexCache* index_cache,
+                                        tenann::IndexFileReaderPtr file_reader);
+
 struct BlockCacheInvertedLists : InvertedLists {
   using List = OnDiskOneList;
 

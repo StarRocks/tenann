@@ -27,6 +27,7 @@
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
 #include "faiss/IndexIVFPQ.h"
+#include "faiss/IndexIVFRaBitQ.h"
 #include "faiss/IndexPreTransform.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "tenann/common/error.h"
@@ -110,6 +111,9 @@ inline std::string GetHnswRepr(const VectorIndexCommonParams& common_params,
       oss << "np";
       break;
     case ScalarQuantizerType::kFlat:
+    // faiss has no HNSW for RaBitQ storage: the builder builds it as Flat and puts the RaBitQ
+    // storage in at Flush.
+    case ScalarQuantizerType::kRaBitQ:
       break;
     default:
       T_CHECK(false) << "invalid HNSW quantizer value: " << index_params.quantizer;
@@ -270,6 +274,15 @@ inline std::tuple<faiss::IndexPreTransform*, faiss::IndexIVFScalarQuantizer*> Un
   auto [transform, ivf_sq] = UnpackIvfSq(index);
   return std::make_tuple(const_cast<faiss::IndexPreTransform*>(transform),
                          const_cast<faiss::IndexIVFScalarQuantizer*>(ivf_sq));
+}
+
+/// An IVF-RaBitQ index is always an IndexPreTransform (it holds the rotation) over an
+/// IndexIVFRaBitQ.
+inline std::tuple<const faiss::IndexPreTransform*, const faiss::IndexIVFRaBitQ*>
+CheckAndUnpackIvfRaBitQ(const faiss::Index* index) {
+  auto transform = CHECKED_FAISS_DOWN_CAST(faiss::IndexPreTransform, index);
+  auto ivf = CHECKED_FAISS_DOWN_CAST(faiss::IndexIVFRaBitQ, transform->index);
+  return std::make_tuple(transform, ivf);
 }
 
 }  // namespace faiss_util
