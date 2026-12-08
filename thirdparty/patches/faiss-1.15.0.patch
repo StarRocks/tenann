@@ -261,6 +261,24 @@ diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
          }
          idx = std::move(idxhnsw);
      } else if (
+@@ -2838,7 +2884,7 @@
+         auto idxq = std::make_unique<IndexRaBitQ>();
+         read_index_header(*idxq, f);
+         read_RaBitQuantizer(idxq->rabitq, f, idxq->d, false);
+-        READVECTOR(idxq->codes);
++        read_vector(idxq->codes, f);
+         READVECTOR(idxq->center);
+         READ1(idxq->qb);
+         // qb=0: Not quantized - direct distance computation on given float32s.
+@@ -2857,7 +2903,7 @@
+         read_index_header(*idxq, f);
+         read_RaBitQuantizer(
+                 idxq->rabitq, f, idxq->d, true); // Reads nb_bits from file
+-        READVECTOR(idxq->codes);
++        read_vector(idxq->codes, f);
+         READVECTOR(idxq->center);
+         READ1(idxq->qb);
+         // qb=0: Not quantized - direct distance computation on given float32s.
 diff --git a/faiss/impl/io.h b/faiss/impl/io.h
 --- a/faiss/impl/io.h
 +++ b/faiss/impl/io.h
