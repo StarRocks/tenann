@@ -27,6 +27,7 @@
 #include "faiss/IndexIDMap.h"
 #include "faiss/IndexPQ.h"
 #include "faiss/IndexPreTransform.h"
+#include "faiss/IndexRaBitQ.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/VectorTransform.h"
 #include "faiss/index_factory.h"
@@ -38,6 +39,7 @@
 #include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/hnsw_build_storage.h"
 #include "tenann/index/internal/metric_util.h"
+#include "tenann/index/internal/rabitq_util.h"
 #include "tenann/index/parameter_serde.h"
 #include "tenann/util/runtime_profile.h"
 #include "tenann/util/runtime_profile_macros.h"
@@ -53,7 +55,8 @@ FaissHnswIndexBuilder::FaissHnswIndexBuilder(const IndexMeta& meta)
   T_CHECK(q == static_cast<int>(ScalarQuantizerType::kFlat) ||
           q == static_cast<int>(ScalarQuantizerType::kSQ4) ||
           q == static_cast<int>(ScalarQuantizerType::kSQ8) ||
-          q == static_cast<int>(ScalarQuantizerType::kPQ))
+          q == static_cast<int>(ScalarQuantizerType::kPQ) ||
+          q == static_cast<int>(ScalarQuantizerType::kRaBitQ))
       << "invalid HNSW quantizer value: " << q;
 
   if (q == static_cast<int>(ScalarQuantizerType::kPQ)) {
@@ -81,6 +84,7 @@ size_t FaissHnswIndexBuilder::GetMinTrainRows() const {
     case ScalarQuantizerType::kSQ4:
     case ScalarQuantizerType::kSQ8:
       return 1;
+    case ScalarQuantizerType::kRaBitQ:
     case ScalarQuantizerType::kFlat:
     default:
       return 0;
@@ -98,8 +102,30 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
     // create faiss index
     auto index = std::unique_ptr<faiss::Index>(
         faiss::index_factory(common_params_.dim, factory_string.c_str(), faiss_metric));
-    auto [_, transform, index_hnsw] =
+    auto [id_map, transform, index_hnsw] =
         faiss_util::CheckAndUnpackHnswMutable(index.get(), &common_params_);
+    const bool rabitq = q == static_cast<int>(ScalarQuantizerType::kRaBitQ);
+    if (rabitq) {
+      // The factory made an IndexHNSWFlat. A plain IndexHNSW takes its place and its storage, so
+      // that the index serializes as a plain HNSW over whatever storage it ends up with.
+      auto plain =
+          std::make_unique<faiss::IndexHNSW>(common_params_.dim, index_params_.M, faiss_metric);
+      plain->own_fields = true;
+      plain->storage = index_hnsw->storage;
+      index_hnsw->storage = nullptr;
+      index_hnsw->own_fields = false;
+      faiss::IndexHNSW* replaced = index_hnsw;
+      index_hnsw = plain.get();
+      if (transform != nullptr) {
+        transform->index = plain.release();
+        delete replaced;
+      } else if (id_map != nullptr) {
+        id_map->index = plain.release();
+        delete replaced;
+      } else {
+        index.reset(plain.release());
+      }
+    }
     T_CHECK_EQ(index_hnsw->metric_type, faiss_metric)
         << "faiss HNSW factory ignored the requested metric";
     T_CHECK_EQ(index_hnsw->storage->metric_type, faiss_metric)
@@ -122,6 +148,7 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
     build_storage_ = nullptr;
     quantized_storage_.reset();
     graph_on_codes_ = false;
+    rabitq_ = rabitq;
     normalize_rows_ = false;
     staged_ids_.clear();
     graph_broken_ = false;
@@ -132,9 +159,9 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
     const bool flat = q == static_cast<int>(ScalarQuantizerType::kFlat);
     const faiss::Index* storage = index_hnsw->storage;
     const bool stageable =
-        flat ? dynamic_cast<const faiss::IndexFlat*>(storage) != nullptr
-             : dynamic_cast<const faiss::IndexScalarQuantizer*>(storage) != nullptr ||
-                   dynamic_cast<const faiss::IndexPQ*>(storage) != nullptr;
+        flat || rabitq ? dynamic_cast<const faiss::IndexFlat*>(storage) != nullptr
+                       : dynamic_cast<const faiss::IndexScalarQuantizer*>(storage) != nullptr ||
+                             dynamic_cast<const faiss::IndexPQ*>(storage) != nullptr;
     if (stageable && l2norm_only && index_hnsw->own_fields) {
       normalize_rows_ = transform != nullptr;
       graph_on_codes_ = dynamic_cast<const faiss::IndexScalarQuantizer*>(storage) != nullptr;
@@ -144,7 +171,8 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
       auto build_storage = std::make_unique<HnswBuildStorage>(
           common_params_.dim, faiss_metric, memory_accountant_,
           index_writer_options_.hnsw_int8_build && !graph_on_codes_, normalized);
-      if (flat) {
+      if (flat || rabitq) {
+        // RaBitQ: the storage is made at Flush(), once the rows' mean is known.
         delete index_hnsw->storage;
       } else {
         quantized_storage_.reset(index_hnsw->storage);
@@ -155,6 +183,8 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
       index_hnsw->storage = build_storage.release();
       build_storage_ = static_cast<HnswBuildStorage*>(index_hnsw->storage);
     }
+    T_CHECK(!rabitq || build_storage_ != nullptr)
+        << "HNSW RaBitQ stages its rows; a transform other than L2Norm is not supported";
 
     // create shared index ref
     return std::make_shared<Index>(index.release(),        //
@@ -183,7 +213,11 @@ IndexBuilder& FaissHnswIndexBuilder::Flush() {
       BuildStaged();
       build_storage_->FinishBuild();
       std::vector<idx_t>().swap(staged_ids_);
-      if (quantized_storage_ != nullptr) EncodeIntoQuantizedStorage();
+      if (quantized_storage_ != nullptr) {
+        EncodeIntoQuantizedStorage();
+      } else if (rabitq_) {
+        EncodeIntoRaBitQStorage();
+      }
     }
   }
   CATCH_FAISS_ERROR;
@@ -210,6 +244,74 @@ void FaissHnswIndexBuilder::EncodeIntoQuantizedStorage() {
   }
   TakeQuantizedStorage(n > 0);
   graph_broken_ = false;
+}
+
+void FaissHnswIndexBuilder::EncodeIntoRaBitQStorage() {
+  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
+  HnswBuildStorage* rows = build_storage_;
+  const idx_t n = rows->ntotal;
+  const size_t dim = common_params_.dim;
+
+  // Everything that can fail happens before the index is touched: it still holds the float rows
+  // and its graph if this throws.
+  auto rotation = rabitq::MakeRotation(common_params_.dim);
+  const int d_out = rotation->d_out;
+  auto storage = std::make_unique<faiss::IndexRaBitQ>(d_out, index_hnsw->metric_type,
+                                                      index_params_.rabitq_nbits);
+  storage->qb = kRaBitQQueryBits;
+  if (n > 0) {
+    // The rows are normalized already for cosine. A rotation is linear, so the mean of the rotated
+    // rows is the rotated mean.
+    std::vector<float> mean;
+    rabitq::FiniteMean(n, dim, rows->get_xb(), &mean);
+    storage->center.resize(d_out);
+    rabitq::RotateOne(*rotation, mean.data(), storage->center.data());
+    storage->is_trained = true;
+    const size_t code_size = storage->code_size;
+    storage->codes.resize(static_cast<size_t>(n) * code_size);
+    rabitq::ForEachRotatedBatch(
+        *rotation, n, rows->get_xb(), [&](size_t first, size_t num_rows, const float* rotated) {
+          storage->sa_encode(num_rows, rotated, storage->codes.data() + first * code_size);
+        });
+    storage->ntotal = n;
+  } else {
+    // No rows, no mean: the storage stays untrained, as an empty quantized HNSW does.
+    storage->is_trained = false;
+  }
+  std::unique_ptr<faiss::IndexPreTransform> new_transform;
+  if (transform == nullptr) {
+    new_transform = std::make_unique<faiss::IndexPreTransform>();
+    new_transform->chain.reserve(1);
+  } else {
+    transform->chain.reserve(transform->chain.size() + 1);
+  }
+
+  // No throw from here on.
+  const bool trained = n > 0;
+  index_hnsw->storage = storage.release();
+  index_hnsw->d = d_out;
+  index_hnsw->is_trained = trained;
+  build_storage_ = nullptr;
+  delete rows;
+  if (transform != nullptr) {
+    transform->chain.push_back(rotation.release());
+    transform->is_trained = trained;
+  } else {
+    faiss::IndexPreTransform* pt = new_transform.release();
+    pt->d = common_params_.dim;
+    pt->metric_type = index_hnsw->metric_type;
+    pt->ntotal = index_hnsw->ntotal;
+    pt->is_trained = trained;
+    pt->own_fields = true;
+    pt->index = index_hnsw;
+    pt->chain.push_back(rotation.release());
+    if (id_map != nullptr) {
+      id_map->index = pt;
+    } else {
+      index_ref_->SetIndexRaw(pt);
+    }
+  }
+  if (id_map != nullptr) id_map->is_trained = trained;
 }
 
 void FaissHnswIndexBuilder::BuildOnQuantizedStorage() {
@@ -255,6 +357,7 @@ void FaissHnswIndexBuilder::TakeQuantizedStorage(bool trained) {
 }
 
 void FaissHnswIndexBuilder::AddRaw(const TypedSliceIterator<float>& input_row_iterator) {
+  CheckCanAddRows();
   if (build_storage_ == nullptr) {
     return FaissIndexBuilderWithBuffer::AddRaw(input_row_iterator);
   }
@@ -265,6 +368,7 @@ void FaissHnswIndexBuilder::AddRaw(const TypedSliceIterator<float>& input_row_it
 
 void FaissHnswIndexBuilder::AddWithRowIds(const TypedSliceIterator<float>& input_row_iterator,
                                           const idx_t* row_ids) {
+  CheckCanAddRows();
   if (build_storage_ == nullptr) {
     return FaissIndexBuilderWithBuffer::AddWithRowIds(input_row_iterator, row_ids);
   }
@@ -276,6 +380,7 @@ void FaissHnswIndexBuilder::AddWithRowIds(const TypedSliceIterator<float>& input
 void FaissHnswIndexBuilder::AddWithRowIdsAndNullFlags(
     const TypedSliceIterator<float>& input_row_iterator, const idx_t* row_ids,
     const uint8_t* null_flags) {
+  CheckCanAddRows();
   if (build_storage_ == nullptr) {
     return FaissIndexBuilderWithBuffer::AddWithRowIdsAndNullFlags(input_row_iterator, row_ids,
                                                                   null_flags);
@@ -289,6 +394,12 @@ void FaissHnswIndexBuilder::AddWithRowIdsAndNullFlags(
 void FaissHnswIndexBuilder::CheckGraphIntact() const {
   T_LOG_IF(ERROR, graph_broken_)
       << "an earlier HNSW graph build failed part way; the index can't be added to or written";
+}
+
+void FaissHnswIndexBuilder::CheckCanAddRows() const {
+  T_LOG_IF(ERROR, rabitq_ && build_storage_ == nullptr)
+      << "rows can't be added to an HNSW RaBitQ index after its first Flush: inserting a row into "
+         "the graph compares stored vectors with each other, which RaBitQ codes can't do";
 }
 
 void FaissHnswIndexBuilder::StageRow(const float* row, const idx_t* row_id) {

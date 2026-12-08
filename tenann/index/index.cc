@@ -25,7 +25,9 @@
 #include "faiss/IndexIDMap.h"
 #include "faiss/IndexIVFPQ.h"
 #include "faiss/IndexPQ.h"
+#include "faiss/IndexRaBitQ.h"
 #include "faiss/IndexScalarQuantizer.h"
+#include "faiss/VectorTransform.h"
 #include "tenann/common/logging.h"
 #include "tenann/index/index_ivfpq_reader.h"
 #include "tenann/index/internal/faiss_index_util.h"
@@ -60,6 +62,26 @@ void* Index::index_raw() const { return index_raw_; }
 
 IndexType Index::index_type() const { return index_type_; }
 
+namespace {
+
+// The transform chain: the objects, and the sign vectors a Hadamard rotation keeps (three of the
+// padded dimension).
+size_t TransformChainBytes(const faiss::IndexPreTransform* transform) {
+  if (transform == nullptr) return 0;
+  size_t bytes = sizeof(*transform);
+  bytes += transform->chain.capacity() * sizeof(faiss::VectorTransform*);
+  for (const auto* vt : transform->chain) {
+    bytes += sizeof(*vt);
+    if (const auto* hr = dynamic_cast<const faiss::HadamardRotation*>(vt)) {
+      bytes +=
+          (hr->signs1.capacity() + hr->signs2.capacity() + hr->signs3.capacity()) * sizeof(float);
+    }
+  }
+  return bytes;
+}
+
+}  // namespace
+
 // @TODO(petri): implement it with a seperate class
 size_t Index::EstimateMemoryUsage() {
   // Caller-supplied byte count (e.g. IVF-PQ per-list block buffer).
@@ -88,14 +110,7 @@ size_t Index::EstimateMemoryUsage() {
     }
 
     // IndexPreTransform
-    if (transform != nullptr) {
-      mem_usage += sizeof(*transform);
-      // IndexPreTransform.VectorTransform
-      mem_usage += transform->chain.capacity() * sizeof(faiss::VectorTransform*);
-      for (auto chain_ptr : transform->chain) {
-        mem_usage += sizeof(*chain_ptr);
-      }
-    }
+    mem_usage += TransformChainBytes(transform);
 
     auto& hnsw = index_hnsw->hnsw;
     // graph structure
@@ -121,6 +136,10 @@ size_t Index::EstimateMemoryUsage() {
     if (const auto* pq_storage = dynamic_cast<const faiss::IndexPQ*>(storage)) {
       mem_usage += pq_storage->pq.centroids.capacity() * sizeof(float);
       mem_usage += pq_storage->pq.sdc_table.capacity() * sizeof(float);
+    }
+    // RaBitQ encodes every vector against one centre, of the rotated dimension.
+    if (const auto* rabitq_storage = dynamic_cast<const faiss::IndexRaBitQ*>(storage)) {
+      mem_usage += rabitq_storage->center.capacity() * sizeof(float);
     }
 
     return mem_usage;

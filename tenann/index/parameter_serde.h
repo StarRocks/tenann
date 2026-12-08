@@ -90,6 +90,7 @@ inline void FetchParameters(const IndexMeta& meta, FaissHnswIndexParams* out_par
   GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, quantizer);
   GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, m_pq);
   GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, nbits_pq);
+  GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, rabitq_nbits);
 
   out_params->Validate();
 }
