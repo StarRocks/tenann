@@ -41,16 +41,23 @@ constexpr int kRows = 2000;
 constexpr int kQueries = 50;
 constexpr int kTopK = 10;
 
-std::vector<float> RandomRows(int n, int d, uint32_t seed) {
+std::vector<float> RandomRows(int n, int d, uint32_t seed, int spread = 7) {
   std::mt19937 rng(seed);
   // Components on different scales, so every dimension gets its own code range.
   std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
   std::vector<float> rows(static_cast<size_t>(n) * d);
   for (int i = 0; i < n; i++) {
     for (int j = 0; j < d; j++) {
-      rows[static_cast<size_t>(i) * d + j] = dist(rng) * (1.0F + j % 7) + 0.1F * (j % 3);
+      rows[static_cast<size_t>(i) * d + j] = dist(rng) * (1.0F + j % spread) + 0.1F * (j % 3);
     }
   }
+  return rows;
+}
+
+// One dimension 100 times wider than the rest: weights too far apart for one int16 scale.
+std::vector<float> DominantRows(int n, int d, uint32_t seed) {
+  auto rows = RandomRows(n, d, seed, 2);
+  for (int i = 0; i < n; i++) rows[static_cast<size_t>(i) * d] *= 100.0F;
   return rows;
 }
 
@@ -83,10 +90,10 @@ bool CpuHasAvx2() {
 
 }  // namespace
 
-void ExpectFoldedSearchMatchesStock(faiss::MetricType metric) {
+void ExpectFoldedSearchMatchesStock(faiss::MetricType metric, bool dominant) {
   for (int d : {32, 48, 1024}) {
-    const auto rows = RandomRows(kRows, d, 7);
-    const auto queries = RandomRows(kQueries, d, 11);
+    const auto rows = dominant ? DominantRows(kRows, d, 7) : RandomRows(kRows, d, 7);
+    const auto queries = dominant ? DominantRows(kQueries, d, 11) : RandomRows(kQueries, d, 11);
     auto index = BuildSq8(d, metric, faiss::ScalarQuantizer::QT_8bit, rows);
     std::vector<faiss::idx_t> stock_ids;
     const auto stock = Search(*index, queries, &stock_ids);
@@ -100,20 +107,25 @@ void ExpectFoldedSearchMatchesStock(faiss::MetricType metric) {
     const auto folded = Search(*index, queries, &folded_ids);
     int same = 0;
     for (size_t i = 0; i < stock.size(); i++) {
-      EXPECT_NEAR(stock[i], folded[i], 1e-4F * (1.0F + std::fabs(stock[i]))) << "d=" << d << " i=" << i;
-      same += stock_ids[i] == folded_ids[i];
+      if (stock_ids[i] != folded_ids[i]) continue;  // a near tie the rounding broke the other way
+      // The int16 kernels round each multiplier to half a step of the largest one.
+      EXPECT_NEAR(stock[i], folded[i], 1e-3F * (1.0F + std::fabs(stock[i]))) << "d=" << d << " i=" << i;
+      same++;
     }
     // Ties broken by rounding may swap two neighbours; nothing else can differ.
     EXPECT_GE(same, static_cast<int>(stock.size() * 0.98)) << "d=" << d;
   }
 }
 
-// The folded storage answers the same distances as faiss's own SQ8 inner product and L2, up to float rounding,
-// and so the same neighbours: the search walks the same graph with the same comparisons.
+// The folded storage answers the same distances as faiss's own SQ8 inner product and L2, up to the int16 rounding
+// of the query, and so the same neighbours: the search walks the same graph with the same comparisons. Dimension
+// weights alike take the int16 kernels; one dimension 100x wider, the float kernels.
 TEST(Sq8FoldTest, FoldedSearchMatchesStock) {
   if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
-  ExpectFoldedSearchMatchesStock(faiss::METRIC_INNER_PRODUCT);
-  ExpectFoldedSearchMatchesStock(faiss::METRIC_L2);
+  for (bool dominant : {false, true}) {
+    ExpectFoldedSearchMatchesStock(faiss::METRIC_INNER_PRODUCT, dominant);
+    ExpectFoldedSearchMatchesStock(faiss::METRIC_L2, dominant);
+  }
 }
 
 void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric) {
@@ -221,7 +233,8 @@ TEST(Sq8FoldTest, FoldsThroughAnIdMap) {
   EXPECT_NE(before, hnsw->storage);
 }
 
-// Only QT_8bit codes under inner product or L2, in a width the kernels step through, are folded.
+// Only QT_8bit codes under inner product or L2, in a width the kernels step through and with finite ranges, are
+// folded.
 TEST(Sq8FoldTest, LeavesOtherIndexesAlone) {
   const auto rows = RandomRows(kRows, 40, 5);
   const auto rows32 = RandomRows(kRows, 32, 5);
@@ -229,6 +242,9 @@ TEST(Sq8FoldTest, LeavesOtherIndexesAlone) {
   untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit_uniform, rows32));
   untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_4bit, rows32));
   untouched.push_back(BuildSq8(40, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows));
+  auto huge = RandomRows(kRows, 32, 5);
+  for (auto& v : huge) v *= 1e30F;
+  untouched.push_back(BuildSq8(32, faiss::METRIC_L2, faiss::ScalarQuantizer::QT_8bit, huge));
   for (auto& index : untouched) {
     const faiss::Index* before = index->storage;
     FoldSq8Storage(index.get());
