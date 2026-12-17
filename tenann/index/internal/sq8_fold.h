@@ -16,7 +16,8 @@
 
 namespace faiss {
 struct Index;
-}
+struct IndexScalarQuantizer;
+}  // namespace faiss
 
 namespace tenann {
 
@@ -25,11 +26,16 @@ namespace tenann {
 // query once per search, each distance reads the raw codes, the same value up to float rounding:
 //   inner product  bias + sum_j (q_j s_j) c_j, with bias = sum_j q_j o_j
 //   L2             sum_j (z_j - s_j c_j)^2, with z_j = q_j - o_j
+// Between two codes, as graph construction asks, both are decoded in registers.
 //
 // Swaps the storage of an HNSW index over QT_8bit codes and inner product or L2 (under an IDMap or a
 // PreTransform too) for one whose distance computer does that, AVX-512 where the CPU has it, AVX2 otherwise.
 // The codes are moved, not copied. Anything else is left as it is. Call it before the index can be searched
 // by another thread: it replaces the storage object.
 void FoldSq8Storage(faiss::Index* index);
+
+// A folded copy of `sq` that takes its codes, or nullptr when FoldSq8Storage would leave it alone. A builder swaps
+// it in after training and before adding, so the graph build compares codes through the folded kernels too.
+faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq);
 
 }  // namespace tenann
