@@ -468,6 +468,275 @@ struct FoldedSq8Storage final : faiss::IndexScalarQuantizer {
   }
 };
 
+// SQ4: byte k holds dimension 2k in its low nibble and 2k + 1 in its high nibble (faiss' Codec4bit), and code c
+// decodes to o_j + s_j c with s_j = vdiff_j / 15. The query is kept split into its even and odd dimensions, so each
+// nibble meets its multiplier where it lies, with no interleaving. A lane holds at most d/32 sums of 4 * 15 * |a|
+// (AVX2; AVX-512 half as many), which the scale of a keeps below 2^31.
+__attribute__((target("avx2,fma"))) float Dot4bitAvx2(const uint8_t* c, const int16_t* ae, const int16_t* ao,
+                                                      size_t half) {
+  const __m256i m = _mm256_set1_epi16(0x0F);
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t k = 0; k < half; k += 16) {
+    const __m256i b = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + k)));
+    acc = _mm256_add_epi32(
+        acc, _mm256_madd_epi16(_mm256_and_si256(b, m), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ae + k))));
+    acc = _mm256_add_epi32(
+        acc, _mm256_madd_epi16(_mm256_srli_epi16(b, 4), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ao + k))));
+  }
+  return hsum256(_mm256_cvtepi32_ps(acc));
+}
+
+__attribute__((target("avx2,fma"))) void Dot4bitx4Avx2(const uint8_t* const* c, const int16_t* ae, const int16_t* ao,
+                                                       size_t half, float* out) {
+  const __m256i m = _mm256_set1_epi16(0x0F);
+  __m256i acc[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
+  for (size_t k = 0; k < half; k += 16) {
+    const __m256i ev = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ae + k));
+    const __m256i ov = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ao + k));
+    for (int i = 0; i < 4; ++i) {
+      const __m256i b = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c[i] + k)));
+      acc[i] = _mm256_add_epi32(acc[i], _mm256_madd_epi16(_mm256_and_si256(b, m), ev));
+      acc[i] = _mm256_add_epi32(acc[i], _mm256_madd_epi16(_mm256_srli_epi16(b, 4), ov));
+    }
+  }
+  for (int i = 0; i < 4; ++i) out[i] = hsum256(_mm256_cvtepi32_ps(acc[i]));
+}
+
+__attribute__((target("avx512f,avx512bw"))) float Dot4bitAvx512(const uint8_t* c, const int16_t* ae, const int16_t* ao,
+                                                                size_t half) {
+  const __m512i m = _mm512_set1_epi16(0x0F);
+  __m512i acc = _mm512_setzero_si512();
+  for (size_t k = 0; k < half; k += 32) {
+    const __m512i b = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + k)));
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_and_si512(b, m), _mm512_loadu_si512(ae + k)));
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_srli_epi16(b, 4), _mm512_loadu_si512(ao + k)));
+  }
+  return _mm512_reduce_add_ps(_mm512_cvtepi32_ps(acc));
+}
+
+__attribute__((target("avx512f,avx512bw"))) void Dot4bitx4Avx512(const uint8_t* const* c, const int16_t* ae,
+                                                                 const int16_t* ao, size_t half, float* out) {
+  const __m512i m = _mm512_set1_epi16(0x0F);
+  __m512i acc[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()};
+  for (size_t k = 0; k < half; k += 32) {
+    const __m512i ev = _mm512_loadu_si512(ae + k), ov = _mm512_loadu_si512(ao + k);
+    for (int i = 0; i < 4; ++i) {
+      const __m512i b = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c[i] + k)));
+      acc[i] = _mm512_add_epi32(acc[i], _mm512_madd_epi16(_mm512_and_si512(b, m), ev));
+      acc[i] = _mm512_add_epi32(acc[i], _mm512_madd_epi16(_mm512_srli_epi16(b, 4), ov));
+    }
+  }
+  for (int i = 0; i < 4; ++i) out[i] = _mm512_reduce_add_ps(_mm512_cvtepi32_ps(acc[i]));
+}
+
+// sum_j s_j^2 c_j^2 of one SQ4 code, s split into even and odd dimensions as the query is.
+__attribute__((target("avx2,fma"))) float Norm4bitAvx2(const uint8_t* c, const float* se, const float* so,
+                                                       size_t half) {
+  const __m256i m = _mm256_set1_epi32(0x0F);
+  __m256 a = _mm256_setzero_ps();
+  for (size_t k = 0; k < half; k += 8) {
+    const __m256i b = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c + k)));
+    const __m256 te = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(b, m)), _mm256_loadu_ps(se + k));
+    const __m256 to = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(b, 4)), _mm256_loadu_ps(so + k));
+    a = _mm256_fmadd_ps(te, te, a);
+    a = _mm256_fmadd_ps(to, to, a);
+  }
+  return hsum256(a);
+}
+
+// Between two SQ4 codes, decoded in registers: L2 sum_j (s_j (c_j - c'_j))^2, inner product
+// sum_j (o_j + s_j c_j) (o_j + s_j c'_j); s and o split into even and odd dimensions as the query is.
+__attribute__((target("avx2,fma"))) float Sym4bitAvx2(const uint8_t* c1, const uint8_t* c2, const float* se,
+                                                      const float* so, const float* oe, const float* oo, size_t half,
+                                                      bool l2) {
+  const __m256i m = _mm256_set1_epi32(0x0F);
+  __m256 a = _mm256_setzero_ps();
+  for (size_t k = 0; k < half; k += 8) {
+    const __m256i b1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c1 + k)));
+    const __m256i b2 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c2 + k)));
+    const __m256 l1 = _mm256_cvtepi32_ps(_mm256_and_si256(b1, m)), h1 = _mm256_cvtepi32_ps(_mm256_srli_epi32(b1, 4));
+    const __m256 l2v = _mm256_cvtepi32_ps(_mm256_and_si256(b2, m)), h2 = _mm256_cvtepi32_ps(_mm256_srli_epi32(b2, 4));
+    const __m256 sev = _mm256_loadu_ps(se + k), sov = _mm256_loadu_ps(so + k);
+    if (l2) {
+      const __m256 te = _mm256_mul_ps(_mm256_sub_ps(l1, l2v), sev), to = _mm256_mul_ps(_mm256_sub_ps(h1, h2), sov);
+      a = _mm256_fmadd_ps(te, te, a);
+      a = _mm256_fmadd_ps(to, to, a);
+    } else {
+      const __m256 oev = _mm256_loadu_ps(oe + k), oov = _mm256_loadu_ps(oo + k);
+      a = _mm256_fmadd_ps(_mm256_fmadd_ps(l1, sev, oev), _mm256_fmadd_ps(l2v, sev, oev), a);
+      a = _mm256_fmadd_ps(_mm256_fmadd_ps(h1, sov, oov), _mm256_fmadd_ps(h2, sov, oov), a);
+    }
+  }
+  return hsum256(a);
+}
+
+struct FoldedSq4Computer final : faiss::FlatCodesDistanceComputer {
+  const faiss::IndexScalarQuantizer& ix;
+  const size_t d, half;
+  const float *se, *so, *oe, *oo;  // s_j = vdiff_j / 15, o_j = vmin_j + 0.5 s_j, even and odd dimensions
+  float* norms;                    // L2: sum_j s_j^2 c_j^2 of every stored code, NaN until first computed
+  const bool wide, l2;
+  std::vector<int16_t> ae, ao;  // q_j s_j (inner product) or z_j s_j (L2, z_j = q_j - o_j), over alpha
+  std::vector<float> zq;        // the query, for codes from elsewhere
+  float alpha = 1, bias = 0;    // inner product: sum_j q_j o_j; L2: sum_j z_j^2
+
+  FoldedSq4Computer(const faiss::IndexScalarQuantizer& ix, const float* se, const float* so, const float* oe,
+                    const float* oo, float* norms, bool wide)
+      : faiss::FlatCodesDistanceComputer(ix.codes.data(), ix.code_size),
+        ix(ix),
+        d(ix.d),
+        half(ix.d / 2),
+        se(se),
+        so(so),
+        oe(oe),
+        oo(oo),
+        norms(norms),
+        wide(wide),
+        l2(ix.metric_type == faiss::METRIC_L2),
+        ae(ix.d / 2),
+        ao(ix.d / 2),
+        zq(ix.d) {}
+
+  void set_query(const float* x) override {
+    std::vector<float> a(d);
+    double b = 0;
+    float m = 0;
+    for (size_t j = 0; j < d; ++j) {
+      const float s = (j & 1) ? so[j / 2] : se[j / 2], o = (j & 1) ? oo[j / 2] : oe[j / 2];
+      zq[j] = x[j];
+      if (l2) {
+        const float z = x[j] - o;
+        a[j] = z * s;
+        b += static_cast<double>(z) * z;
+      } else {
+        a[j] = x[j] * s;
+        b += static_cast<double>(x[j]) * o;
+      }
+      m = std::max(m, std::fabs(a[j]));
+    }
+    bias = static_cast<float>(b);
+    const double amax = std::min(32767.0, std::floor(2147483647.0 / (4.0 * 15.0 * static_cast<double>((d + 31) / 32))));
+    alpha = m > 0 ? static_cast<float>(m / amax) : 1.0f;
+    for (size_t k = 0; k < half; ++k) {
+      ae[k] = static_cast<int16_t>(std::lrint(a[2 * k] / alpha));
+      ao[k] = static_cast<int16_t>(std::lrint(a[2 * k + 1] / alpha));
+    }
+  }
+
+  float Finish(float dot, idx_t i) const {
+    if (l2) {
+      float n = LoadNorm(norms + i);
+      if (std::isnan(n)) {
+        n = Norm4bitAvx2(codes + i * code_size, se, so, half);
+        StoreNorm(norms + i, n);
+      }
+      return bias - 2.0f * alpha * dot + n;
+    }
+    return bias + alpha * dot;
+  }
+
+  float distance_to_code(const uint8_t* code) override {
+    const idx_t i = (code - codes) / code_size;
+    if (code < codes || i >= ix.ntotal) {  // a code from elsewhere: decode it
+      double r = 0;
+      for (size_t j = 0; j < d; ++j) {
+        const int c = (code[j / 2] >> ((j & 1) << 2)) & 0x0F;
+        const float s = (j & 1) ? so[j / 2] : se[j / 2], o = (j & 1) ? oo[j / 2] : oe[j / 2];
+        const float v = o + s * c;
+        r += l2 ? static_cast<double>(zq[j] - v) * (zq[j] - v) : static_cast<double>(zq[j]) * v;
+      }
+      return static_cast<float>(r);
+    }
+    return Finish(
+        wide ? Dot4bitAvx512(code, ae.data(), ao.data(), half) : Dot4bitAvx2(code, ae.data(), ao.data(), half), i);
+  }
+
+  void distances_batch_4(const idx_t i0, const idx_t i1, const idx_t i2, const idx_t i3, float& d0, float& d1,
+                         float& d2, float& d3) override {
+    const uint8_t* c[4] = {codes + i0 * code_size, codes + i1 * code_size, codes + i2 * code_size,
+                           codes + i3 * code_size};
+    float o[4];
+    if (wide) {
+      Dot4bitx4Avx512(c, ae.data(), ao.data(), half, o);
+    } else {
+      Dot4bitx4Avx2(c, ae.data(), ao.data(), half, o);
+    }
+    d0 = Finish(o[0], i0), d1 = Finish(o[1], i1), d2 = Finish(o[2], i2), d3 = Finish(o[3], i3);
+  }
+
+  float symmetric_dis(idx_t i, idx_t j) override {
+    return Sym4bitAvx2(codes + i * code_size, codes + j * code_size, se, so, oe, oo, half, l2);
+  }
+};
+
+struct FoldedSq4Storage final : faiss::IndexScalarQuantizer {
+  bool wide = false;
+  std::vector<float> se, so, oe, oo;
+  mutable std::vector<float> norms;
+  FoldedSq4Storage(const faiss::IndexScalarQuantizer& o, bool wide)
+      : faiss::IndexScalarQuantizer(o), wide(wide), se(o.d / 2), so(o.d / 2), oe(o.d / 2), oo(o.d / 2) {
+    for (size_t j = 0; j < static_cast<size_t>(d); ++j) {
+      const float s = sq.trained[d + j] / 15.0f, off = sq.trained[j] + 0.5f * s;
+      ((j & 1) ? so : se)[j / 2] = s;
+      ((j & 1) ? oo : oe)[j / 2] = off;
+    }
+  }
+  void UpdateNorms() {
+    if (metric_type != faiss::METRIC_L2) return;
+    const idx_t n0 = static_cast<idx_t>(norms.size());
+    norms.resize(ntotal);
+#pragma omp parallel for if (ntotal - n0 > 4096)
+    for (idx_t i = n0; i < ntotal; ++i)
+      norms[i] = Norm4bitAvx2(codes.data() + i * code_size, se.data(), so.data(), d / 2);
+  }
+  void LazyNorms() {
+    if (metric_type == faiss::METRIC_L2) norms.assign(ntotal, std::numeric_limits<float>::quiet_NaN());
+  }
+  void add(idx_t n, const float* x) override {
+    faiss::IndexScalarQuantizer::add(n, x);
+    UpdateNorms();
+  }
+  void add_sa_codes(idx_t n, const uint8_t* x, const idx_t* xids) override {
+    faiss::IndexScalarQuantizer::add_sa_codes(n, x, xids);
+    UpdateNorms();
+  }
+  void reset() override {
+    faiss::IndexScalarQuantizer::reset();
+    norms.clear();
+  }
+  faiss::FlatCodesDistanceComputer* get_FlatCodesDistanceComputer() const override {
+    // L2 before its norms exist: faiss' own computer.
+    if (metric_type == faiss::METRIC_L2 && static_cast<idx_t>(norms.size()) != ntotal) {
+      return faiss::IndexScalarQuantizer::get_FlatCodesDistanceComputer();
+    }
+    return new FoldedSq4Computer(*this, se.data(), so.data(), oe.data(), oo.data(),
+                                 metric_type == faiss::METRIC_L2 ? norms.data() : nullptr, wide);
+  }
+};
+
+// SQ4 runs only the int16 kernels, so it folds only where the dimension weights are alike.
+faiss::IndexScalarQuantizer* MakeFoldedSq4(faiss::IndexScalarQuantizer* sq, bool has_avx512) {
+  if ((sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
+      sq->d % 32 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFinite(*sq)) {
+    return nullptr;
+  }
+  std::vector<float> s(sq->d);
+  for (size_t j = 0; j < s.size(); ++j) s[j] = sq->sq.trained[sq->d + j] / 15.0f;
+  if (!WeightsAlike(s)) return nullptr;
+  // Moved, not copied: the copy below sees empty codes, then takes them.
+  decltype(sq->codes) codes;
+  std::swap(codes, sq->codes);
+  auto* folded = new FoldedSq4Storage(*sq, has_avx512 && sq->d % 64 == 0);
+  std::swap(folded->codes, codes);
+  folded->LazyNorms();
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true)) {
+    T_LOG(INFO) << "tenann: HNSW over SQ4 codes compared with the query folded into the code ranges ("
+                << (folded->wide ? "AVX-512" : "AVX2") << ")";
+  }
+  return folded;
+}
+
 faiss::IndexHNSW* UnwrapHnsw(faiss::Index* index) {
   for (;;) {
     if (auto* m = dynamic_cast<faiss::IndexIDMap*>(index)) {
@@ -486,6 +755,10 @@ size_t FoldedSqExtraBytes(const faiss::Index* storage) {
   if (const auto* s8 = dynamic_cast<const FoldedSq8Storage*>(storage)) {
     return (s8->scale.capacity() + s8->offset.capacity() + s8->norms.capacity()) * sizeof(float);
   }
+  if (const auto* s4 = dynamic_cast<const FoldedSq4Storage*>(storage)) {
+    return (s4->se.capacity() + s4->so.capacity() + s4->oe.capacity() + s4->oo.capacity() + s4->norms.capacity()) *
+           sizeof(float);
+  }
   return 0;
 }
 
@@ -495,6 +768,7 @@ faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq) {
   if (sq == nullptr || !has_avx2) return nullptr;
   // Exactly faiss' own class: a storage already folded, or any other subclass, is left alone.
   if (typeid(*sq) != typeid(faiss::IndexScalarQuantizer)) return nullptr;
+  if (sq->sq.qtype == faiss::ScalarQuantizer::QT_4bit) return MakeFoldedSq4(sq, has_avx512);
   if (sq->sq.qtype != faiss::ScalarQuantizer::QT_8bit ||
       (sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
       sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFinite(*sq)) {

@@ -32,9 +32,10 @@ namespace tenann {
 // or z_j s_j are scaled to int16 and multiplied with the codes by int16 multiply-adds, the same value up to that
 // rounding; L2 then takes sum_j z_j^2 - 2 sum_j (z_j s_j) c_j + sum_j s_j^2 c_j^2, the last term kept per stored
 // code. Code ranges beyond 1e12, or non-finite ones, are left to faiss.
-// Between two codes, as graph construction asks, both are decoded in registers.
+// 4-bit codes (s_j = vdiff_j / 15) fold the same way, through the int16 kernels only: where the weights are not
+// alike they are left to faiss. Between two codes, as graph construction asks, both are decoded in registers.
 //
-// Swaps the storage of an HNSW index over QT_8bit codes and inner product or L2 (under an IDMap or a
+// Swaps the storage of an HNSW index over QT_8bit or QT_4bit codes and inner product or L2 (under an IDMap or a
 // PreTransform too) for one whose distance computer does that, AVX-512 where the CPU has it, AVX2 otherwise.
 // The codes are moved, not copied. Anything else is left as it is. Call it before the index can be searched
 // by another thread: it replaces the storage object.
