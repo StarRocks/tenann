@@ -83,14 +83,11 @@ bool CpuHasAvx2() {
 
 }  // namespace
 
-// The folded storage answers the same distances as faiss's own SQ8 inner product, up to float rounding,
-// and so the same neighbours: the search walks the same graph with the same comparisons.
-TEST(Sq8FoldTest, FoldedSearchMatchesStock) {
-  if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
+void ExpectFoldedSearchMatchesStock(faiss::MetricType metric) {
   for (int d : {32, 48, 1024}) {
     const auto rows = RandomRows(kRows, d, 7);
     const auto queries = RandomRows(kQueries, d, 11);
-    auto index = BuildSq8(d, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows);
+    auto index = BuildSq8(d, metric, faiss::ScalarQuantizer::QT_8bit, rows);
     std::vector<faiss::idx_t> stock_ids;
     const auto stock = Search(*index, queries, &stock_ids);
 
@@ -111,17 +108,21 @@ TEST(Sq8FoldTest, FoldedSearchMatchesStock) {
   }
 }
 
-// Rows added after the fold (a builder adding after its Flush) are inserted with faiss' own code-to-code distances:
-// the folded computer hands them to faiss' computer, so they are the same values, and the grown index still
-// answers as a stock index grown the same way.
-TEST(Sq8FoldTest, AddsAfterTheFoldAsStock) {
+// The folded storage answers the same distances as faiss's own SQ8 inner product and L2, up to float rounding,
+// and so the same neighbours: the search walks the same graph with the same comparisons.
+TEST(Sq8FoldTest, FoldedSearchMatchesStock) {
   if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
+  ExpectFoldedSearchMatchesStock(faiss::METRIC_INNER_PRODUCT);
+  ExpectFoldedSearchMatchesStock(faiss::METRIC_L2);
+}
+
+void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric) {
   const int d = 64;
   const auto rows = RandomRows(kRows, d, 17);
   const auto more = RandomRows(kRows, d, 19);
   const auto queries = RandomRows(kQueries, d, 23);
-  auto stock = BuildSq8(d, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows);
-  auto folded = BuildSq8(d, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows);
+  auto stock = BuildSq8(d, metric, faiss::ScalarQuantizer::QT_8bit, rows);
+  auto folded = BuildSq8(d, metric, faiss::ScalarQuantizer::QT_8bit, rows);
   const faiss::Index* before = folded->storage;
   FoldSq8Storage(folded.get());
   ASSERT_NE(before, folded->storage);
@@ -157,6 +158,15 @@ TEST(Sq8FoldTest, AddsAfterTheFoldAsStock) {
   EXPECT_GE(shared, static_cast<int>(stock_ids.size() * 0.97));
 }
 
+// Rows added after the fold (a builder adding after its Flush) are inserted with faiss' own code-to-code distances:
+// the folded computer hands them to faiss' computer, so they are the same values, and the grown index still
+// answers as a stock index grown the same way.
+TEST(Sq8FoldTest, AddsAfterTheFoldAsStock) {
+  if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
+  ExpectAddsAfterTheFoldAsStock(faiss::METRIC_INNER_PRODUCT);
+  ExpectAddsAfterTheFoldAsStock(faiss::METRIC_L2);
+}
+
 // Under an IDMap, as tenann wraps an index that carries row ids, the HNSW inside is folded.
 TEST(Sq8FoldTest, FoldsThroughAnIdMap) {
   if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
@@ -176,12 +186,11 @@ TEST(Sq8FoldTest, FoldsThroughAnIdMap) {
   EXPECT_NE(before, hnsw->storage);
 }
 
-// Only QT_8bit codes under inner product, in a width the kernels step through, are folded.
+// Only QT_8bit codes under inner product or L2, in a width the kernels step through, are folded.
 TEST(Sq8FoldTest, LeavesOtherIndexesAlone) {
   const auto rows = RandomRows(kRows, 40, 5);
   const auto rows32 = RandomRows(kRows, 32, 5);
   std::vector<std::unique_ptr<faiss::IndexHNSWSQ>> untouched;
-  untouched.push_back(BuildSq8(32, faiss::METRIC_L2, faiss::ScalarQuantizer::QT_8bit, rows32));
   untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit_uniform, rows32));
   untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_4bit, rows32));
   untouched.push_back(BuildSq8(40, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows));
