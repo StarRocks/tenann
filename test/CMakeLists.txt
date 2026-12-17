@@ -46,6 +46,7 @@ set(TENANN_TEST_SRC
     store/test_index_file_writer.cc
     searcher/test_file_reader_search.cc
     thirdparty/test_fmt.cc
+    thirdparty/test_faiss_pq_train.cc
     util/test_runtime_profile.cc
     util/test_bruteforce_search.cc
     util/test_distance_util.cc
