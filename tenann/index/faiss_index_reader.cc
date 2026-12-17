@@ -19,7 +19,7 @@
 
 #include "tenann/index/faiss_index_reader.h"
 
-#include "tenann/index/internal/sq8_fold.h"
+#include "tenann/index/internal/sq_fold.h"
 #include <algorithm>
 
 #include "faiss/Index.h"
@@ -48,7 +48,7 @@ IndexRef FaissIndexReader::ReadIndexFile(const std::string& path) {
         // measured here is deserialization proper.
         faiss::ZeroCopyIOReader io_reader(zc.data, static_cast<size_t>(zc.size));
         raw_index = faiss::read_index(&io_reader, faiss::IO_FLAG_READ_ONLY);
-        FoldSq8Storage(raw_index);
+        FoldSqStorage(raw_index);
         total_sw.stop();
         read_timing_stats_.init_index_ns += static_cast<int64_t>(total_sw.elapsed_time());
         // The index holds views into the staged buffer, so the owner token has to outlive
@@ -63,7 +63,7 @@ IndexRef FaissIndexReader::ReadIndexFile(const std::string& path) {
       // Cannot use MMAP with remote FS, use IO_FLAG_READ_ONLY instead.
       FaissIOReaderAdapter io_reader(file_reader_);
       raw_index = faiss::read_index(&io_reader, faiss::IO_FLAG_READ_ONLY);
-        FoldSq8Storage(raw_index);
+        FoldSqStorage(raw_index);
       total_sw.stop();
       // io_reader tracks cumulative I/O time inside Read() calls.
       // Subtract in signed int64_t and clamp at 0: per-call stopwatch overhead
@@ -76,7 +76,7 @@ IndexRef FaissIndexReader::ReadIndexFile(const std::string& path) {
       // Local file path: use MMAP for best performance.
       // MMAP makes disk I/O lazy (page faults), so we report total time as read_file_ns.
       raw_index = faiss::read_index(path.c_str(), faiss::IO_FLAG_MMAP);
-      FoldSq8Storage(raw_index);
+      FoldSqStorage(raw_index);
       total_sw.stop();
       read_timing_stats_.read_file_ns += static_cast<int64_t>(total_sw.elapsed_time());
     }
