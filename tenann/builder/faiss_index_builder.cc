@@ -17,6 +17,7 @@
  * under the License.
  */
 
+#include "tenann/index/internal/sq8_fold.h"
 #include "faiss_index_builder.h"
 
 #include <sstream>
@@ -127,6 +128,8 @@ IndexBuilder& FaissIndexBuilder::Flush() {
     T_LOG_IF(ERROR, is_closed_) << "index builder has already been closed";
     T_LOG_IF(ERROR, index_ref_ == nullptr) << "index has not been built";
 
+    // Before the write: the writer may publish the index to the cache, where it is searched.
+    FoldSq8Storage(static_cast<faiss::Index*>(index_ref_->index_raw()));
     index_writer_->WriteIndex(index_ref_, index_save_path_, memory_only_);
   }
   CATCH_FAISS_ERROR;
