@@ -19,6 +19,7 @@
 #include <immintrin.h>
 
 #include <atomic>
+#include <memory>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -96,15 +97,20 @@ __attribute__((target("avx512f,avx512bw"))) void Dot4Avx512(const uint8_t* const
 }
 
 struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
+  const faiss::IndexScalarQuantizer& ix;
   const size_t d;
   const float* vmin;
   const float* vdiff;
   const bool wide;
   std::vector<float> qf;
   float bias = 0;
+  // faiss' own computer, for the code-to-code distances graph construction asks for; made on first use, so a
+  // search, which never asks for them, does not pay for it.
+  std::unique_ptr<faiss::FlatCodesDistanceComputer> stock;
 
   FoldedSq8Computer(const faiss::IndexScalarQuantizer& ix, bool wide)
       : faiss::FlatCodesDistanceComputer(ix.codes.data(), ix.code_size),
+        ix(ix),
         d(ix.d),
         vmin(ix.sq.trained.data()),
         vdiff(ix.sq.trained.data() + ix.d),
@@ -137,17 +143,14 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
     d0 = bias + o[0], d1 = bias + o[1], d2 = bias + o[2], d3 = bias + o[3];
   }
 
-  // Between two stored vectors (graph construction only): both decoded.
+  // Between two stored vectors: graph construction asks for these when rows are added to a folded index (a
+  // builder adding after its Flush). faiss' own computer answers them, through its SIMD decode and with its values;
+  // the qualified call skips the override, which would build another folded computer.
   float symmetric_dis(idx_t i, idx_t j) override {
-    const uint8_t* a = codes + i * code_size;
-    const uint8_t* b = codes + j * code_size;
-    float s = 0;
-    for (size_t k = 0; k < d; ++k) {
-      const float x = vmin[k] + vdiff[k] * (a[k] + 0.5f) / 255.0f;
-      const float y = vmin[k] + vdiff[k] * (b[k] + 0.5f) / 255.0f;
-      s += x * y;
+    if (stock == nullptr) {
+      stock.reset(ix.faiss::IndexScalarQuantizer::get_FlatCodesDistanceComputer());
     }
-    return s;
+    return stock->symmetric_dis(i, j);
   }
 };
 

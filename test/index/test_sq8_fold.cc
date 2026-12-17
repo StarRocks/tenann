@@ -111,6 +111,52 @@ TEST(Sq8FoldTest, FoldedSearchMatchesStock) {
   }
 }
 
+// Rows added after the fold (a builder adding after its Flush) are inserted with faiss' own code-to-code distances:
+// the folded computer hands them to faiss' computer, so they are the same values, and the grown index still
+// answers as a stock index grown the same way.
+TEST(Sq8FoldTest, AddsAfterTheFoldAsStock) {
+  if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
+  const int d = 64;
+  const auto rows = RandomRows(kRows, d, 17);
+  const auto more = RandomRows(kRows, d, 19);
+  const auto queries = RandomRows(kQueries, d, 23);
+  auto stock = BuildSq8(d, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows);
+  auto folded = BuildSq8(d, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows);
+  const faiss::Index* before = folded->storage;
+  FoldSq8Storage(folded.get());
+  ASSERT_NE(before, folded->storage);
+  stock->add(kRows, more.data());
+  folded->add(kRows, more.data());
+  ASSERT_EQ(2 * kRows, folded->storage->ntotal);
+
+  auto* stock_codes = dynamic_cast<faiss::IndexFlatCodes*>(stock->storage);
+  auto* folded_codes = dynamic_cast<faiss::IndexFlatCodes*>(folded->storage);
+  ASSERT_NE(nullptr, stock_codes);
+  ASSERT_NE(nullptr, folded_codes);
+  std::unique_ptr<faiss::FlatCodesDistanceComputer> a(stock_codes->get_FlatCodesDistanceComputer());
+  std::unique_ptr<faiss::FlatCodesDistanceComputer> b(folded_codes->get_FlatCodesDistanceComputer());
+  for (faiss::idx_t i = 0; i < 2 * kRows; i += 97) {
+    for (faiss::idx_t j = 1; j < 2 * kRows; j += 131) {
+      EXPECT_EQ(a->symmetric_dis(i, j), b->symmetric_dis(i, j)) << "i=" << i << " j=" << j;
+    }
+  }
+
+  std::vector<faiss::idx_t> stock_ids, folded_ids;
+  const auto x = Search(*stock, queries, &stock_ids);
+  const auto y = Search(*folded, queries, &folded_ids);
+  int shared = 0;
+  for (int q = 0; q < kQueries; q++) {
+    for (int i = 0; i < kTopK; i++) {
+      for (int j = 0; j < kTopK; j++) {
+        shared += stock_ids[q * kTopK + i] == folded_ids[q * kTopK + j];
+      }
+    }
+  }
+  // The inserts compare the new rows with the folded query distances, the same up to rounding, so the two graphs
+  // may differ by a link where two distances tie; the neighbours they return are the same but for such ties.
+  EXPECT_GE(shared, static_cast<int>(stock_ids.size() * 0.97));
+}
+
 // Under an IDMap, as tenann wraps an index that carries row ids, the HNSW inside is folded.
 TEST(Sq8FoldTest, FoldsThroughAnIdMap) {
   if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
