@@ -19,7 +19,6 @@
 #include <immintrin.h>
 
 #include <atomic>
-#include <memory>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -155,6 +154,59 @@ __attribute__((target("avx512f,avx512bw"))) void L2Fold4Avx512(const uint8_t* co
   for (int k = 0; k < 4; ++k) out[k] = _mm512_reduce_add_ps(a[k]);
 }
 
+// Between two codes, decoded in registers: L2 sum_j (s_j (c_j - c'_j))^2; inner product
+// sum_j (o_j + s_j c_j) (o_j + s_j c'_j).
+__attribute__((target("avx2,fma"))) float L2SymAvx2(const uint8_t* c1, const uint8_t* c2, const float* sc, size_t d) {
+  __m256 a = _mm256_setzero_ps();
+  for (size_t i = 0; i < d; i += 8) {
+    const __m256i x = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c1 + i)));
+    const __m256i y = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c2 + i)));
+    const __m256 t = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(x, y)), _mm256_loadu_ps(sc + i));
+    a = _mm256_fmadd_ps(t, t, a);
+  }
+  return hsum256(a);
+}
+
+__attribute__((target("avx512f,avx512bw"))) float L2SymAvx512(const uint8_t* c1, const uint8_t* c2, const float* sc,
+                                                              size_t d) {
+  __m512 a = _mm512_setzero_ps();
+  for (size_t i = 0; i < d; i += 16) {
+    const __m512i x = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c1 + i)));
+    const __m512i y = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c2 + i)));
+    const __m512 t = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(x, y)), _mm512_loadu_ps(sc + i));
+    a = _mm512_fmadd_ps(t, t, a);
+  }
+  return _mm512_reduce_add_ps(a);
+}
+
+__attribute__((target("avx2,fma"))) float IPSymAvx2(const uint8_t* c1, const uint8_t* c2, const float* sc,
+                                                    const float* off, size_t d) {
+  __m256 a = _mm256_setzero_ps();
+  for (size_t i = 0; i < d; i += 8) {
+    const __m256 sv = _mm256_loadu_ps(sc + i), ov = _mm256_loadu_ps(off + i);
+    const __m256 x = _mm256_fmadd_ps(
+        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c1 + i)))), sv, ov);
+    const __m256 y = _mm256_fmadd_ps(
+        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c2 + i)))), sv, ov);
+    a = _mm256_fmadd_ps(x, y, a);
+  }
+  return hsum256(a);
+}
+
+__attribute__((target("avx512f,avx512bw"))) float IPSymAvx512(const uint8_t* c1, const uint8_t* c2, const float* sc,
+                                                              const float* off, size_t d) {
+  __m512 a = _mm512_setzero_ps();
+  for (size_t i = 0; i < d; i += 16) {
+    const __m512 sv = _mm512_loadu_ps(sc + i), ov = _mm512_loadu_ps(off + i);
+    const __m512 x = _mm512_fmadd_ps(
+        _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c1 + i)))), sv, ov);
+    const __m512 y = _mm512_fmadd_ps(
+        _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c2 + i)))), sv, ov);
+    a = _mm512_fmadd_ps(x, y, a);
+  }
+  return _mm512_reduce_add_ps(a);
+}
+
 struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
   const faiss::IndexScalarQuantizer& ix;
   const size_t d;
@@ -164,9 +216,6 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
   const bool l2;
   std::vector<float> qf;  // inner product: q_j s_j; L2: z_j = q_j - o_j
   float bias = 0;         // inner product: sum_j q_j o_j
-  // faiss' own computer, for the code-to-code distances graph construction asks for; made on first use, so a
-  // search, which never asks for them, does not pay for it.
-  std::unique_ptr<faiss::FlatCodesDistanceComputer> stock;
 
   FoldedSq8Computer(const faiss::IndexScalarQuantizer& ix, const float* sc, const float* off, bool wide)
       : faiss::FlatCodesDistanceComputer(ix.codes.data(), ix.code_size),
@@ -218,14 +267,12 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
     d0 = bias + o[0], d1 = bias + o[1], d2 = bias + o[2], d3 = bias + o[3];
   }
 
-  // Between two stored vectors: graph construction asks for these when rows are added to a folded index (a
-  // builder adding after its Flush). faiss' own computer answers them, through its SIMD decode and with its values;
-  // the qualified call skips the override, which would build another folded computer.
+  // Between two stored vectors, which graph construction asks for: decoded in registers.
   float symmetric_dis(idx_t i, idx_t j) override {
-    if (stock == nullptr) {
-      stock.reset(ix.faiss::IndexScalarQuantizer::get_FlatCodesDistanceComputer());
-    }
-    return stock->symmetric_dis(i, j);
+    const uint8_t* a = codes + i * code_size;
+    const uint8_t* b = codes + j * code_size;
+    if (l2) return wide ? L2SymAvx512(a, b, sc, d) : L2SymAvx2(a, b, sc, d);
+    return wide ? IPSymAvx512(a, b, sc, off, d) : IPSymAvx2(a, b, sc, off, d);
   }
 };
 
@@ -259,31 +306,38 @@ faiss::IndexHNSW* UnwrapHnsw(faiss::Index* index) {
 
 }  // namespace
 
-void FoldSq8Storage(faiss::Index* index) {
+faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq) {
   static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   static const bool has_avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
-  if (index == nullptr || !has_avx2) return;
-  faiss::IndexHNSW* hnsw = UnwrapHnsw(index);
-  if (hnsw == nullptr || !hnsw->own_fields || hnsw->storage == nullptr) return;
+  if (sq == nullptr || !has_avx2) return nullptr;
   // Exactly faiss' own class: a storage already folded, or any other subclass, is left alone.
-  if (typeid(*hnsw->storage) != typeid(faiss::IndexScalarQuantizer)) return;
-  auto* sq = static_cast<faiss::IndexScalarQuantizer*>(hnsw->storage);
+  if (typeid(*sq) != typeid(faiss::IndexScalarQuantizer)) return nullptr;
   if (sq->sq.qtype != faiss::ScalarQuantizer::QT_8bit ||
       (sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
       sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d) {
-    return;
+    return nullptr;
   }
   // Moved, not copied: the copy below sees empty codes, then takes them.
   decltype(sq->codes) codes;
   std::swap(codes, sq->codes);
   auto* folded = new FoldedSq8Storage(*sq, has_avx512 && sq->d % 32 == 0);
   std::swap(folded->codes, codes);
-  hnsw->storage = folded;
-  delete sq;
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true)) {
-    T_LOG(INFO) << "tenann: HNSW over SQ8 codes searched with the query folded into the code ranges ("
+    T_LOG(INFO) << "tenann: HNSW over SQ8 codes compared with the query folded into the code ranges ("
                 << (folded->wide ? "AVX-512" : "AVX2") << ")";
+  }
+  return folded;
+}
+
+void FoldSq8Storage(faiss::Index* index) {
+  if (index == nullptr) return;
+  faiss::IndexHNSW* hnsw = UnwrapHnsw(index);
+  if (hnsw == nullptr || !hnsw->own_fields || hnsw->storage == nullptr) return;
+  auto* sq = dynamic_cast<faiss::IndexScalarQuantizer*>(hnsw->storage);
+  if (faiss::IndexScalarQuantizer* folded = MakeFoldedSq(sq)) {
+    hnsw->storage = folded;
+    delete sq;
   }
 }
 
@@ -295,6 +349,8 @@ namespace tenann {
 
 // The kernels are x86 only: elsewhere faiss' own distance computer serves.
 void FoldSq8Storage(faiss::Index*) {}
+
+faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer*) { return nullptr; }
 
 }  // namespace tenann
 

@@ -138,7 +138,8 @@ void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric) {
   std::unique_ptr<faiss::FlatCodesDistanceComputer> b(folded_codes->get_FlatCodesDistanceComputer());
   for (faiss::idx_t i = 0; i < 2 * kRows; i += 97) {
     for (faiss::idx_t j = 1; j < 2 * kRows; j += 131) {
-      EXPECT_EQ(a->symmetric_dis(i, j), b->symmetric_dis(i, j)) << "i=" << i << " j=" << j;
+      const float x = a->symmetric_dis(i, j);
+      EXPECT_NEAR(x, b->symmetric_dis(i, j), 1e-4F * (1.0F + std::fabs(x))) << "i=" << i << " j=" << j;
     }
   }
 
@@ -158,13 +159,47 @@ void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric) {
   EXPECT_GE(shared, static_cast<int>(stock_ids.size() * 0.97));
 }
 
-// Rows added after the fold (a builder adding after its Flush) are inserted with faiss' own code-to-code distances:
-// the folded computer hands them to faiss' computer, so they are the same values, and the grown index still
-// answers as a stock index grown the same way.
+// Rows added after the fold (a builder adding after its Flush) are inserted with code-to-code distances decoded in
+// registers, faiss' values up to float rounding, and the grown index still answers as a stock index grown the same
+// way.
 TEST(Sq8FoldTest, AddsAfterTheFoldAsStock) {
   if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
   ExpectAddsAfterTheFoldAsStock(faiss::METRIC_INNER_PRODUCT);
   ExpectAddsAfterTheFoldAsStock(faiss::METRIC_L2);
+}
+
+void ExpectCodeToCodeMatchesStock(faiss::ScalarQuantizer::QuantizerType qtype, faiss::MetricType metric, int d) {
+  const auto rows = RandomRows(kRows, d, 29);
+  auto stock = BuildSq8(d, metric, qtype, rows);
+  auto folded = BuildSq8(d, metric, qtype, rows);
+  FoldSq8Storage(folded.get());
+  auto* a_codes = dynamic_cast<faiss::IndexFlatCodes*>(stock->storage);
+  auto* b_codes = dynamic_cast<faiss::IndexFlatCodes*>(folded->storage);
+  ASSERT_NE(nullptr, a_codes);
+  ASSERT_NE(nullptr, b_codes);
+  ASSERT_NE(typeid(*a_codes), typeid(*b_codes)) << "d=" << d;
+  std::unique_ptr<faiss::FlatCodesDistanceComputer> a(a_codes->get_FlatCodesDistanceComputer());
+  std::unique_ptr<faiss::FlatCodesDistanceComputer> b(b_codes->get_FlatCodesDistanceComputer());
+  for (faiss::idx_t i = 0; i < kRows; i += 97) {
+    for (faiss::idx_t j = 1; j < kRows; j += 131) {
+      const float x = a->symmetric_dis(i, j);
+      // An inner product near zero cancels large terms: its rounding scales with |x_i| |x_j|, not with x.
+      const float tol = metric == faiss::METRIC_L2
+                            ? 1e-4F * (1.0F + x)
+                            : 1e-6F * (1.0F + std::sqrt(std::fabs(a->symmetric_dis(i, i) * a->symmetric_dis(j, j))));
+      EXPECT_NEAR(x, b->symmetric_dis(i, j), tol)
+          << "qtype=" << qtype << " metric=" << metric << " d=" << d << " i=" << i << " j=" << j;
+    }
+  }
+}
+
+// Code-to-code distances, which graph construction asks for, are decoded in registers: faiss' values up to float
+// rounding. d = 48 takes the AVX2 kernels, d = 1024 the AVX-512 ones where the CPU has them.
+TEST(Sq8FoldTest, FoldedCodeToCodeMatchesStock) {
+  if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
+  for (auto metric : {faiss::METRIC_INNER_PRODUCT, faiss::METRIC_L2}) {
+    for (int d : {48, 1024}) ExpectCodeToCodeMatchesStock(faiss::ScalarQuantizer::QT_8bit, metric, d);
+  }
 }
 
 // Under an IDMap, as tenann wraps an index that carries row ids, the HNSW inside is folded.
