@@ -108,10 +108,44 @@ diff --git a/faiss/IndexHNSW.cpp b/faiss/IndexHNSW.cpp
  }
  
  /**************************************************************
+diff --git a/faiss/impl/AuxIndexStructures.cpp b/faiss/impl/AuxIndexStructures.cpp
+--- a/faiss/impl/AuxIndexStructures.cpp
++++ b/faiss/impl/AuxIndexStructures.cpp
+@@ -246,6 +246,8 @@
+ }
+ 
+ bool TimeoutCallback::want_interrupt() {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> guard(mutex);
+     if (timeout == 0) {
+         return false;
+     }
+diff --git a/faiss/impl/AuxIndexStructures.h b/faiss/impl/AuxIndexStructures.h
+--- a/faiss/impl/AuxIndexStructures.h
++++ b/faiss/impl/AuxIndexStructures.h
+@@ -146,12 +146,7 @@
+ 
+     static void clear_instance();
+ 
+-    /** check if:
+-     * - an interrupt callback is set
+-     * - the callback returns true
+-     * if this is the case, then throw an exception. Should not be called
+-     * from multiple threads.
+-     */
++    /// Concurrent calls require a thread-safe want_interrupt().
+     static void check();
+ 
+     /// same as check() but return true if is interrupted instead of
 diff --git a/faiss/impl/ProductQuantizer.cpp b/faiss/impl/ProductQuantizer.cpp
 --- a/faiss/impl/ProductQuantizer.cpp
 +++ b/faiss/impl/ProductQuantizer.cpp
-@@ -12,6 +12,7 @@
+@@ -9,9 +9,12 @@
+ 
+ #include <faiss/impl/ProductQuantizer.h>
+ 
++#include <omp.h>
++#include <atomic>
  #include <cstddef>
  #include <cstdio>
  #include <cstring>
@@ -119,7 +153,55 @@ diff --git a/faiss/impl/ProductQuantizer.cpp b/faiss/impl/ProductQuantizer.cpp
  #include <memory>
  #include <type_traits>
  
-@@ -821,20 +822,43 @@
+@@ -141,8 +144,8 @@
+             }
+         }
+ 
+-        std::unique_ptr<float[]> xslice(new float[n * dsub]);
+-        for (size_t m = 0; m < M; m++) {
++        const auto train_slice = [&](size_t m) {
++            std::unique_ptr<float[]> xslice(new float[n * dsub]);
+             for (size_t j = 0; j < n; j++)
+                 memcpy(xslice.get() + j * dsub,
+                        x + j * d + m * dsub,
+@@ -150,7 +153,6 @@
+ 
+             Clustering clus(dsub, ksub, cp);
+ 
+-            // we have some initialization for the centroids
+             if (final_train_type != Train_default) {
+                 clus.centroids.resize(dsub * ksub);
+             }
+@@ -187,6 +189,28 @@
+             IndexFlatL2 index(dsub);
+             clus.train(n, xslice.get(), assign_index ? *assign_index : index);
+             set_params(clus.centroids.data(), m);
++        };
++
++        if (!assign_index && x != centroids.data() && M > 1 &&
++            M * 8 >= static_cast<size_t>(omp_get_max_threads())) {
++            std::exception_ptr ex;
++            std::atomic<bool> failed{false};
++#pragma omp parallel for
++            for (int64_t m = 0; m < static_cast<int64_t>(M); m++) {
++                if (failed) {
++                    continue;
++                }
++                try {
++                    train_slice(m);
++                } catch (...) {
++                    omp_capture_exception(ex, [&] { failed = true; });
++                }
++            }
++            omp_rethrow_if_exception(ex);
++        } else {
++            for (size_t m = 0; m < M; m++) {
++                train_slice(m);
++            }
+         }
+ 
+     } else {
+@@ -821,20 +845,43 @@
  }
  
  void ProductQuantizer::compute_sdc_table() {
