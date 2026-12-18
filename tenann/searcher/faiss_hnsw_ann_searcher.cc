@@ -36,6 +36,7 @@
 #include "tenann/common/logging.h"
 #include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/metric_util.h"
+#include "tenann/index/internal/rabitq_util.h"
 #include "tenann/index/parameter_serde.h"
 #include "tenann/searcher/internal/id_filter_adapter.h"
 #include "tenann/store/index_meta.h"
@@ -350,9 +351,11 @@ void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, i
     const float* x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data),
                                         query_vector.size, &query_scratch);
     if (faiss_transform_ != nullptr) {
-      const float* xt = reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_)
-                            ->apply_chain(ANN_SEARCHER_QUERY_COUNT, x);
-      std::unique_ptr<const float[]> del(xt == x ? nullptr : xt);
+      // One query: transformed here, outside any OpenMP region (faiss' Hadamard rotation has one).
+      std::vector<float> transform_scratch;
+      const float* xt = rabitq::ApplyChainToOne(
+          *reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_), x,
+          &transform_scratch);
       // search through the transformed vector
       reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_)
           ->search(ANN_SEARCHER_QUERY_COUNT, xt, k, reinterpret_cast<float*>(result_distances),
@@ -434,9 +437,10 @@ void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float rang
     const float* x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data),
                                         query_vector.size, &query_scratch);
     if (faiss_transform_ != nullptr) {
-      const float* xt = reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_)
-                            ->apply_chain(ANN_SEARCHER_QUERY_COUNT, x);
-      std::unique_ptr<const float[]> del(xt == x ? nullptr : xt);
+      std::vector<float> transform_scratch;
+      const float* xt = rabitq::ApplyChainToOne(
+          *reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_), x,
+          &transform_scratch);
       // Search with the transformed vector
       detail::IndexHnswRangeSearch(*reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_),
                                    ANN_SEARCHER_QUERY_COUNT, xt, radius, limit, result_ids,

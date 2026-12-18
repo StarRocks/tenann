@@ -34,6 +34,8 @@
 
 #include "faiss/Index.h"
 #include "faiss/IndexIVFPQR.h"
+#include "faiss/IndexIVFRaBitQ.h"
+#include "faiss/IndexPreTransform.h"
 #include "faiss/MetaIndexes.h"
 #include "faiss/impl/FaissAssert.h"
 #include "faiss/impl/FaissException.h"
@@ -227,6 +229,57 @@ static void read_ivfpq(IndexIVFPQ* ivpq, IOReader* f, uint32_t h, int io_flags,
       }
     }
   }
+}
+
+Index* read_ivf_rabitq_with_block_cache(IOReader* f, tenann::IndexCache* index_cache,
+                                        tenann::IndexFileReaderPtr file_reader) {
+  // The transform chain: an IVF-RaBitQ index always has its rotation in one.
+  uint32_t h;
+  READ1(h);
+  FAISS_THROW_IF_NOT_FMT(h == fourcc("IxPT"),
+                         "an IVF-RaBitQ index starts with its transform chain (IxPT), got %s",
+                         fourcc_inv_printable(h).c_str());
+  auto index_pt = std::make_unique<IndexPreTransform>();
+  index_pt->own_fields = true;
+  read_index_header(index_pt.get(), f);
+  int nt;
+  READ1(nt);
+  for (int i = 0; i < nt; i++) {
+    index_pt->chain.push_back(read_VectorTransform(f));
+  }
+
+  // The IndexIVFRaBitQ, read as faiss reads it, except for its inverted lists.
+  READ1(h);
+  FAISS_THROW_IF_NOT_FMT(h == fourcc("Iwrq") || h == fourcc("Iwrr"),
+                         "expected an IndexIVFRaBitQ (Iwrq or Iwrr), got %s",
+                         fourcc_inv_printable(h).c_str());
+  auto ivrq = std::make_unique<IndexIVFRaBitQ>();
+  read_ivf_header(ivrq.get(), f);
+  READ1(ivrq->rabitq.d);
+  READ1(ivrq->rabitq.code_size);
+  int metric_type;
+  READ1(metric_type);
+  ivrq->rabitq.metric_type = static_cast<MetricType>(metric_type);
+  if (h == fourcc("Iwrr")) {
+    READ1(ivrq->rabitq.nb_bits);
+  } else {
+    ivrq->rabitq.nb_bits = 1;
+  }
+  FAISS_THROW_IF_NOT_FMT(ivrq->rabitq.d == static_cast<size_t>(ivrq->d),
+                         "RaBitQuantizer dimension mismatch: rabitq.d=%zu vs index d=%d",
+                         ivrq->rabitq.d, ivrq->d);
+  READ1(ivrq->code_size);
+  READ1_BOOL(ivrq->by_residual);
+  READ1(ivrq->qb);
+  FAISS_THROW_IF_NOT_FMT(ivrq->qb <= 8, "invalid RaBitQ qb=%d (must be in [0, 8])", ivrq->qb);
+  ivrq->rabitq.code_size = ivrq->rabitq.compute_code_size(ivrq->d, ivrq->rabitq.nb_bits);
+  ivrq->code_size = ivrq->rabitq.code_size;
+  // The lists hold, per list, the codes and then the row ids, whatever the code format is; the
+  // block cache only needs the code size.
+  read_InvertedLists(ivrq.get(), f, IO_FLAG_READ_ONLY, /*cache_index_block=*/true, index_cache,
+                     std::move(file_reader));
+  index_pt->index = ivrq.release();
+  return index_pt.release();
 }
 
 #define INVALID_OFFSET (size_t)(-1)

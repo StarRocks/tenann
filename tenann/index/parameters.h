@@ -108,6 +108,29 @@ struct FaissIvfSqSearchParams {
   void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
 };
 
+struct FaissIvfRaBitQIndexParams {
+  DEFINE_OPTIONAL_PARAM(size_t, nlist, 16);
+  // Bits stored per (rotated) dimension. Only 1 is accepted for now.
+  DEFINE_OPTIONAL_PARAM(int, rabitq_nbits, 1);
+
+  void Validate() {
+    ASSERT_PARAM_IN_RANGE(nlist, 1, INT_MAX);
+    T_CHECK(rabitq_nbits == 1) << "only 1-bit RaBitQ is supported, got rabitq_nbits "
+                               << rabitq_nbits;
+  }
+};
+
+struct FaissIvfRaBitQSearchParams {
+  DEFINE_OPTIONAL_PARAM(size_t, nprobe, 1);
+  DEFINE_OPTIONAL_PARAM(size_t, max_codes, 0);
+
+  void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
+};
+
+/// Bits the query is quantized to when it is compared with RaBitQ codes. Fixed for now: the file
+/// records it, so a later version can let a query override it without changing old files.
+constexpr int kRaBitQQueryBits = 4;
+
 /**
  * Scalar/Product quantizer type for HNSW index.
  * Used by FaissHnswIndexParams::quantizer.
@@ -116,12 +139,14 @@ struct FaissIvfSqSearchParams {
  * - kSQ4:  4-bit scalar quantization (ScalarQuantizer::QT_4bit).
  * - kSQ8:  8-bit scalar quantization (ScalarQuantizer::QT_8bit).
  * - kPQ:   Product quantization with m_pq sub-quantizers and nbits_pq bits each.
+ * - kRaBitQ: RaBitQ, rabitq_nbits per dimension of the Hadamard-rotated rows.
  */
 enum class ScalarQuantizerType : int {
   kFlat = 0,
   kSQ4 = 1,
   kSQ8 = 2,
   kPQ = 3,
+  kRaBitQ = 4,
 };
 
 /** Parameters for faiss HNSW */
@@ -135,11 +160,18 @@ struct FaissHnswIndexParams {
   DEFINE_OPTIONAL_PARAM(int, m_pq, 0);
   // nbits_pq: number of bits per PQ sub-quantizer code, in [4, 16].
   DEFINE_OPTIONAL_PARAM(int, nbits_pq, 8);
+  // RaBitQ: bits stored per (rotated) dimension, only used when quantizer == kRaBitQ. Only 1 is
+  // accepted for now.
+  DEFINE_OPTIONAL_PARAM(int, rabitq_nbits, 1);
 
   void Validate() {
     ASSERT_PARAM_IN_RANGE(M, 1, 65536);
     ASSERT_PARAM_IN_RANGE(efConstruction, 1, 65536);
-    ASSERT_PARAM_IN_RANGE(quantizer, 0, 3);
+    ASSERT_PARAM_IN_RANGE(quantizer, 0, 4);
+    if (quantizer == static_cast<int>(ScalarQuantizerType::kRaBitQ)) {
+      T_CHECK(rabitq_nbits == 1) << "only 1-bit RaBitQ is supported, got rabitq_nbits "
+                                 << rabitq_nbits;
+    }
     if (quantizer == static_cast<int>(ScalarQuantizerType::kPQ)) {
       ASSERT_PARAM_IN_RANGE(m_pq, 1, 1024);
       ASSERT_PARAM_IN_RANGE(nbits_pq, 4, 16);
