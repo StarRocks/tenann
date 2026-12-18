@@ -18,7 +18,9 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -207,6 +209,73 @@ __attribute__((target("avx512f,avx512bw"))) float IPSymAvx512(const uint8_t* c1,
   return _mm512_reduce_add_ps(a);
 }
 
+// sum_j a_j c_j with a_j int16: the query folded and scaled to int16, codes widened to int16, multiplied in pairs
+// into int32 lanes (madd). A lane holds at most d/16 pair sums of 2 * 255 * |a| (AVX2; AVX-512 half as many),
+// which the scale of a keeps below 2^31; the lanes are summed as floats.
+__attribute__((target("avx2,fma"))) float DotI16Avx2(const uint8_t* c, const int16_t* a, size_t d) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < d; i += 16) {
+    const __m256i cw = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + i)));
+    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(cw, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i))));
+  }
+  return hsum256(_mm256_cvtepi32_ps(acc));
+}
+
+__attribute__((target("avx2,fma"))) void DotI16x4Avx2(const uint8_t* const* c, const int16_t* a, size_t d, float* out) {
+  __m256i acc[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
+  for (size_t i = 0; i < d; i += 16) {
+    const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+    for (int k = 0; k < 4; ++k) {
+      const __m256i cw = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c[k] + i)));
+      acc[k] = _mm256_add_epi32(acc[k], _mm256_madd_epi16(cw, av));
+    }
+  }
+  for (int k = 0; k < 4; ++k) out[k] = hsum256(_mm256_cvtepi32_ps(acc[k]));
+}
+
+__attribute__((target("avx512f,avx512bw"))) float DotI16Avx512(const uint8_t* c, const int16_t* a, size_t d) {
+  __m512i acc = _mm512_setzero_si512();
+  for (size_t i = 0; i < d; i += 32) {
+    const __m512i cw = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + i)));
+    acc = _mm512_add_epi32(acc, _mm512_madd_epi16(cw, _mm512_loadu_si512(a + i)));
+  }
+  return _mm512_reduce_add_ps(_mm512_cvtepi32_ps(acc));
+}
+
+__attribute__((target("avx512f,avx512bw"))) void DotI16x4Avx512(const uint8_t* const* c, const int16_t* a, size_t d,
+                                                                float* out) {
+  __m512i acc[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()};
+  for (size_t i = 0; i < d; i += 32) {
+    const __m512i av = _mm512_loadu_si512(a + i);
+    for (int k = 0; k < 4; ++k) {
+      const __m512i cw = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c[k] + i)));
+      acc[k] = _mm512_add_epi32(acc[k], _mm512_madd_epi16(cw, av));
+    }
+  }
+  for (int k = 0; k < 4; ++k) out[k] = _mm512_reduce_add_ps(_mm512_cvtepi32_ps(acc[k]));
+}
+
+// Dimension weights s_j^2 alike enough for one int16 scale: the widest no more than 16x the median. Where one range
+// is far wider than the median (an outlier dimension), the narrow ones would round to a few steps.
+bool WeightsAlike(const std::vector<float>& s) {
+  if (s.empty()) return false;
+  std::vector<float> w(s.size());
+  for (size_t j = 0; j < s.size(); ++j) w[j] = s[j] * s[j];
+  const float wmax = *std::max_element(w.begin(), w.end());
+  std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+  const float wmed = w[w.size() / 2];
+  return wmed > 0 && wmax <= 16.0f * wmed;
+}
+
+// Ranges far beyond any embedding (1e30 rows) would overflow the folded multipliers and their int16 scale; faiss
+// keeps those.
+bool RangesFinite(const faiss::IndexScalarQuantizer& sq) {
+  for (float v : sq.sq.trained) {
+    if (!std::isfinite(v) || std::fabs(v) > 1e12f) return false;
+  }
+  return true;
+}
+
 struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
   const faiss::IndexScalarQuantizer& ix;
   const size_t d;
@@ -214,10 +283,15 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
   const float* off;  // o_j = vmin_j + 0.5 s_j: code c decodes to o_j + s_j c
   const bool wide;
   const bool l2;
-  std::vector<float> qf;  // inner product: q_j s_j; L2: z_j = q_j - o_j
-  float bias = 0;         // inner product: sum_j q_j o_j
+  // Inner product with dimension weights alike: the int16 kernels. L2 keeps the float kernels, which sum
+  // (z_j - s_j c_j)^2 directly: an int16 L2 would subtract terms far larger than the distance they leave.
+  const bool use_int16;
+  std::vector<float> qf;    // inner product: q_j s_j; L2: z_j = q_j - o_j
+  std::vector<int16_t> qa;  // int16 kernels: qf over alpha
+  float alpha = 1;
+  float bias = 0;  // inner product: sum_j q_j o_j
 
-  FoldedSq8Computer(const faiss::IndexScalarQuantizer& ix, const float* sc, const float* off, bool wide)
+  FoldedSq8Computer(const faiss::IndexScalarQuantizer& ix, const float* sc, const float* off, bool wide, bool int16_ok)
       : faiss::FlatCodesDistanceComputer(ix.codes.data(), ix.code_size),
         ix(ix),
         d(ix.d),
@@ -225,7 +299,9 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
         off(off),
         wide(wide),
         l2(ix.metric_type == faiss::METRIC_L2),
-        qf(ix.d) {}
+        use_int16(int16_ok && ix.metric_type != faiss::METRIC_L2),
+        qf(ix.d),
+        qa(use_int16 ? ix.d : 0) {}
 
   void set_query(const float* x) override {
     double b = 0;
@@ -238,10 +314,19 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
       }
     }
     bias = static_cast<float>(b);
+    if (!use_int16) return;
+    // Scale to int16 so that no int32 lane can overflow: a lane sums d/16 pairs of 255 * |a| at most.
+    const double lane_pairs = static_cast<double>((d + 15) / 16);
+    const double amax = std::min(32767.0, std::floor(2147483647.0 / (2.0 * 255.0 * lane_pairs)));
+    float m = 0;
+    for (size_t j = 0; j < d; ++j) m = std::max(m, std::fabs(qf[j]));
+    alpha = m > 0 ? static_cast<float>(m / amax) : 1.0f;
+    for (size_t j = 0; j < d; ++j) qa[j] = static_cast<int16_t>(std::lrint(qf[j] / alpha));
   }
 
   float distance_to_code(const uint8_t* code) override {
     if (l2) return wide ? L2Fold1Avx512(code, qf.data(), sc, d) : L2Fold1Avx2(code, qf.data(), sc, d);
+    if (use_int16) return bias + alpha * (wide ? DotI16Avx512(code, qa.data(), d) : DotI16Avx2(code, qa.data(), d));
     return bias + (wide ? Dot1Avx512(code, qf.data(), d) : Dot1Avx2(code, qf.data(), d));
   }
 
@@ -257,6 +342,15 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
         L2Fold4Avx2(c, qf.data(), sc, d, o);
       }
       d0 = o[0], d1 = o[1], d2 = o[2], d3 = o[3];
+      return;
+    }
+    if (use_int16) {
+      if (wide) {
+        DotI16x4Avx512(c, qa.data(), d, o);
+      } else {
+        DotI16x4Avx2(c, qa.data(), d, o);
+      }
+      d0 = bias + alpha * o[0], d1 = bias + alpha * o[1], d2 = bias + alpha * o[2], d3 = bias + alpha * o[3];
       return;
     }
     if (wide) {
@@ -278,6 +372,7 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
 
 struct FoldedSq8Storage final : faiss::IndexScalarQuantizer {
   bool wide = false;
+  bool int16_ok = false;      // dimension weights alike: inner product takes the int16 kernels
   std::vector<float> scale;   // vdiff_j / 255
   std::vector<float> offset;  // vmin_j + 0.5 vdiff_j / 255
   FoldedSq8Storage(const faiss::IndexScalarQuantizer& o, bool wide)
@@ -286,9 +381,10 @@ struct FoldedSq8Storage final : faiss::IndexScalarQuantizer {
       scale[j] = sq.trained[d + j] / 255.0f;
       offset[j] = sq.trained[j] + 0.5f * scale[j];
     }
+    int16_ok = WeightsAlike(scale);
   }
   faiss::FlatCodesDistanceComputer* get_FlatCodesDistanceComputer() const override {
-    return new FoldedSq8Computer(*this, scale.data(), offset.data(), wide);
+    return new FoldedSq8Computer(*this, scale.data(), offset.data(), wide, int16_ok);
   }
 };
 
@@ -306,6 +402,13 @@ faiss::IndexHNSW* UnwrapHnsw(faiss::Index* index) {
 
 }  // namespace
 
+size_t FoldedSqExtraBytes(const faiss::Index* storage) {
+  if (const auto* s8 = dynamic_cast<const FoldedSq8Storage*>(storage)) {
+    return (s8->scale.capacity() + s8->offset.capacity()) * sizeof(float);
+  }
+  return 0;
+}
+
 faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq) {
   static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   static const bool has_avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
@@ -314,7 +417,7 @@ faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq) {
   if (typeid(*sq) != typeid(faiss::IndexScalarQuantizer)) return nullptr;
   if (sq->sq.qtype != faiss::ScalarQuantizer::QT_8bit ||
       (sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
-      sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d) {
+      sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFinite(*sq)) {
     return nullptr;
   }
   // Moved, not copied: the copy below sees empty codes, then takes them.
@@ -351,6 +454,8 @@ namespace tenann {
 void FoldSq8Storage(faiss::Index*) {}
 
 faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer*) { return nullptr; }
+
+size_t FoldedSqExtraBytes(const faiss::Index*) { return 0; }
 
 }  // namespace tenann
 
