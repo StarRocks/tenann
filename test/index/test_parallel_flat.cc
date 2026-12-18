@@ -1,0 +1,140 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+#include <omp.h>
+
+#include <memory>
+#include <random>
+#include <vector>
+
+#include "faiss/IndexFlat.h"
+#include "faiss/IndexScalarQuantizer.h"
+#include "faiss/impl/io.h"
+#include "faiss/index_io.h"
+#include "gtest/gtest.h"
+#include "tenann/index/internal/parallel_flat.h"
+
+namespace tenann {
+
+namespace {
+
+constexpr int kDim = 64;
+
+std::vector<float> RandomRows(size_t n, int seed) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(n * kDim);
+  for (auto& v : x) v = normal(rng);
+  return x;
+}
+
+std::vector<uint8_t> Serialize(const faiss::Index& index) {
+  faiss::VectorIOWriter w;
+  faiss::write_index(&index, &w);
+  return w.data;
+}
+
+class ParallelSearchFlatTest : public ::testing::Test {
+ protected:
+  void SetUp() override { saved_threads_ = omp_get_max_threads(); }
+  void TearDown() override { omp_set_num_threads(saved_threads_); }
+
+  int saved_threads_ = 1;
+};
+
+}  // namespace
+
+// Split over any number of threads, the search returns what IndexFlat's does, to the bit.
+TEST_F(ParallelSearchFlatTest, SearchMatchesIndexFlat) {
+  const size_t nb = 1000, nq = 20000;
+  const auto xb = RandomRows(nb, 1), xq = RandomRows(nq, 2);
+  for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
+    faiss::IndexFlat plain(kDim, metric);
+    ParallelSearchFlat split(kDim, metric);
+    plain.add(nb, xb.data());
+    split.add(nb, xb.data());
+    for (int k : {1, 10}) {
+      std::vector<float> d0(nq * k), d1(nq * k);
+      std::vector<faiss::idx_t> l0(nq * k), l1(nq * k);
+      plain.search(nq, xq.data(), k, d0.data(), l0.data());
+      for (int threads : {1, 3, 8}) {
+        SCOPED_TRACE(testing::Message() << "metric " << metric << " k " << k << " threads " << threads);
+        omp_set_num_threads(threads);
+        split.search(nq, xq.data(), k, d1.data(), l1.data());
+        EXPECT_EQ(l0, l1);
+        EXPECT_EQ(d0, d1);
+      }
+    }
+  }
+}
+
+// Called inside a parallel region, it searches on the calling thread alone.
+TEST_F(ParallelSearchFlatTest, SearchInsideParallelRegion) {
+  const size_t nb = 500, nq = 16384;
+  const auto xb = RandomRows(nb, 3), xq = RandomRows(nq, 4);
+  faiss::IndexFlat plain(kDim, faiss::METRIC_L2);
+  ParallelSearchFlat split(kDim, faiss::METRIC_L2);
+  plain.add(nb, xb.data());
+  split.add(nb, xb.data());
+  std::vector<float> d0(nq), d1(nq);
+  std::vector<faiss::idx_t> l0(nq), l1(nq);
+  plain.search(nq, xq.data(), 1, d0.data(), l0.data());
+  omp_set_num_threads(8);
+#pragma omp parallel num_threads(2)
+  {
+    const size_t half = nq / 2, i0 = omp_get_thread_num() * half;
+    split.search(half, xq.data() + i0 * kDim, 1, d1.data() + i0, l1.data() + i0);
+  }
+  EXPECT_EQ(l0, l1);
+  EXPECT_EQ(d0, d1);
+}
+
+// As the quantizer of an IVF index, it trains and fills the same index as IndexFlat, written byte for
+// byte the same: Lloyd k-means in L2, spherical k-means for inner product.
+TEST_F(ParallelSearchFlatTest, IvfIndexSameAsWithIndexFlat) {
+  const size_t nlist = 256, n = nlist * 64;
+  const auto x = RandomRows(n, 5);
+  omp_set_num_threads(8);
+  for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
+    SCOPED_TRACE(metric);
+    auto build = [&](faiss::IndexFlat* quantizer) {
+      auto ivf = std::make_unique<faiss::IndexIVFScalarQuantizer>(quantizer, kDim, nlist,
+                                                                   faiss::ScalarQuantizer::QT_8bit, metric);
+      ivf->own_fields = true;
+      ivf->cp.spherical = metric == faiss::METRIC_INNER_PRODUCT;
+      ivf->train(n, x.data());
+      ivf->add(n, x.data());
+      return ivf;
+    };
+    auto plain = build(new faiss::IndexFlat(kDim, metric));
+    auto split = build(new ParallelSearchFlat(kDim, metric));
+    EXPECT_EQ(Serialize(*plain), Serialize(*split));
+
+    // Read back, the quantizer is faiss's own flat index, as it is for an index built without the split.
+    faiss::VectorIOReader r;
+    r.data = Serialize(*split);
+    std::unique_ptr<faiss::Index> loaded(faiss::read_index(&r));
+    auto* ivf = dynamic_cast<faiss::IndexIVF*>(loaded.get());
+    ASSERT_NE(ivf, nullptr);
+    EXPECT_NE(dynamic_cast<faiss::IndexFlat*>(ivf->quantizer), nullptr);
+    EXPECT_EQ(dynamic_cast<ParallelSearchFlat*>(ivf->quantizer), nullptr);
+  }
+}
+
+}  // namespace tenann

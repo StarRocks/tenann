@@ -26,6 +26,7 @@
 #include "tenann/common/logging.h"
 #include "tenann/index/index.h"
 #include "tenann/index/internal/metric_util.h"
+#include "tenann/index/internal/parallel_flat.h"
 #include "tenann/index/parameter_serde.h"
 
 namespace tenann {
@@ -63,7 +64,7 @@ IndexRef FaissIvfSqIndexBuilder::InitIndex() {
   try {
     const auto faiss_metric = ToFaissMetric(physical_metric_);
 
-    auto quantizer = std::make_unique<faiss::IndexFlat>(common_params_.dim, faiss_metric);
+    auto quantizer = std::make_unique<ParallelSearchFlat>(common_params_.dim, faiss_metric);
     auto index_ivf_sq = std::make_unique<faiss::IndexIVFScalarQuantizer>(
         quantizer.release(), common_params_.dim, index_params_.nlist,
         GetFaissQuantizerType(index_params_.nbits), faiss_metric);
