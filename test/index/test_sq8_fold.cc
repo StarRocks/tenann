@@ -135,13 +135,13 @@ TEST(Sq8FoldTest, FoldedSearchMatchesStock) {
   }
 }
 
-void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric) {
+void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric, faiss::ScalarQuantizer::QuantizerType qtype) {
   const int d = 64;
   const auto rows = RandomRows(kRows, d, 17);
   const auto more = RandomRows(kRows, d, 19);
   const auto queries = RandomRows(kQueries, d, 23);
-  auto stock = BuildSq8(d, metric, faiss::ScalarQuantizer::QT_8bit, rows);
-  auto folded = BuildSq8(d, metric, faiss::ScalarQuantizer::QT_8bit, rows);
+  auto stock = BuildSq8(d, metric, qtype, rows);
+  auto folded = BuildSq8(d, metric, qtype, rows);
   const faiss::Index* before = folded->storage;
   FoldSq8Storage(folded.get());
   ASSERT_NE(before, folded->storage);
@@ -183,8 +183,10 @@ void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric) {
 // way.
 TEST(Sq8FoldTest, AddsAfterTheFoldAsStock) {
   if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
-  ExpectAddsAfterTheFoldAsStock(faiss::METRIC_INNER_PRODUCT);
-  ExpectAddsAfterTheFoldAsStock(faiss::METRIC_L2);
+  for (auto qtype : {faiss::ScalarQuantizer::QT_8bit, faiss::ScalarQuantizer::QT_4bit}) {
+    ExpectAddsAfterTheFoldAsStock(faiss::METRIC_INNER_PRODUCT, qtype);
+    ExpectAddsAfterTheFoldAsStock(faiss::METRIC_L2, qtype);
+  }
 }
 
 void ExpectCodeToCodeMatchesStock(faiss::ScalarQuantizer::QuantizerType qtype, faiss::MetricType metric, int d) {
@@ -213,11 +215,66 @@ void ExpectCodeToCodeMatchesStock(faiss::ScalarQuantizer::QuantizerType qtype, f
 }
 
 // Code-to-code distances, which graph construction asks for, are decoded in registers: faiss' values up to float
-// rounding. d = 48 takes the AVX2 kernels, d = 1024 the AVX-512 ones where the CPU has them.
+// rounding. SQ8 at d = 48 and SQ4 at d = 32 take the AVX2 kernels, d = 1024 the AVX-512 ones where the CPU has them.
 TEST(Sq8FoldTest, FoldedCodeToCodeMatchesStock) {
   if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
   for (auto metric : {faiss::METRIC_INNER_PRODUCT, faiss::METRIC_L2}) {
     for (int d : {48, 1024}) ExpectCodeToCodeMatchesStock(faiss::ScalarQuantizer::QT_8bit, metric, d);
+    for (int d : {32, 1024}) ExpectCodeToCodeMatchesStock(faiss::ScalarQuantizer::QT_4bit, metric, d);
+  }
+}
+
+// SQ4 folds the same way, its nibbles multiplied where they lie: faiss' distances up to the int16 rounding of the
+// query, and so the same neighbours. A code from outside the storage is decoded, as faiss does; L2 never comes out
+// below 0.
+TEST(Sq8FoldTest, FoldedSq4MatchesStock) {
+  if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
+  for (auto metric : {faiss::METRIC_INNER_PRODUCT, faiss::METRIC_L2}) {
+    for (int d : {32, 64, 1024}) {
+      const auto rows = RandomRows(kRows, d, 37, 2);
+      const auto queries = RandomRows(kQueries, d, 41, 2);
+      auto index = BuildSq8(d, metric, faiss::ScalarQuantizer::QT_4bit, rows);
+      std::vector<faiss::idx_t> stock_ids;
+      const auto stock = Search(*index, queries, &stock_ids);
+      auto* sq = dynamic_cast<faiss::IndexFlatCodes*>(index->storage);
+      ASSERT_NE(nullptr, sq);
+      const size_t cs = sq->code_size;
+      const std::vector<uint8_t> outside(sq->codes.data(), sq->codes.data() + 4 * cs);
+      std::vector<float> stock_outside(4);
+      {
+        std::unique_ptr<faiss::FlatCodesDistanceComputer> dc(sq->get_FlatCodesDistanceComputer());
+        dc->set_query(queries.data());
+        for (int r = 0; r < 4; r++) stock_outside[r] = dc->distance_to_code(outside.data() + r * cs);
+      }
+      std::vector<float> on_grid(64 * static_cast<size_t>(d));  // rows decoded: faiss' L2 to their own codes is 0
+      sq->sa_decode(64, sq->codes.data(), on_grid.data());
+      const faiss::Index* before = index->storage;
+      FoldSq8Storage(index.get());
+      ASSERT_NE(before, index->storage) << "d=" << d;
+      std::unique_ptr<faiss::FlatCodesDistanceComputer> dc(
+          dynamic_cast<faiss::IndexFlatCodes*>(index->storage)->get_FlatCodesDistanceComputer());
+      dc->set_query(queries.data());
+      for (int r = 0; r < 4; r++) {
+        EXPECT_NEAR(stock_outside[r], dc->distance_to_code(outside.data() + r * cs),
+                    1e-4F * (1.0F + std::fabs(stock_outside[r])))
+            << "d=" << d << " r=" << r;
+      }
+      if (metric == faiss::METRIC_L2) {
+        for (int r = 0; r < 64; r++) {
+          dc->set_query(on_grid.data() + static_cast<size_t>(r) * d);
+          EXPECT_GE((*dc)(r), 0.0F) << "d=" << d << " r=" << r;
+        }
+      }
+      std::vector<faiss::idx_t> folded_ids;
+      const auto folded = Search(*index, queries, &folded_ids);
+      int same = 0;
+      for (size_t i = 0; i < stock.size(); i++) {
+        if (stock_ids[i] != folded_ids[i]) continue;  // a near tie the rounding broke the other way
+        EXPECT_NEAR(stock[i], folded[i], 1e-3F * (1.0F + std::fabs(stock[i]))) << "d=" << d << " i=" << i;
+        same++;
+      }
+      EXPECT_GE(same, static_cast<int>(stock.size() * 0.98)) << "d=" << d;
+    }
   }
 }
 
@@ -240,14 +297,17 @@ TEST(Sq8FoldTest, FoldsThroughAnIdMap) {
   EXPECT_NE(before, hnsw->storage);
 }
 
-// Only QT_8bit codes under inner product or L2, in a width the kernels step through and with finite ranges, are
-// folded.
+// Only QT_8bit and QT_4bit codes under inner product or L2, in a width the kernels step through, with finite
+// ranges and (for SQ4, which has only the int16 kernels) dimension weights alike, are folded.
 TEST(Sq8FoldTest, LeavesOtherIndexesAlone) {
   const auto rows = RandomRows(kRows, 40, 5);
   const auto rows32 = RandomRows(kRows, 32, 5);
   std::vector<std::unique_ptr<faiss::IndexHNSWSQ>> untouched;
   untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit_uniform, rows32));
-  untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_4bit, rows32));
+  untouched.push_back(
+      BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_4bit, DominantRows(kRows, 32, 5)));
+  untouched.push_back(
+      BuildSq8(48, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_4bit, RandomRows(kRows, 48, 5)));
   untouched.push_back(BuildSq8(40, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows));
   auto huge = RandomRows(kRows, 32, 5);
   for (auto& v : huge) v *= 1e30F;
