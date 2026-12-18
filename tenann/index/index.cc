@@ -29,6 +29,7 @@
 #include "tenann/common/logging.h"
 #include "tenann/index/index_ivfpq_reader.h"
 #include "tenann/index/internal/faiss_index_util.h"
+#include "tenann/index/internal/sq8_fold.h"
 
 namespace tenann {
 
@@ -114,6 +115,7 @@ size_t Index::EstimateMemoryUsage() {
       code_size = flat_codes->code_size;
     }
     mem_usage += static_cast<size_t>(storage->ntotal) * code_size;
+    mem_usage += FoldedSqExtraBytes(storage);
 
     // The PQ codebook is shared by all vectors, so it is not covered by the per-vector
     // code size above. It is fixed-size (2^nbits * dim floats), which makes it the
