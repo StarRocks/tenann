@@ -31,6 +31,7 @@
 #include "tenann/common/logging.h"
 #include "tenann/common/typed_seq_view.h"
 #include "tenann/index/index.h"
+#include "tenann/index/internal/ivf_train.h"
 #include "tenann/util/runtime_profile.h"
 #include "tenann/util/runtime_profile_macros.h"
 
@@ -100,11 +101,22 @@ IndexBuilder& FaissIndexBuilderWithBuffer::Flush() {
     // Phase 1: train (only when the index requires it).
     //   - Flat / HNSWFlat: is_trained == true at construction -> skip.
     //   - SQ / PQ / IVFPQ: is_trained == false -> train on the buffered sample.
+    //   - IVF: the coarse centroids may come from SuperKMeans first; train() then keeps them.
     if (GetFaissIndex()->is_trained == false) {
+      idx_t train_n = 0;
+      const float* train_x = nullptr;
       if (data_buffer_.size()) {
-        GetFaissIndex()->train(data_buffer_.size() / common_params_.dim, data_buffer_.data());
+        train_n = data_buffer_.size() / common_params_.dim;
+        train_x = data_buffer_.data();
       } else if (input_row_iterator_) {
-        GetFaissIndex()->train(input_row_iterator_->size(), input_row_iterator_->data());
+        train_n = input_row_iterator_->size();
+        train_x = input_row_iterator_->data();
+      }
+      if (train_x != nullptr) {
+        if (index_writer_options_.ivf_super_kmeans) {
+          TrainIvfCentroidsWithSuperKMeans(GetFaissIndex(), train_n, train_x);
+        }
+        GetFaissIndex()->train(train_n, train_x);
       }
     }
 

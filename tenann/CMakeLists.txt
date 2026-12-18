@@ -34,6 +34,7 @@ set(TENANN_SRC
     index/internal/sq8_fold.cc
     index/internal/hnsw_build_storage.cc
     index/internal/index_ivfpq.cc
+    index/internal/ivf_train.cc
     index/index_ivfpq_writer.cc
     index/index_ivfpq_reader.cc
     index/index.cc

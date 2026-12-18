@@ -158,6 +158,9 @@ struct IndexWriterOptions {
   DEFINE_OPTIONAL_PARAM(bool, write_index_cache, false);
   // HNSW Flat: build-time distances on an 8-bit copy of the rows; the stored vectors stay float.
   DEFINE_OPTIONAL_PARAM(bool, hnsw_int8_build, true);
+  // IVF: train the coarse centroids with faiss::SuperKMeans where that is faster than Lloyd k-means
+  // and takes no more memory.
+  DEFINE_OPTIONAL_PARAM(bool, ivf_super_kmeans, true);
   std::string custom_cache_key = "";
   std::string cosine_backend = "l2";
 

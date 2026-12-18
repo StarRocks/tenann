@@ -24,6 +24,7 @@ set(TENANN_TEST_SRC
     builder/test_hnsw_build_storage.cc
     builder/test_faiss_ivf_pq_index_builder.cc
     builder/test_faiss_ivf_sq_index_builder.cc
+    builder/test_ivf_super_kmeans.cc
     index/test_index.cc
     index/test_index_ivfpq.cc
     index/test_hnsw_quantizer_params.cc

@@ -108,6 +108,191 @@ diff --git a/faiss/IndexHNSW.cpp b/faiss/IndexHNSW.cpp
  }
  
  /**************************************************************
+diff --git a/faiss/SuperKMeans.cpp b/faiss/SuperKMeans.cpp
+--- a/faiss/SuperKMeans.cpp
++++ b/faiss/SuperKMeans.cpp
+@@ -61,7 +61,8 @@
+     /// un-rotate centroids before return.
+     faiss::RandomRotationMatrix R;
+ 
+-    std::vector<float> X_tilde; // (n, d) row-major
++    float* X_tilde = nullptr; // (n, d) row-major: X_tilde_owner, or the caller's rows
++    std::vector<float> X_tilde_owner;
+     int n = 0;
+     std::vector<float> Y_tilde; // (k, d) row-major
+ 
+@@ -114,7 +115,7 @@
+     std::vector<int64_t> labels(state.n);
+     std::vector<float> distances(state.n);
+     knn_L2sqr(
+-            state.X_tilde.data(),
++            state.X_tilde,
+             state.Y_tilde.data(),
+             d,
+             state.n,
+@@ -159,7 +160,7 @@
+ #pragma omp parallel for
+     for (int i = 0; i < n_train; ++i) {
+         const int j_prev = state.assignments[i];
+-        const float* xrow = state.X_tilde.data() + static_cast<size_t>(i) * d;
++        const float* xrow = state.X_tilde + static_cast<size_t>(i) * d;
+         const float* yrow =
+                 state.Y_tilde.data() + static_cast<size_t>(j_prev) * d;
+         float tau = 0.0f;
+@@ -171,7 +172,7 @@
+     }
+ 
+     super_kmeans_assign_iteration(
+-            state.X_tilde.data(),
++            state.X_tilde,
+             n_train,
+             d,
+             state.Y_tilde.data(),
+@@ -210,7 +211,7 @@
+             k,
+             state.n,
+             /*k_frozen=*/0,
+-            reinterpret_cast<const uint8_t*>(state.X_tilde.data()),
++            reinterpret_cast<const uint8_t*>(state.X_tilde),
+             /*codec=*/nullptr,
+             labels64.data(),
+             /*weights=*/nullptr,
+@@ -266,29 +267,34 @@
+         int d,
+         int k,
+         idx_t n,
+-        const float* x) {
+-    const size_t line_size = sizeof(float) * static_cast<size_t>(d);
++        const float* x,
++        float* x_in_place) {
++    // The training rows are gathered straight into X_tilde and rotated there block by block, so
++    // only one copy of them exists (upstream keeps the subsample and its rotated copy side by side).
++    // The rows picked are the ones detail::subsample_training_set would pick. Without subsampling,
++    // x_in_place (if given) is rotated where it is and no copy is made.
+     idx_t nx = n;
+-    const uint8_t* x_bytes = reinterpret_cast<const uint8_t*>(x);
+-    std::unique_ptr<uint8_t[]> sampled_x_owner;
++    std::vector<idx_t> picked;
+     if (static_cast<size_t>(nx) >
+         static_cast<size_t>(k) * cp.max_points_per_centroid) {
+-        Clustering tmp_clus(d, k, cp);
+-        uint8_t* x_new = nullptr;
+-        float* w_unused = nullptr;
+-        nx = detail::subsample_training_set(
+-                tmp_clus,
+-                nx,
+-                x_bytes,
+-                line_size,
+-                /*weights=*/nullptr,
+-                &x_new,
+-                &w_unused);
+-        FAISS_ASSERT(x_new != nullptr);
+-        sampled_x_owner.reset(x_new);
+-        x_bytes = x_new;
++        const uint64_t actual_seed = detail::get_actual_rng_seed(cp.seed);
++        const idx_t new_nx = static_cast<idx_t>(k) * cp.max_points_per_centroid;
++        picked.resize(new_nx);
++        if (cp.use_faster_subsampling) {
++            SplitMix64RandomGenerator rng(actual_seed);
++            for (idx_t i = 0; i < new_nx; i++) {
++                picked[i] = rng.rand_int64() % nx;
++            }
++        } else {
++            std::vector<int> int_perm(nx);
++            rand_perm(int_perm.data(), nx, actual_seed);
++            for (idx_t i = 0; i < new_nx; i++) {
++                picked[i] = int_perm[i];
++            }
++        }
++        nx = new_nx;
+     }
+-    const float* x_sampled = reinterpret_cast<const float*>(x_bytes);
++    std::unique_ptr<uint8_t[]> sampled_x_owner;
+ 
+     FAISS_THROW_IF_NOT_MSG(
+             nx <= static_cast<idx_t>(std::numeric_limits<int>::max()),
+@@ -297,8 +303,29 @@
+ 
+     state.R.init(cp.seed);
+ 
+-    state.X_tilde.resize(static_cast<size_t>(state.n) * d);
+-    state.R.apply_noalloc(state.n, x_sampled, state.X_tilde.data());
++    if (picked.empty() && x_in_place != nullptr) {
++        state.X_tilde = x_in_place;
++    } else {
++        state.X_tilde_owner.resize(static_cast<size_t>(state.n) * d);
++        state.X_tilde = state.X_tilde_owner.data();
++        for (idx_t i = 0; i < nx; i++) {
++            const idx_t src = picked.empty() ? i : picked[i];
++            std::memcpy(
++                    state.X_tilde + static_cast<size_t>(i) * d,
++                    x + static_cast<size_t>(src) * d,
++                    sizeof(float) * d);
++        }
++    }
++    {
++        const idx_t bs = 4096;
++        std::vector<float> tmp(static_cast<size_t>(bs) * d);
++        for (idx_t off = 0; off < nx; off += bs) {
++            const idx_t b = std::min(bs, nx - off);
++            float* rows = state.X_tilde + static_cast<size_t>(off) * d;
++            state.R.apply_noalloc(b, rows, tmp.data());
++            std::memcpy(rows, tmp.data(), sizeof(float) * b * d);
++        }
++    }
+ 
+     // Forgy init: pick k random rows from the rotated pool as initial
+     // centroids. These remain in rotated space; un-rotation happens
+@@ -310,7 +337,7 @@
+         for (int j = 0; j < k; ++j) {
+             std::memcpy(
+                     state.Y_tilde.data() + static_cast<size_t>(j) * d,
+-                    state.X_tilde.data() + static_cast<size_t>(perm[j]) * d,
++                    state.X_tilde + static_cast<size_t>(perm[j]) * d,
+                     sizeof(float) * d);
+         }
+     }
+@@ -391,6 +418,14 @@
+ }
+ 
+ void SuperKMeans::train(idx_t n, const float* x) {
++    train_impl(n, x, nullptr);
++}
++
++void SuperKMeans::train_in_place(idx_t n, float* x) {
++    train_impl(n, x, x);
++}
++
++void SuperKMeans::train_impl(idx_t n, const float* x, float* x_in_place) {
+     FAISS_THROW_IF_NOT_MSG(n > 0, "SuperKMeans: n must be positive");
+     FAISS_THROW_IF_MSG(x == nullptr, "SuperKMeans: x must not be null");
+     FAISS_THROW_IF_NOT_MSG(
+@@ -416,7 +451,7 @@
+     SuperKMeansAssignScratch assign_scratch;
+     std::vector<float> hassign;
+     [[maybe_unused]] auto sampled_x_owner =
+-            setup_train_state(state, labels64, hassign, cp, d, k, n, x);
++            setup_train_state(state, labels64, hassign, cp, d, k, n, x, x_in_place);
+ 
+     iteration_stats.clear();
+     iteration_stats.reserve(cp.niter);
+diff --git a/faiss/SuperKMeans.h b/faiss/SuperKMeans.h
+--- a/faiss/SuperKMeans.h
++++ b/faiss/SuperKMeans.h
+@@ -93,6 +93,13 @@
+     /// max_points_per_centroid, use_faster_subsampling,
+     /// check_input_data_for_NaNs).
+     void train(idx_t n, const float* x);
++
++    /// Same as train(), but when no subsampling is needed, rotates `x` in
++    /// place instead of copying it, leaving `x` overwritten.
++    void train_in_place(idx_t n, float* x);
++
++   private:
++    void train_impl(idx_t n, const float* x, float* x_in_place);
+ };
+ 
+ /// Reusable scratch for super_kmeans_assign_iteration; pass one instance across
 diff --git a/faiss/impl/AuxIndexStructures.cpp b/faiss/impl/AuxIndexStructures.cpp
 --- a/faiss/impl/AuxIndexStructures.cpp
 +++ b/faiss/impl/AuxIndexStructures.cpp
