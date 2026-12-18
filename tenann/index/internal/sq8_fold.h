@@ -20,15 +20,16 @@ struct Index;
 
 namespace tenann {
 
-// Inner product over an 8-bit scalar quantizer, as faiss computes it, decodes every component of every code
-// it compares: x_j = vmin_j + vdiff_j (c_j + 0.5) / 255, then multiplies by the query. Folded into the query
-// once per search -- q'_j = q_j vdiff_j / 255, bias = sum_j q_j (vmin_j + 0.5 vdiff_j / 255) -- each distance
-// is bias + sum_j q'_j c_j: a dot product of the raw codes, the same value up to float rounding.
+// Distances over an 8-bit scalar quantizer, as faiss computes them, decode every component of every code
+// they compare: x_j = o_j + s_j c_j, with s_j = vdiff_j / 255 and o_j = vmin_j + 0.5 s_j. Folded into the
+// query once per search, each distance reads the raw codes, the same value up to float rounding:
+//   inner product  bias + sum_j (q_j s_j) c_j, with bias = sum_j q_j o_j
+//   L2             sum_j (z_j - s_j c_j)^2, with z_j = q_j - o_j
 //
-// Swaps the storage of an HNSW index over QT_8bit codes and inner product (under an IDMap or a PreTransform
-// too) for one whose distance computer does that, AVX-512 where the CPU has it, AVX2 otherwise. The codes
-// are moved, not copied. Anything else is left as it is. Call it before the index can be searched by
-// another thread: it replaces the storage object.
+// Swaps the storage of an HNSW index over QT_8bit codes and inner product or L2 (under an IDMap or a
+// PreTransform too) for one whose distance computer does that, AVX-512 where the CPU has it, AVX2 otherwise.
+// The codes are moved, not copied. Anything else is left as it is. Call it before the index can be searched
+// by another thread: it replaces the storage object.
 void FoldSq8Storage(faiss::Index* index);
 
 }  // namespace tenann

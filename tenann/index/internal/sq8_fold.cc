@@ -96,37 +96,103 @@ __attribute__((target("avx512f,avx512bw"))) void Dot4Avx512(const uint8_t* const
   for (int k = 0; k < 4; ++k) out[k] = _mm512_reduce_add_ps(a[k]);
 }
 
+// L2: sum_j (z_j - s_j c_j)^2, one code or four.
+__attribute__((target("avx2,fma"))) float L2Fold1Avx2(const uint8_t* c, const float* z, const float* sc, size_t d) {
+  __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+  for (size_t i = 0; i < d; i += 16) {
+    __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c + i));
+    __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+    __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b, 8)));
+    __m256 t0 = _mm256_fnmadd_ps(f0, _mm256_loadu_ps(sc + i), _mm256_loadu_ps(z + i));
+    __m256 t1 = _mm256_fnmadd_ps(f1, _mm256_loadu_ps(sc + i + 8), _mm256_loadu_ps(z + i + 8));
+    a0 = _mm256_fmadd_ps(t0, t0, a0);
+    a1 = _mm256_fmadd_ps(t1, t1, a1);
+  }
+  return hsum256(_mm256_add_ps(a0, a1));
+}
+
+__attribute__((target("avx2,fma"))) void L2Fold4Avx2(const uint8_t* const* c, const float* z, const float* sc, size_t d,
+                                                     float* out) {
+  __m256 a[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+  for (size_t i = 0; i < d; i += 8) {
+    const __m256 zv = _mm256_loadu_ps(z + i), sv = _mm256_loadu_ps(sc + i);
+    for (int k = 0; k < 4; ++k) {
+      const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(c[k] + i));
+      const __m256 t = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b)), sv, zv);
+      a[k] = _mm256_fmadd_ps(t, t, a[k]);
+    }
+  }
+  for (int k = 0; k < 4; ++k) out[k] = hsum256(a[k]);
+}
+
+__attribute__((target("avx512f,avx512bw"))) float L2Fold1Avx512(const uint8_t* c, const float* z, const float* sc,
+                                                                size_t d) {
+  __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+  for (size_t i = 0; i < d; i += 32) {
+    const __m512 f0 =
+        _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + i))));
+    const __m512 f1 =
+        _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + i + 16))));
+    const __m512 t0 = _mm512_fnmadd_ps(f0, _mm512_loadu_ps(sc + i), _mm512_loadu_ps(z + i));
+    const __m512 t1 = _mm512_fnmadd_ps(f1, _mm512_loadu_ps(sc + i + 16), _mm512_loadu_ps(z + i + 16));
+    a0 = _mm512_fmadd_ps(t0, t0, a0);
+    a1 = _mm512_fmadd_ps(t1, t1, a1);
+  }
+  return _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+}
+
+__attribute__((target("avx512f,avx512bw"))) void L2Fold4Avx512(const uint8_t* const* c, const float* z, const float* sc,
+                                                               size_t d, float* out) {
+  __m512 a[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+  for (size_t i = 0; i < d; i += 16) {
+    const __m512 zv = _mm512_loadu_ps(z + i), sv = _mm512_loadu_ps(sc + i);
+    for (int k = 0; k < 4; ++k) {
+      const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(c[k] + i));
+      const __m512 t = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b)), sv, zv);
+      a[k] = _mm512_fmadd_ps(t, t, a[k]);
+    }
+  }
+  for (int k = 0; k < 4; ++k) out[k] = _mm512_reduce_add_ps(a[k]);
+}
+
 struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
   const faiss::IndexScalarQuantizer& ix;
   const size_t d;
-  const float* vmin;
-  const float* vdiff;
+  const float* sc;   // s_j = vdiff_j / 255
+  const float* off;  // o_j = vmin_j + 0.5 s_j: code c decodes to o_j + s_j c
   const bool wide;
-  std::vector<float> qf;
-  float bias = 0;
+  const bool l2;
+  std::vector<float> qf;  // inner product: q_j s_j; L2: z_j = q_j - o_j
+  float bias = 0;         // inner product: sum_j q_j o_j
   // faiss' own computer, for the code-to-code distances graph construction asks for; made on first use, so a
   // search, which never asks for them, does not pay for it.
   std::unique_ptr<faiss::FlatCodesDistanceComputer> stock;
 
-  FoldedSq8Computer(const faiss::IndexScalarQuantizer& ix, bool wide)
+  FoldedSq8Computer(const faiss::IndexScalarQuantizer& ix, const float* sc, const float* off, bool wide)
       : faiss::FlatCodesDistanceComputer(ix.codes.data(), ix.code_size),
         ix(ix),
         d(ix.d),
-        vmin(ix.sq.trained.data()),
-        vdiff(ix.sq.trained.data() + ix.d),
+        sc(sc),
+        off(off),
         wide(wide),
+        l2(ix.metric_type == faiss::METRIC_L2),
         qf(ix.d) {}
 
   void set_query(const float* x) override {
     double b = 0;
     for (size_t j = 0; j < d; ++j) {
-      qf[j] = x[j] * vdiff[j] / 255.0f;
-      b += static_cast<double>(x[j]) * (vmin[j] + 0.5f * vdiff[j] / 255.0f);
+      if (l2) {
+        qf[j] = x[j] - off[j];
+      } else {
+        qf[j] = x[j] * sc[j];
+        b += static_cast<double>(x[j]) * off[j];
+      }
     }
     bias = static_cast<float>(b);
   }
 
   float distance_to_code(const uint8_t* code) override {
+    if (l2) return wide ? L2Fold1Avx512(code, qf.data(), sc, d) : L2Fold1Avx2(code, qf.data(), sc, d);
     return bias + (wide ? Dot1Avx512(code, qf.data(), d) : Dot1Avx2(code, qf.data(), d));
   }
 
@@ -135,6 +201,15 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
     const uint8_t* c[4] = {codes + i0 * code_size, codes + i1 * code_size, codes + i2 * code_size,
                            codes + i3 * code_size};
     float o[4];
+    if (l2) {
+      if (wide) {
+        L2Fold4Avx512(c, qf.data(), sc, d, o);
+      } else {
+        L2Fold4Avx2(c, qf.data(), sc, d, o);
+      }
+      d0 = o[0], d1 = o[1], d2 = o[2], d3 = o[3];
+      return;
+    }
     if (wide) {
       Dot4Avx512(c, qf.data(), d, o);
     } else {
@@ -156,9 +231,17 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
 
 struct FoldedSq8Storage final : faiss::IndexScalarQuantizer {
   bool wide = false;
-  FoldedSq8Storage(const faiss::IndexScalarQuantizer& o, bool wide) : faiss::IndexScalarQuantizer(o), wide(wide) {}
+  std::vector<float> scale;   // vdiff_j / 255
+  std::vector<float> offset;  // vmin_j + 0.5 vdiff_j / 255
+  FoldedSq8Storage(const faiss::IndexScalarQuantizer& o, bool wide)
+      : faiss::IndexScalarQuantizer(o), wide(wide), scale(o.d), offset(o.d) {
+    for (size_t j = 0; j < scale.size(); ++j) {
+      scale[j] = sq.trained[d + j] / 255.0f;
+      offset[j] = sq.trained[j] + 0.5f * scale[j];
+    }
+  }
   faiss::FlatCodesDistanceComputer* get_FlatCodesDistanceComputer() const override {
-    return new FoldedSq8Computer(*this, wide);
+    return new FoldedSq8Computer(*this, scale.data(), offset.data(), wide);
   }
 };
 
@@ -185,8 +268,9 @@ void FoldSq8Storage(faiss::Index* index) {
   // Exactly faiss' own class: a storage already folded, or any other subclass, is left alone.
   if (typeid(*hnsw->storage) != typeid(faiss::IndexScalarQuantizer)) return;
   auto* sq = static_cast<faiss::IndexScalarQuantizer*>(hnsw->storage);
-  if (sq->sq.qtype != faiss::ScalarQuantizer::QT_8bit || sq->metric_type != faiss::METRIC_INNER_PRODUCT ||
-      !sq->is_trained || sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d) {
+  if (sq->sq.qtype != faiss::ScalarQuantizer::QT_8bit ||
+      (sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
+      sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d) {
     return;
   }
   // Moved, not copied: the copy below sees empty codes, then takes them.
