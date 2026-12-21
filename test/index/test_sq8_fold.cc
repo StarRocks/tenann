@@ -107,7 +107,13 @@ void ExpectFoldedSearchMatchesStock(faiss::MetricType metric, bool dominant) {
     const auto folded = Search(*index, queries, &folded_ids);
     int same = 0;
     for (size_t i = 0; i < stock.size(); i++) {
-      if (stock_ids[i] != folded_ids[i]) continue;  // a near tie the rounding broke the other way
+      if (metric == faiss::METRIC_L2) {
+        // The float kernels: faiss' distances up to float rounding.
+        EXPECT_NEAR(stock[i], folded[i], 1e-4F * (1.0F + std::fabs(stock[i]))) << "d=" << d << " i=" << i;
+        same += stock_ids[i] == folded_ids[i];
+        continue;
+      }
+      if (stock_ids[i] != folded_ids[i]) continue;  // a near tie the int16 rounding broke the other way
       // The int16 kernels round each multiplier to half a step of the largest one.
       EXPECT_NEAR(stock[i], folded[i], 1e-3F * (1.0F + std::fabs(stock[i]))) << "d=" << d << " i=" << i;
       same++;
@@ -245,7 +251,7 @@ TEST(Sq8FoldTest, LeavesOtherIndexesAlone) {
   untouched.push_back(BuildSq8(40, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, rows));
   auto huge = RandomRows(kRows, 32, 5);
   for (auto& v : huge) v *= 1e30F;
-  untouched.push_back(BuildSq8(32, faiss::METRIC_L2, faiss::ScalarQuantizer::QT_8bit, huge));
+  untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, huge));
   for (auto& index : untouched) {
     const faiss::Index* before = index->storage;
     FoldSq8Storage(index.get());

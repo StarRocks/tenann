@@ -299,7 +299,7 @@ struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
         off(off),
         wide(wide),
         l2(ix.metric_type == faiss::METRIC_L2),
-        use_int16(int16_ok && ix.metric_type != faiss::METRIC_L2),
+        use_int16(int16_ok && ix.metric_type == faiss::METRIC_INNER_PRODUCT),
         qf(ix.d),
         qa(use_int16 ? ix.d : 0) {}
 
