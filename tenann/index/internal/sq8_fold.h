@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 namespace faiss {
 struct Index;
 struct IndexScalarQuantizer;
@@ -26,6 +28,9 @@ namespace tenann {
 // query once per search, each distance reads the raw codes, the same value up to float rounding:
 //   inner product  bias + sum_j (q_j s_j) c_j, with bias = sum_j q_j o_j
 //   L2             sum_j (z_j - s_j c_j)^2, with z_j = q_j - o_j
+// Under inner product, where the dimension weights s_j^2 are alike (the widest at most 16 times the median), the
+// multipliers q_j s_j are scaled to int16 and multiplied with the codes by int16 multiply-adds, the same value up
+// to that rounding. L2 keeps the float kernels. Code ranges beyond 1e12, or non-finite ones, are left to faiss.
 // Between two codes, as graph construction asks, both are decoded in registers.
 //
 // Swaps the storage of an HNSW index over QT_8bit codes and inner product or L2 (under an IDMap or a
@@ -37,5 +42,8 @@ void FoldSq8Storage(faiss::Index* index);
 // A folded copy of `sq` that takes its codes, or nullptr when FoldSq8Storage would leave it alone. A builder swaps
 // it in after training and before adding, so the graph build compares codes through the folded kernels too.
 faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq);
+
+// Memory a folded storage holds beyond its codes (its per-dimension factors).
+size_t FoldedSqExtraBytes(const faiss::Index* storage);
 
 }  // namespace tenann
