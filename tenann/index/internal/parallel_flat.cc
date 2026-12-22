@@ -23,30 +23,32 @@
 
 #include <algorithm>
 
+#include "faiss/utils/distances.h"
+
 namespace tenann {
 
-namespace {
-// faiss's BLAS search takes the queries 4096 at a time; fewer per thread is not worth a split.
-constexpr faiss::idx_t kMinRowsPerThread = 4096;
-}  // namespace
-
+// faiss's BLAS search computes the distances of distance_compute_blas_query_bs queries at a time, from the
+// first query on, and BLAS may round a block differently depending on how many rows it has. So each thread
+// takes whole blocks, the last one also the rows after them, and every block it computes is the block faiss
+// computes without the split: the results are the same to the bit on any CPU and for any thread count. A
+// share is also kept above faiss's BLAS threshold, so it takes the same path as the whole search.
 void ParallelSearchFlat::search(faiss::idx_t n, const float* x, faiss::idx_t k, float* distances,
                                 faiss::idx_t* labels, const faiss::SearchParameters* params) const {
+  const faiss::idx_t block = std::max(1, faiss::distance_compute_blas_query_bs);
+  const faiss::idx_t blas_rows = (std::max(0, faiss::distance_compute_blas_threshold) + d - 1) / d;
+  const faiss::idx_t min_blocks = std::max<faiss::idx_t>(1, (blas_rows + block - 1) / block);
+  const faiss::idx_t blocks = n / block;
   const int threads =
-      omp_in_parallel()
-          ? 1
-          : static_cast<int>(std::min<faiss::idx_t>(omp_get_max_threads(), n / kMinRowsPerThread));
+      omp_in_parallel() ? 1 : static_cast<int>(std::min<faiss::idx_t>(omp_get_max_threads(), blocks / min_blocks));
   if (threads <= 1) {
     faiss::IndexFlat::search(n, x, k, distances, labels, params);
     return;
   }
-  const faiss::idx_t per = (n + threads - 1) / threads;
 #pragma omp parallel for num_threads(threads) schedule(static, 1)
   for (int t = 0; t < threads; t++) {
-    const faiss::idx_t i0 = t * per, i1 = std::min(n, i0 + per);
-    if (i0 < i1) {
-      faiss::IndexFlat::search(i1 - i0, x + i0 * d, k, distances + i0 * k, labels + i0 * k, params);
-    }
+    const faiss::idx_t i0 = blocks * t / threads * block;
+    const faiss::idx_t i1 = t == threads - 1 ? n : blocks * (t + 1) / threads * block;
+    faiss::IndexFlat::search(i1 - i0, x + i0 * d, k, distances + i0 * k, labels + i0 * k, params);
   }
 }
 

@@ -36,10 +36,10 @@ namespace {
 
 constexpr int kDim = 64;
 
-std::vector<float> RandomRows(size_t n, int seed) {
+std::vector<float> RandomRows(size_t n, int seed, int dim = kDim) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> normal;
-  std::vector<float> x(n * kDim);
+  std::vector<float> x(n * dim);
   for (auto& v : x) v = normal(rng);
   return x;
 }
@@ -60,25 +60,35 @@ class ParallelSearchFlatTest : public ::testing::Test {
 
 }  // namespace
 
-// Split over any number of threads, the search returns what IndexFlat's does, to the bit.
+// Split over any number of threads, the search returns what IndexFlat's does, to the bit, whatever kernel
+// BLAS picks for the CPU (run with OPENBLAS_CORETYPE=Haswell to check the AVX2 kernels on an AVX-512 host).
+// d 16 takes faiss's fused k = 1 kernel and needs two query blocks per thread to stay above the BLAS
+// threshold; 20000 queries end in a large partial block, 24583 in a 7-row one.
 TEST_F(ParallelSearchFlatTest, SearchMatchesIndexFlat) {
-  const size_t nb = 1000, nq = 20000;
-  const auto xb = RandomRows(nb, 1), xq = RandomRows(nq, 2);
-  for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
-    faiss::IndexFlat plain(kDim, metric);
-    ParallelSearchFlat split(kDim, metric);
-    plain.add(nb, xb.data());
-    split.add(nb, xb.data());
-    for (int k : {1, 10}) {
-      std::vector<float> d0(nq * k), d1(nq * k);
-      std::vector<faiss::idx_t> l0(nq * k), l1(nq * k);
-      plain.search(nq, xq.data(), k, d0.data(), l0.data());
-      for (int threads : {1, 3, 8}) {
-        SCOPED_TRACE(testing::Message() << "metric " << metric << " k " << k << " threads " << threads);
-        omp_set_num_threads(threads);
-        split.search(nq, xq.data(), k, d1.data(), l1.data());
-        EXPECT_EQ(l0, l1);
-        EXPECT_EQ(d0, d1);
+  const size_t nb = 1000;
+  for (int dim : {16, 64, 100}) {
+    const auto xb = RandomRows(nb, 1, dim);
+    for (size_t nq : {20000, 24583}) {
+      const auto xq = RandomRows(nq, 2, dim);
+      for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
+        faiss::IndexFlat plain(dim, metric);
+        ParallelSearchFlat split(dim, metric);
+        plain.add(nb, xb.data());
+        split.add(nb, xb.data());
+        for (int k : {1, 10}) {
+          std::vector<float> d0(nq * k), d1(nq * k);
+          std::vector<faiss::idx_t> l0(nq * k), l1(nq * k);
+          omp_set_num_threads(saved_threads_);
+          plain.search(nq, xq.data(), k, d0.data(), l0.data());
+          for (int threads : {1, 3, 8}) {
+            SCOPED_TRACE(testing::Message() << "dim " << dim << " nq " << nq << " metric " << metric << " k " << k
+                                            << " threads " << threads);
+            omp_set_num_threads(threads);
+            split.search(nq, xq.data(), k, d1.data(), l1.data());
+            EXPECT_EQ(l0, l1);
+            EXPECT_EQ(d0, d1);
+          }
+        }
       }
     }
   }
