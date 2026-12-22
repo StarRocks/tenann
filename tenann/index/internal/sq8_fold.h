@@ -31,9 +31,12 @@ namespace tenann {
 // Under inner product, where the dimension weights s_j^2 are alike (the widest at most 16 times the median), the
 // multipliers q_j s_j are scaled to int16 and multiplied with the codes by int16 multiply-adds, the same value up
 // to that rounding. L2 keeps the float kernels. Code ranges beyond 1e12, or non-finite ones, are left to faiss.
+// 4-bit codes (s_j = vdiff_j / 15) fold too, through int16 kernels only, under inner product and L2; L2 takes
+// sum_j z_j^2 - 2 sum_j (z_j s_j) c_j + sum_j s_j^2 c_j^2, the last term kept per stored code. Where the weights are
+// not alike, 4-bit codes are left to faiss.
 // Between two codes, as graph construction asks, both are decoded in registers.
 //
-// Swaps the storage of an HNSW index over QT_8bit codes and inner product or L2 (under an IDMap or a
+// Swaps the storage of an HNSW index over QT_8bit or QT_4bit codes and inner product or L2 (under an IDMap or a
 // PreTransform too) for one whose distance computer does that, AVX-512 where the CPU has it, AVX2 otherwise.
 // The codes are moved, not copied. Anything else is left as it is. Call it before the index can be searched
 // by another thread: it replaces the storage object.
@@ -43,7 +46,7 @@ void FoldSq8Storage(faiss::Index* index);
 // it in after training and before adding, so the graph build compares codes through the folded kernels too.
 faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq);
 
-// Memory a folded storage holds beyond its codes (its per-dimension factors).
+// Memory a folded storage holds beyond its codes (per-dimension factors and, for 4-bit L2, one float per code).
 size_t FoldedSqExtraBytes(const faiss::Index* storage);
 
 }  // namespace tenann
