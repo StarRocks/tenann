@@ -25,6 +25,8 @@
 
 #include "faiss/IndexFlat.h"
 #include "faiss/IndexScalarQuantizer.h"
+#include "faiss/impl/AuxIndexStructures.h"
+#include "faiss/impl/FaissException.h"
 #include "faiss/impl/io.h"
 #include "faiss/index_io.h"
 #include "gtest/gtest.h"
@@ -113,6 +115,26 @@ TEST_F(ParallelSearchFlatTest, SearchInsideParallelRegion) {
   }
   EXPECT_EQ(l0, l1);
   EXPECT_EQ(d0, d1);
+}
+
+// An exception thrown on any of the threads reaches the caller, as IndexFlat's does, instead of ending the
+// process at the edge of the parallel region.
+TEST_F(ParallelSearchFlatTest, SearchThrowsToTheCaller) {
+  struct AlwaysInterrupt : faiss::InterruptCallback {
+    bool want_interrupt() override { return true; }
+  };
+  const size_t nb = 500, nq = 32768;
+  const int k = 10;
+  const auto xb = RandomRows(nb, 6), xq = RandomRows(nq, 7);
+  ParallelSearchFlat split(kDim, faiss::METRIC_L2);
+  split.add(nb, xb.data());
+  std::vector<float> dis(nq * k);
+  std::vector<faiss::idx_t> labels(nq * k);
+  omp_set_num_threads(8);
+  faiss::InterruptCallback::instance = std::make_unique<AlwaysInterrupt>();
+  EXPECT_THROW(split.search(nq, xq.data(), k, dis.data(), labels.data()), faiss::FaissException);
+  faiss::InterruptCallback::clear_instance();
+  EXPECT_NO_THROW(split.search(nq, xq.data(), k, dis.data(), labels.data()));
 }
 
 // As the quantizer of an IVF index, it trains and fills the same index as IndexFlat, written byte for

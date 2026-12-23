@@ -22,6 +22,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <exception>
 
 #include "faiss/utils/distances.h"
 
@@ -44,12 +45,20 @@ void ParallelSearchFlat::search(faiss::idx_t n, const float* x, faiss::idx_t k, 
     faiss::IndexFlat::search(n, x, k, distances, labels, params);
     return;
   }
+  // An exception must not leave the parallel region: that ends the process. The first one is rethrown after it.
+  std::exception_ptr error;
 #pragma omp parallel for num_threads(threads) schedule(static, 1)
   for (int t = 0; t < threads; t++) {
     const faiss::idx_t i0 = blocks * t / threads * block;
     const faiss::idx_t i1 = t == threads - 1 ? n : blocks * (t + 1) / threads * block;
-    faiss::IndexFlat::search(i1 - i0, x + i0 * d, k, distances + i0 * k, labels + i0 * k, params);
+    try {
+      faiss::IndexFlat::search(i1 - i0, x + i0 * d, k, distances + i0 * k, labels + i0 * k, params);
+    } catch (...) {
+#pragma omp critical(tenann_parallel_flat_error)
+      if (error == nullptr) error = std::current_exception();
+    }
   }
+  if (error != nullptr) std::rethrow_exception(error);
 }
 
 }  // namespace tenann
