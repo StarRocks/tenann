@@ -30,7 +30,10 @@
 #include "faiss/impl/io.h"
 #include "faiss/index_io.h"
 #include "gtest/gtest.h"
+#include "tenann/builder/index_builder.h"
+#include "tenann/factory/index_factory.h"
 #include "tenann/index/internal/parallel_flat.h"
+#include "tenann/store/index_meta.h"
 
 namespace tenann {
 
@@ -135,6 +138,28 @@ TEST_F(ParallelSearchFlatTest, SearchThrowsToTheCaller) {
   EXPECT_THROW(split.search(nq, xq.data(), k, dis.data(), labels.data()), faiss::FaissException);
   faiss::InterruptCallback::clear_instance();
   EXPECT_NO_THROW(split.search(nq, xq.data(), k, dis.data(), labels.data()));
+}
+
+// The IVF-PQ and IVF-SQ builders use it as their quantizer. The results are the same without it, only slower,
+// so no other test would notice.
+TEST_F(ParallelSearchFlatTest, IvfBuildersUseIt) {
+  IndexMeta meta;
+  meta.SetMetaVersion(0);
+  meta.SetIndexFamily(IndexFamily::kVectorIndex);
+  meta.common_params()["dim"] = kDim;
+  meta.common_params()["metric_type"] = MetricType::kL2Distance;
+  meta.index_params()["nlist"] = 16;
+  meta.index_params()["nbits"] = 8;
+  meta.index_params()["M"] = 8;
+  for (auto type : {IndexType::kFaissIvfPq, IndexType::kFaissIvfSq}) {
+    SCOPED_TRACE(type);
+    meta.SetIndexType(type);
+    auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+    builder->Open();
+    auto* ivf = dynamic_cast<faiss::IndexIVF*>(static_cast<faiss::Index*>(builder->index_ref()->index_raw()));
+    ASSERT_NE(ivf, nullptr);
+    EXPECT_NE(dynamic_cast<ParallelSearchFlat*>(ivf->quantizer), nullptr);
+  }
 }
 
 // As the quantizer of an IVF index, it trains and fills the same index as IndexFlat, written byte for
