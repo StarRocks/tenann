@@ -1,0 +1,27 @@
+{
+  "_doc": "Issues that already exist and are tracked elsewhere. A candidate-side problem that matches an entry is reported as KNOWN instead of FAIL. Fields: area (matrix | ut | ut-asan | dataset), kind (crash | build_exc | read_exc | invariant | sanitizer | test), name (regex on the case or test name), text (regex on the message); every field given must match. Remove an entry once the issue is fixed.",
+  "issues": [
+    {
+      "id": "kmeans-huge-abort",
+      "area": "matrix",
+      "kind": "crash",
+      "name": "\\.huge\\.",
+      "text": "compute_centroids|invalid cluster assignment",
+      "reason": "Rows of magnitude ~1e30 make faiss k-means (PQ, IVF-PQ, IVF-SQ training) throw inside an OpenMP region; the exception cannot propagate and std::terminate aborts the process."
+    },
+    {
+      "id": "lru-prune-leak",
+      "area": "ut-asan",
+      "kind": "sanitizer",
+      "name": "ShardedLRUCacheTest\\.Prune",
+      "reason": "Test leaks a cache handle; test-only."
+    },
+    {
+      "id": "supplied-memory-test-memcpy-null",
+      "area": "ut-asan",
+      "kind": "sanitizer",
+      "text": "test_reader_supplied_memory\\.cc:82",
+      "reason": "Test calls memcpy with a null source for a zero-length read; test-only."
+    }
+  ]
+}
