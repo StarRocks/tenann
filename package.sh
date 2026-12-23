@@ -45,6 +45,15 @@ fi
 OPENBLAS_BASENAME=$(basename "$OPENBLAS_LIB")
 echo "Detected OpenBLAS library: $OPENBLAS_BASENAME"
 
+# Concurrent index builds call OpenBLAS from many threads, and it can crash past the size of its buffer table
+# (64 bytes per call). build.sh keeps third-party libraries that are already installed, so one built before
+# build-thirdparty.sh raised that size would end up in the package.
+BLAS_TABLE_SIZE=$(nm -S --defined-only "$OPENBLAS_LIB" 2>/dev/null | awk '$4 == "memory" {size = $2} END {print size}')
+if [ $((16#${BLAS_TABLE_SIZE:-0})) -lt $((1024 * 64)) ]; then
+    echo "Error: $OPENBLAS_LIB allows too few concurrent calls, rebuild it with thirdparty/build-thirdparty.sh"
+    exit 1
+fi
+
 # Copy third-party libraries to the output directory
 cp ${OPENBLAS_LIB} ${TENANN_OUTPUT}/tmp
 cp ${TENANN_THIRDPARTY}/installed/lib/libfaiss.a ${TENANN_OUTPUT}/tmp
