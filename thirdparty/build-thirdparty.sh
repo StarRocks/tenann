@@ -216,6 +216,10 @@ build_openblas() {
     else
         BLAS_FLAGS=(NO_SHARED=1 USE_THREAD=0 USE_OPENMP=0 USE_LOCKING=1)
     fi
+    # How many calls may run at once: OpenBLAS keeps a table of 2 * NUM_THREADS work buffers, also without
+    # threads of its own, and can crash when more calls than that overlap. The default is the build machine's
+    # core count, while concurrent index builds each call it from all of their threads.
+    BLAS_FLAGS+=(NUM_THREADS=512)
     make -j$PARALLEL "${BLAS_FLAGS[@]}" libs netlib
     make PREFIX=${TP_INSTALL_DIR} "${BLAS_FLAGS[@]}" install
 }
