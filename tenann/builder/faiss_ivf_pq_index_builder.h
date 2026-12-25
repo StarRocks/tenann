@@ -39,6 +39,9 @@ class FaissIvfPqIndexBuilder final : public FaissIndexBuilderWithBuffer {
  protected:
   IndexRef InitIndex() override;
 
+  // Trains the index and notes how its coarse centroids were trained.
+  void TrainIndex(idx_t n, const float* x) override;
+
   FaissIvfPqIndexParams index_params_;
   FaissIvfPqSearchParams search_params_;
 };

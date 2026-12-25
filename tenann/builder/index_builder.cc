@@ -82,4 +82,8 @@ const IndexWriter* IndexBuilder::index_writer() const { return index_writer_.get
 
 RuntimeProfile* IndexBuilder::profile() { return profile_.get(); }
 
+const CentroidTrainingStats& IndexBuilder::centroid_training_stats() const {
+  return centroid_training_stats_;
+}
+
 }  // namespace tenann
