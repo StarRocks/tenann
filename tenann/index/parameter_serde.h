@@ -90,6 +90,7 @@ inline void FetchParameters(const IndexMeta& meta, FaissHnswIndexParams* out_par
   GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, quantizer);
   GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, m_pq);
   GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, nbits_pq);
+  GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, rabitq_nbits);
 
   out_params->Validate();
 }
@@ -127,6 +128,20 @@ inline void FetchParameters(const IndexMeta& meta, FaissIvfSqIndexParams* out_pa
 }
 
 inline void FetchParameters(const IndexMeta& meta, FaissIvfSqSearchParams* out_params) {
+  GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, nprobe);
+  GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, max_codes);
+
+  out_params->Validate();
+}
+
+inline void FetchParameters(const IndexMeta& meta, FaissIvfRaBitQIndexParams* out_params) {
+  GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, nlist);
+  GET_OPTIONAL_INDEX_PARAM_TO(meta, *out_params, rabitq_nbits);
+
+  out_params->Validate();
+}
+
+inline void FetchParameters(const IndexMeta& meta, FaissIvfRaBitQSearchParams* out_params) {
   GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, nprobe);
   GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, max_codes);
 

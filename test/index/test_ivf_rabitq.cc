@@ -1,0 +1,229 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+// IVF-RaBitQ: what is built and written, that every way of reading it gives back the same index,
+// and that the candidates are good enough for a caller that re-ranks them on the original vectors.
+
+#include "test/index/rabitq_test_util.h"
+
+namespace tenann {
+
+using namespace rabitq_test;
+
+namespace {
+
+IndexMeta IvfMeta(const Variant& v) {
+  IndexMeta meta;
+  meta.SetMetaVersion(0);
+  meta.SetIndexFamily(IndexFamily::kVectorIndex);
+  meta.SetIndexType(IndexType::kFaissIvfRaBitQ);
+  meta.common_params()["dim"] = kDim;
+  meta.common_params()["metric_type"] = v.metric;
+  meta.common_params()["is_vector_normed"] = v.normed;
+  meta.index_params()["nlist"] = kNlist;
+  meta.search_params()["nprobe"] = 8;
+  meta.index_writer_options()["cosine_backend"] = v.cosine_backend;
+  return meta;
+}
+
+}  // namespace
+
+class IvfRaBitQTest : public ::testing::TestWithParam<std::tuple<int, bool>> {};
+
+TEST_P(IvfRaBitQTest, BuildWriteReadSearch) {
+  const Variant& v = kVariants[std::get<0>(GetParam())];
+  const bool custom_ids = std::get<1>(GetParam());
+  const auto meta = IvfMeta(v);
+  const auto d = MakeDataset(v.normed);
+  TempPath path(std::string("ivf_") + v.name);
+  auto built = Build(meta, d, custom_ids, path.str());
+
+  auto [transform, ivf] =
+      faiss_util::CheckAndUnpackIvfRaBitQ(static_cast<faiss::Index*>(built->index_raw()));
+  const bool normalizes = v.metric == MetricType::kCosineSimilarity && !v.normed;
+  ASSERT_EQ(transform->chain.size(), normalizes ? 2u : 1u);
+  const auto* rotation = dynamic_cast<const faiss::HadamardRotation*>(transform->chain.back());
+  ASSERT_NE(rotation, nullptr);
+  EXPECT_EQ(rotation->d_out, kPadded);
+  EXPECT_EQ(transform->d, kDim);
+  EXPECT_EQ(ivf->d, kPadded);
+  EXPECT_EQ(ivf->nlist, static_cast<size_t>(kNlist));
+  EXPECT_EQ(ivf->code_size, kCodeSize);
+  EXPECT_EQ(ivf->qb, kRaBitQQueryBits);
+  EXPECT_TRUE(ivf->by_residual);
+  EXPECT_EQ(ivf->quantizer->ntotal, kNlist);
+  EXPECT_EQ(ivf->quantizer->d, kPadded);
+  EXPECT_EQ(ivf->ntotal, kRows);
+  EXPECT_TRUE(transform->is_trained);
+
+  // Every way of reading it answers exactly as the index built.
+  auto in_memory = SearchAll(SearcherOn(meta, built).get(), d, kK * kKFactor);
+  auto whole = ReadWith(meta, path.str(), nullptr);
+  EXPECT_EQ(in_memory, SearchAll(SearcherOn(meta, whole).get(), d, kK * kKFactor));
+  auto by_list_meta = meta;
+  by_list_meta.index_reader_options()["cache_index_block"] = true;
+  auto by_list = ReadWith(by_list_meta, path.str(), nullptr);
+  EXPECT_EQ(in_memory, SearchAll(SearcherOn(by_list_meta, by_list).get(), d, kK * kKFactor));
+  auto remote =
+      ReadWith(by_list_meta, path.str(), std::make_shared<MemoryFileReader>(path.str(), false));
+  EXPECT_EQ(in_memory, SearchAll(SearcherOn(by_list_meta, remote).get(), d, kK * kKFactor));
+
+  EXPECT_GE(RerankRecall(in_memory, d, v.metric, custom_ids), 0.5) << v.name;
+  // Probing every list, the codes find what faiss' own IVF-RaBitQ finds.
+  auto all_lists = meta;
+  all_lists.search_params()["nprobe"] = kNlist;
+  const double recall_all = RerankRecall(
+      SearchAll(SearcherOn(all_lists, whole).get(), d, kK * kKFactor), d, v.metric, custom_ids);
+  EXPECT_NEAR(recall_all, ReferenceRecall(d, v, /*ivf=*/true), 0.03) << v.name;
+}
+
+INSTANTIATE_TEST_SUITE_P(Variants, IvfRaBitQTest,
+                         ::testing::Combine(::testing::Range(0, 5), ::testing::Bool()));
+
+TEST(IvfRaBitQTest, RowsAfterTheFirstFlushJoinTheirLists) {
+  const auto meta = IvfMeta(kVariants[0]);
+  const auto d = MakeDataset(false);
+  TempPath path("ivf_add_after_flush");
+  auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+  builder->EnableCustomRowId().Open(path.str());
+  builder->Add({View(d.base.data(), 3000)}, d.ids.data()).Flush();
+  builder->Add({View(d.base.data() + 3000 * kDim, 1000)}, d.ids.data() + 3000).Flush();
+  auto* raw = static_cast<faiss::Index*>(builder->index_ref()->index_raw());
+  EXPECT_EQ(raw->ntotal, kRows);
+  builder->Close();
+
+  // The late rows are found by their own vectors.
+  auto searcher = AnnSearcherFactory::CreateSearcherFromMeta(meta);
+  searcher->ReadIndex(path.str());
+  int found = 0;
+  std::vector<int64_t> ids(kK * kKFactor);
+  for (int i = 3000; i < 3100; i++) {
+    PrimitiveSeqView q{.data = reinterpret_cast<const uint8_t*>(d.base.data() + i * kDim),
+                       .size = static_cast<uint32_t>(kDim),
+                       .elem_type = PrimitiveType::kFloatType};
+    searcher->AnnSearch(q, ids.size(), ids.data());
+    found += std::count(ids.begin(), ids.end(), d.ids[i]);
+  }
+  EXPECT_GE(found, 95);
+}
+
+TEST(IvfRaBitQTest, AnEmptyIndexIsWrittenReadAndSearched) {
+  for (const auto& v : kVariants) {
+    auto meta = IvfMeta(v);
+    TempPath path(std::string("ivf_empty_") + v.name);
+    auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+    builder->Open(path.str()).Flush().Close();
+    const auto d = MakeDataset(v.normed, 10);
+    for (bool by_list : {false, true}) {
+      meta.index_reader_options()["cache_index_block"] = by_list;
+      auto searcher = SearcherOn(meta, ReadWith(meta, path.str(), nullptr));
+      std::vector<int64_t> ids(kK, 7);
+      std::vector<float> scores(kK);
+      searcher->AnnSearch(Query(d, 0), kK, ids.data(), reinterpret_cast<uint8_t*>(scores.data()));
+      EXPECT_EQ(ids, std::vector<int64_t>(kK, -1)) << v.name;
+      std::vector<int64_t> range_ids;
+      std::vector<float> range_dist;
+      const bool ascending = v.metric == MetricType::kL2Distance;
+      searcher->RangeSearch(Query(d, 0), ascending ? 1e9f : -1.0f, -1,
+                            ascending ? AnnSearcher::kAscending : AnnSearcher::kDescending,
+                            &range_ids, &range_dist);
+      EXPECT_TRUE(range_ids.empty());
+    }
+  }
+}
+
+TEST(IvfRaBitQTest, TrainingSkipsNonFiniteRows) {
+  const auto meta = IvfMeta(kVariants[0]);
+  auto d = MakeDataset(false);
+  for (int i = 0; i < 50; i++) d.base[i * 7 * kDim + i % kDim] = NAN;
+  TempPath path("ivf_non_finite");
+  auto built = Build(meta, d, true, path.str());
+  auto [_, ivf] =
+      faiss_util::CheckAndUnpackIvfRaBitQ(static_cast<faiss::Index*>(built->index_raw()));
+  const auto* centroids = dynamic_cast<const faiss::IndexFlat*>(ivf->quantizer);
+  ASSERT_NE(centroids, nullptr);
+  for (size_t i = 0; i < static_cast<size_t>(kNlist) * kPadded; i++) {
+    ASSERT_TRUE(std::isfinite(centroids->get_xb()[i])) << i;
+  }
+  EXPECT_EQ(ivf->ntotal, kRows);
+}
+
+TEST(IvfRaBitQTest, FewerRowsThanListsFailTheFlush) {
+  const auto meta = IvfMeta(kVariants[0]);
+  const auto d = MakeDataset(false, 10);
+  TempPath path("ivf_too_few");
+  auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+  builder->Open(path.str()).Add({View(d.base.data(), 10)});
+  EXPECT_THROW(builder->Flush(), Error);
+}
+
+TEST(IvfRaBitQTest, OnlyOneBitPerDimensionIsAccepted) {
+  auto meta = IvfMeta(kVariants[0]);
+  meta.index_params()["rabitq_nbits"] = 4;
+  EXPECT_THROW(IndexFactory::CreateBuilderFromMeta(meta), Error);
+}
+
+TEST(IvfRaBitQTest, TheMemoryEstimateCoversCodesCentroidsAndRotation) {
+  auto meta = IvfMeta(kVariants[0]);
+  const auto d = MakeDataset(false);
+  TempPath path("ivf_memory");
+  Build(meta, d, true, path.str());
+  auto whole = ReadWith(meta, path.str(), nullptr);
+  const size_t lists = static_cast<size_t>(kRows) * (kCodeSize + sizeof(int64_t));
+  const size_t centroids = static_cast<size_t>(kNlist) * kPadded * sizeof(float);
+  const size_t signs = 3 * kPadded * sizeof(float);
+  EXPECT_GE(whole->EstimateMemoryUsage(), lists + centroids + signs);
+
+  // Read by list, the lists are charged by their own cache entries.
+  meta.index_reader_options()["cache_index_block"] = true;
+  auto by_list = ReadWith(meta, path.str(), nullptr);
+  EXPECT_GE(by_list->EstimateMemoryUsage(), centroids + signs);
+  EXPECT_LT(by_list->EstimateMemoryUsage(), whole->EstimateMemoryUsage() - lists / 2);
+}
+
+TEST(IvfRaBitQTest, FiltersAndRangeSearchWork) {
+  const auto meta = IvfMeta(kVariants[2]);  // cosine
+  const auto d = MakeDataset(false);
+  TempPath path("ivf_filter_range");
+  auto searcher = SearcherOn(meta, Build(meta, d, true, path.str()));
+
+  const int64_t limit = kIdBase + kIdStep * (kRows / 2);
+  RangeIdFilter filter(kIdBase, limit);
+  auto filtered = SearchAll(searcher.get(), d, kK * kKFactor, &filter);
+  for (int64_t id : filtered.ids) {
+    if (id >= 0) EXPECT_LT(id, limit);
+  }
+
+  std::vector<int64_t> ids(kK);
+  std::vector<float> sim(kK);
+  searcher->AnnSearch(Query(d, 0), kK, ids.data(), reinterpret_cast<uint8_t*>(sim.data()));
+  std::vector<int64_t> range_ids;
+  std::vector<float> range_sim;
+  searcher->RangeSearch(Query(d, 0), sim[kK - 1], kK, AnnSearcher::kDescending, &range_ids,
+                        &range_sim);
+  EXPECT_FALSE(range_ids.empty());
+  EXPECT_LE(range_ids.size(), static_cast<size_t>(kK));
+  EXPECT_TRUE(std::is_sorted(range_sim.rbegin(), range_sim.rend()));
+  for (float s : range_sim) {
+    EXPECT_GE(s, sim[kK - 1] - 1e-5f);
+    EXPECT_LE(s, 1.0f);
+  }
+}
+
+}  // namespace tenann

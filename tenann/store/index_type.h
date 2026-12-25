@@ -32,6 +32,7 @@ enum IndexType {
   kFaissIvfFlat,   // 1: faiss ivf-flat
   kFaissIvfPq,     // 2: faiss ivf-pq
   kFaissIvfSq,     // 3: faiss ivf-sq
+  kFaissIvfRaBitQ, // 4: faiss ivf-rabitq
 
   kFaissIvfPqOneInvertedList = 100  // 100: one inverted list of faiss ivf-pq, use for block cache
 };
