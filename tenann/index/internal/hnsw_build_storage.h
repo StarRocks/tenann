@@ -59,6 +59,9 @@ class HnswBuildStorage : public faiss::IndexFlat {
   /// Drops the 8-bit copy, so distances are float from then on, and returns the block's spare
   /// capacity, so a finished index holds only its rows. Later rows grow it again.
   void FinishBuild();
+  /// Frees the 8-bit copy alone; distances are float from then on. For a graph that is built
+  /// without the storage's distances.
+  void DropInt8() noexcept;
   size_t capacity() const { return capacity_; }
 
   /// Rows already staged are taken in place; any other input is copied in first.
@@ -85,8 +88,6 @@ class HnswBuildStorage : public faiss::IndexFlat {
   void Encode(size_t from, size_t to);
   // Returns false if a value in the rows is not finite.
   bool EncodeRows(size_t from, size_t to);
-  // Frees the 8-bit copy; distances are float from then on.
-  void DropInt8() noexcept;
   void FreeRows() noexcept;
 
   MemoryAccountantPtr accountant_;

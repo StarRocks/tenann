@@ -158,6 +158,19 @@ struct IndexWriterOptions {
   DEFINE_OPTIONAL_PARAM(bool, write_index_cache, false);
   // HNSW Flat: build-time distances on an 8-bit copy of the rows; the stored vectors stay float.
   DEFINE_OPTIONAL_PARAM(bool, hnsw_int8_build, true);
+  // HNSW: build the graph over all rows in one batch (PiPNN) instead of row by row. Requested by
+  // giving both pipnn_replicas and pipnn_candidates above 0; see FaissHnswIndexBuilder for when it
+  // applies.
+  // - pipnn_replicas: three times the fan-out of the partition's first level, 3..255, rounded to a
+  //   multiple of 3. A row is put in that many blocks at most, and in fewer the smaller the value:
+  //   first-level groups that fit a block already are not split 3 ways again. On 100,000 rows a
+  //   row was in 67 blocks at 72, 41 at 48, 22 at 30, 6.1 at 12 and 2.4 at 6.
+  // - pipnn_candidates: candidate pool per row, 1..255.
+  // - pipnn_min_rows: with fewer rows than this the graph is built by insertion.
+  bool pipnn_requested = false;
+  DEFINE_OPTIONAL_PARAM(int, pipnn_replicas, 0);
+  DEFINE_OPTIONAL_PARAM(int, pipnn_candidates, 0);
+  DEFINE_OPTIONAL_PARAM(int, pipnn_min_rows, 0);
   std::string custom_cache_key = "";
   std::string cosine_backend = "l2";
 

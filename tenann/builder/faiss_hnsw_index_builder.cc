@@ -19,9 +19,14 @@
 
 #include "tenann/builder/faiss_hnsw_index_builder.h"
 
+#include <omp.h>
+
 #include <algorithm>
+#include <chrono>
 #include <limits>
+#include <new>
 #include <sstream>
+#include <stdexcept>
 
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
@@ -38,12 +43,19 @@
 #include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/hnsw_build_storage.h"
 #include "tenann/index/internal/metric_util.h"
+#include "tenann/index/internal/pipnn/hnsw_pipnn_build.h"
 #include "tenann/index/internal/sq8_fold.h"
 #include "tenann/index/parameter_serde.h"
 #include "tenann/util/runtime_profile.h"
 #include "tenann/util/runtime_profile_macros.h"
 
 namespace tenann {
+
+namespace {
+double Seconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
 
 FaissHnswIndexBuilder::FaissHnswIndexBuilder(const IndexMeta& meta)
     : FaissIndexBuilderWithBuffer(meta) {
@@ -124,6 +136,9 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
     quantized_storage_.reset();
     graph_on_codes_ = false;
     normalize_rows_ = false;
+    unit_rows_ = false;
+    pipnn_pending_ = false;
+    staged_rows_normalized_ = false;
     staged_ids_.clear();
     graph_broken_ = false;
     const bool l2norm_only =
@@ -139,12 +154,12 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
     if (stageable && l2norm_only && index_hnsw->own_fields) {
       normalize_rows_ = transform != nullptr;
       graph_on_codes_ = dynamic_cast<const faiss::IndexScalarQuantizer*>(storage) != nullptr;
-      const bool normalized =
+      unit_rows_ =
           normalize_rows_ || (common_params_.metric_type == MetricType::kCosineSimilarity &&
                               common_params_.is_vector_normed);
       auto build_storage = std::make_unique<HnswBuildStorage>(
           common_params_.dim, faiss_metric, memory_accountant_,
-          index_writer_options_.hnsw_int8_build && !graph_on_codes_, normalized);
+          index_writer_options_.hnsw_int8_build && !graph_on_codes_, unit_rows_);
       if (flat) {
         delete index_hnsw->storage;
       } else {
@@ -157,6 +172,15 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
       build_storage_ = static_cast<HnswBuildStorage*>(index_hnsw->storage);
     }
 
+    graph_build_info_ = GraphBuildInfo();
+    graph_build_info_.pipnn_requested = index_writer_options_.pipnn_requested;
+    pipnn_skip_at_open_ = GraphBuildInfo::PipnnSkip::kNone;
+    if (index_writer_options_.pipnn_requested) {
+      pipnn_skip_at_open_ = PipnnSkipAtOpen();
+      graph_build_info_.pipnn_skip = pipnn_skip_at_open_;
+      pipnn_pending_ = pipnn_skip_at_open_ == GraphBuildInfo::PipnnSkip::kNone;
+    }
+
     // create shared index ref
     return std::make_shared<Index>(index.release(),        //
                                    IndexType::kFaissHnsw,  //
@@ -167,7 +191,17 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
 }
 
 IndexBuilder& FaissHnswIndexBuilder::Flush() {
+  GraphBuildInfo& info = graph_build_info_;
+  info = GraphBuildInfo();
+  info.pipnn_requested = index_writer_options_.pipnn_requested;
+  if (info.pipnn_requested && !pipnn_pending_) {
+    info.pipnn_skip = pipnn_skip_at_open_ != GraphBuildInfo::PipnnSkip::kNone
+                          ? pipnn_skip_at_open_
+                          : GraphBuildInfo::PipnnSkip::kNotFirstBuild;
+  }
   if (build_storage_ == nullptr) {
+    // Rows went through the parent's buffer, or into a quantized storage after the first Flush().
+    info.method = GraphBuildInfo::Method::kInsertion;
     return FaissIndexBuilderWithBuffer::Flush();
   }
   // Checked before the graph build changes the index, not after it as FaissIndexBuilder::Flush
@@ -178,17 +212,163 @@ IndexBuilder& FaissHnswIndexBuilder::Flush() {
   try {
     // The graph build; FaissIndexBuilder::Flush adds the write to the same timer.
     T_SCOPED_TIMER(flush_total_timer_);
+    const double t0 = Seconds();
+    info.rows = build_storage_->num_staged();
+    // One batch build over all rows, or insertion as before; the graph only joins the index once it
+    // is whole.
+    const bool held_back = pipnn_pending_;
+    std::unique_ptr<faiss::HNSW> graph;
+    const bool by_pipnn = pipnn_pending_ && BuildGraphWithPipnn(&graph);
+    pipnn_pending_ = false;
+    if (by_pipnn) {
+      info.method = GraphBuildInfo::Method::kPipnn;
+    } else if (info.rows > 0 || build_storage_->ntotal > 0) {
+      // Also when Add() built every row already, at a flush threshold.
+      info.method = GraphBuildInfo::Method::kInsertion;
+    }
     if (graph_on_codes_) {
-      BuildOnQuantizedStorage();
+      BuildOnQuantizedStorage(graph.get());
     } else {
-      BuildStaged();
+      if (by_pipnn) {
+        AdoptGraph(graph.get());
+      } else {
+        BuildStaged(held_back);
+      }
       build_storage_->FinishBuild();
       std::vector<idx_t>().swap(staged_ids_);
       if (quantized_storage_ != nullptr) EncodeIntoQuantizedStorage();
     }
+    info.build_seconds = Seconds() - t0;
   }
   CATCH_FAISS_ERROR;
   return FaissIndexBuilder::Flush();
+}
+
+GraphBuildInfo::PipnnSkip FaissHnswIndexBuilder::PipnnSkipAtOpen() const {
+  // Rows are compared by L2: right for L2 rows and for unit rows of a cosine index, not for inner
+  // product.
+  const bool l2_order = common_params_.metric_type == MetricType::kL2Distance ||
+                        (common_params_.metric_type == MetricType::kCosineSimilarity && unit_rows_);
+  if (!l2_order) return GraphBuildInfo::PipnnSkip::kMetric;
+  if (pipnn::BestKernels() == nullptr) return GraphBuildInfo::PipnnSkip::kCpu;
+  if (build_storage_ == nullptr || static_cast<size_t>(common_params_.dim) > pipnn::kMaxDim) {
+    return GraphBuildInfo::PipnnSkip::kStorage;
+  }
+  return GraphBuildInfo::PipnnSkip::kNone;
+}
+
+bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* graph) {
+  GraphBuildInfo& info = graph_build_info_;
+  const idx_t n = build_storage_->num_staged();
+  const size_t min_rows =
+      std::max<size_t>(pipnn::kMinRows, std::max(0, index_writer_options_.pipnn_min_rows));
+  if (static_cast<size_t>(n) < min_rows) {
+    info.pipnn_skip = GraphBuildInfo::PipnnSkip::kTooFewRows;
+    return false;
+  }
+  if (n > std::numeric_limits<int32_t>::max()) {
+    info.pipnn_skip = GraphBuildInfo::PipnnSkip::kStorage;
+    return false;
+  }
+
+  // From here to the finished graph nothing touches the index, and nothing thrown may leave
+  // Flush() as anything but a tenann::Error: without memory the build goes on by insertion.
+  pipnn::HnswPipnnStats stats;
+  const double t0 = Seconds();
+  try {
+    auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
+    const pipnn::Int8Kernels* kernels = pipnn::BestKernels();
+    if (kernels == nullptr || index_hnsw->ntotal != 0) {
+      info.pipnn_skip = kernels == nullptr ? GraphBuildInfo::PipnnSkip::kCpu
+                                           : GraphBuildInfo::PipnnSkip::kNotFirstBuild;
+      return false;
+    }
+
+    pipnn::HnswPipnnParams params;
+    // Within range, then the nearest multiple of 3, as the partition is 3 ways at its second level.
+    const int replicas =
+        std::min(std::max(index_writer_options_.pipnn_replicas, 3), pipnn::kMaxReplicas);
+    params.replicas = (replicas + 1) / 3 * 3;
+    params.candidates =
+        std::min(std::max(index_writer_options_.pipnn_candidates, 1), pipnn::kMaxCandidates);
+    params.normalized = unit_rows_;
+    params.threads = omp_get_max_threads();
+    info.replicas = params.replicas;
+    info.candidates = params.candidates;
+    info.kernel = kernels->name;
+
+    float* rows = build_storage_->staged_data();
+    if (normalize_rows_ && !staged_rows_normalized_) {
+      faiss::fvec_renorm_L2(common_params_.dim, n, rows);
+      staged_rows_normalized_ = true;
+    }
+    // An empty graph with the index's degrees, efConstruction and level generator.
+    *graph = std::make_unique<faiss::HNSW>(index_hnsw->hnsw);
+    switch (pipnn::BuildHnswGraph(*kernels, rows, n, common_params_.dim, params, graph->get(),
+                                  &stats)) {
+      case pipnn::HnswPipnnResult::kBuilt:
+        break;
+      case pipnn::HnswPipnnResult::kUnencodableRows:
+        info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnencodableRows;
+        break;
+      case pipnn::HnswPipnnResult::kCoarseCodes:
+        info.pipnn_skip = GraphBuildInfo::PipnnSkip::kCoarseCodes;
+        break;
+      case pipnn::HnswPipnnResult::kTooManyUnreached:
+        info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnreachedRows;
+        break;
+    }
+  } catch (const std::bad_alloc&) {
+    info.pipnn_skip = GraphBuildInfo::PipnnSkip::kNoMemory;
+  } catch (const std::length_error&) {
+    // A size no allocation could serve.
+    info.pipnn_skip = GraphBuildInfo::PipnnSkip::kNoMemory;
+  } catch (const std::exception& e) {
+    graph->reset();
+    T_LOG(ERROR) << "PiPNN graph build failed: " << e.what();
+  }
+  // What the batch build did, also where it gave up: the caller logs why and at what cost.
+  info.pipnn_seconds = Seconds() - t0;
+  info.median_pair_steps = stats.level0.pair_steps;
+  info.blocks_per_row = static_cast<double>(stats.level0.block_rows) / n;
+  info.repeated_rows = stats.level0.copies;
+  info.unreached_rows = stats.unreached_rows;
+  info.repaired_rows = stats.repaired_rows;
+  info.unreached_after_repair = stats.unreached_after_repair;
+  info.encode_seconds = stats.level0.encode_s;
+  info.blocks_seconds = stats.level0.blocks_s;
+  info.prune_seconds = stats.level0.prune_s;
+  info.backlinks_seconds = stats.level0.backlinks_s;
+  info.upper_levels_seconds = stats.upper_levels_s;
+  info.repair_seconds = stats.repair_s;
+  if (info.pipnn_skip != GraphBuildInfo::PipnnSkip::kNone) {
+    graph->reset();
+    return false;
+  }
+  return true;
+}
+
+void FaissHnswIndexBuilder::AdoptGraph(faiss::HNSW* graph) {
+  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
+  const idx_t n = build_storage_->num_staged();
+  T_CHECK(id_map == nullptr || static_cast<idx_t>(staged_ids_.size()) == n)
+      << "rows of an index with custom row ids must be added with their row ids";
+  // What IndexHNSW::add does around its insertions: the rows join the storage, in place, and the
+  // wrappers' bookkeeping follows. The storage's 8-bit copy, kept until now for an insertion build
+  // the batch build could still fall back to, is not filled.
+  graph_broken_ = true;
+  build_storage_->DropInt8();
+  build_storage_->add(n, build_storage_->staged_data());
+  index_hnsw->ntotal = build_storage_->ntotal;
+  index_hnsw->hnsw = std::move(*graph);
+  if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
+  if (id_map != nullptr) {
+    id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
+    id_map->ntotal = index_hnsw->ntotal;
+  }
+  graph_broken_ = false;
+  staged_ids_.clear();
+  staged_rows_normalized_ = false;
 }
 
 void FaissHnswIndexBuilder::EncodeIntoQuantizedStorage() {
@@ -213,14 +393,15 @@ void FaissHnswIndexBuilder::EncodeIntoQuantizedStorage() {
   graph_broken_ = false;
 }
 
-void FaissHnswIndexBuilder::BuildOnQuantizedStorage() {
+void FaissHnswIndexBuilder::BuildOnQuantizedStorage(faiss::HNSW* graph) {
   auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
   HnswBuildStorage* rows = build_storage_;
   const idx_t n = rows->num_staged();
   T_CHECK(id_map == nullptr || static_cast<idx_t>(staged_ids_.size()) == n)
       << "rows of an index with custom row ids must be added with their row ids";
   float* x = rows->staged_data();
-  if (normalize_rows_) faiss::fvec_renorm_L2(common_params_.dim, n, x);
+  if (normalize_rows_ && !staged_rows_normalized_) faiss::fvec_renorm_L2(common_params_.dim, n, x);
+  staged_rows_normalized_ = false;
   graph_broken_ = true;
   index_hnsw->storage = quantized_storage_.get();
   try {
@@ -234,7 +415,14 @@ void FaissHnswIndexBuilder::BuildOnQuantizedStorage() {
         quantized_storage_.reset(folded);
         index_hnsw->storage = folded;
       }
-      index_hnsw->add(n, x);
+      if (graph != nullptr) {
+        // PiPNN built the graph already: the rows are encoded only.
+        index_hnsw->storage->add(n, x);
+        index_hnsw->ntotal = index_hnsw->storage->ntotal;
+        index_hnsw->hnsw = std::move(*graph);
+      } else {
+        index_hnsw->add(n, x);
+      }
     }
   } catch (...) {
     index_hnsw->storage = rows;
@@ -306,7 +494,8 @@ void FaissHnswIndexBuilder::StageRow(const float* row, const idx_t* row_id) {
   float* dst = build_storage_->StageRow();
   memcpy(dst, row, common_params_.dim * sizeof(float));
   if (row_id != nullptr) staged_ids_.push_back(*row_id);
-  if (!graph_on_codes_ && flush_threshold_rows_ > 0 &&
+  // While a PiPNN build is pending the rows wait for Flush(), which builds over all of them.
+  if (!graph_on_codes_ && !pipnn_pending_ && flush_threshold_rows_ > 0 &&
       static_cast<size_t>(build_storage_->num_staged()) >= flush_threshold_rows_) {
     BuildStaged();
   }
@@ -315,28 +504,41 @@ void FaissHnswIndexBuilder::StageRow(const float* row, const idx_t* row_id) {
 // Builds the graph for the staged rows. The rows are added to the HNSW directly, below the IDMap
 // and the L2Norm transform, whose bookkeeping is then brought up to date; the transform's copy is
 // never made.
-void FaissHnswIndexBuilder::BuildStaged() {
-  const idx_t n = build_storage_->num_staged();
-  if (n == 0) return;
+//
+// |held_back|: the rows waited for a PiPNN build which then did not happen, so they can number
+// more than the flush threshold. They go in as the batches of that many rows which Add() would have
+// built, and the graph is the one insertion gives. Otherwise all staged rows are one batch, as
+// ever.
+void FaissHnswIndexBuilder::BuildStaged(bool held_back) {
+  const idx_t total = build_storage_->num_staged();
+  if (total == 0) return;
   auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
-  T_CHECK(id_map == nullptr || static_cast<idx_t>(staged_ids_.size()) == n)
+  T_CHECK(id_map == nullptr || static_cast<idx_t>(staged_ids_.size()) == total)
       << "rows of an index with custom row ids must be added with their row ids";
-  float* rows = build_storage_->staged_data();
-  if (normalize_rows_) {
-    // What faiss's NormalizationTransform does to the rows it adds, over the whole batch at once.
-    faiss::fvec_renorm_L2(common_params_.dim, n, rows);
+  const idx_t batch =
+      held_back && flush_threshold_rows_ > 0 ? static_cast<idx_t>(flush_threshold_rows_) : total;
+  for (idx_t done = 0; done < total;) {
+    const idx_t n = std::min(batch, total - done);
+    float* rows = build_storage_->staged_data();
+    if (normalize_rows_ && !staged_rows_normalized_) {
+      // What faiss's NormalizationTransform does to the rows it adds, over the whole batch at once.
+      faiss::fvec_renorm_L2(common_params_.dim, n, rows);
+    }
+    // faiss has advanced the storage and the HNSW's ntotal before it inserts the vertices, and none
+    // of this can be undone, so a throw from here on leaves the index broken for good.
+    graph_broken_ = true;
+    index_hnsw->add(n, rows);
+    if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
+    if (id_map != nullptr) {
+      id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin() + done,
+                            staged_ids_.begin() + done + n);
+      id_map->ntotal = index_hnsw->ntotal;
+    }
+    graph_broken_ = false;
+    done += n;
   }
-  // faiss has advanced the storage and the HNSW's ntotal before it inserts the vertices, and none
-  // of this can be undone, so a throw from here on leaves the index broken for good.
-  graph_broken_ = true;
-  index_hnsw->add(n, rows);
-  if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
-  if (id_map != nullptr) {
-    id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
-    id_map->ntotal = index_hnsw->ntotal;
-  }
-  graph_broken_ = false;
   staged_ids_.clear();
+  staged_rows_normalized_ = false;
 }
 
 }  // namespace tenann

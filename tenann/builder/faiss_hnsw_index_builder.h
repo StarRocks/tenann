@@ -28,6 +28,7 @@
 
 namespace faiss {
 class IndexHNSW;
+struct HNSW;
 struct Index;
 }  // namespace faiss
 
@@ -56,6 +57,14 @@ class HnswBuildStorage;
 ///   Flush(), as faiss does: those are the distances its search uses.
 /// Rows added after the first Flush() go through the parent
 /// (FaissIndexBuilderWithBuffer), straight into the quantized storage.
+///
+/// With the writer options pipnn_replicas and pipnn_candidates the first Flush() builds the whole
+/// graph in one batch with PiPNN (tenann/index/internal/pipnn) instead of inserting row by row. The
+/// index and its file are the same faiss HNSW either way. Rows then stay staged past the flush
+/// threshold until that Flush(), which falls back to insertion, in the batches Add() would have
+/// built, when PiPNN does not apply: fewer rows than pipnn_min_rows (4096 at least), an inner
+/// product metric, a CPU without AVX2 and FMA, rows that can't be encoded, or no memory for the
+/// batch build. graph_build_info() tells which it was.
 class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
  public:
   explicit FaissHnswIndexBuilder(const IndexMeta& meta);
@@ -77,6 +86,8 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
 
   IndexBuilder& Flush() override;
 
+  GraphBuildInfo graph_build_info() const override { return graph_build_info_; }
+
  protected:
   IndexRef InitIndex() override;
 
@@ -90,13 +101,20 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   // Rows are written straight into the build storage (normalized there for cosine), and the graph
   // is built for every flush_threshold_rows_ of them, so no row buffer or transform copy exists.
   void StageRow(const float* row, const idx_t* row_id);
-  void BuildStaged();
+  void BuildStaged(bool held_back = false);
+  // What rules a requested PiPNN build out before any row is seen, or kNone.
+  GraphBuildInfo::PipnnSkip PipnnSkipAtOpen() const;
+  // Builds the graph of all staged rows into |graph| and leaves the index alone. Returns false,
+  // with the reason in graph_build_info_, when the rows are left to insertion.
+  bool BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* graph);
+  // Flat, PQ: puts a graph built over the staged rows in place; the rows join the storage.
+  void AdoptGraph(faiss::HNSW* graph);
   // PQ: trains the quantizer on the rows the graph was built on, encodes them and puts the
   // quantized storage in place of the float rows.
   void EncodeIntoQuantizedStorage();
   // SQ: trains the quantizer on the staged rows, puts the quantized storage in place and builds the
-  // graph on the codes.
-  void BuildOnQuantizedStorage();
+  // graph on the codes, or takes |graph| when PiPNN built it already.
+  void BuildOnQuantizedStorage(faiss::HNSW* graph);
   // Hands the quantized storage to the index, frees the float rows, and marks the index trained
   // when it holds rows (untrained otherwise, as the buffered path leaves it).
   void TakeQuantizedStorage(bool trained);
@@ -114,6 +132,15 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   // then.
   bool graph_on_codes_ = false;
   bool normalize_rows_ = false;
+  // Every row has unit length once it is in the storage: normalized here, or declared so.
+  bool unit_rows_ = false;
+  // PiPNN is requested and nothing known at Open() rules it out: rows stay staged until the first
+  // Flush(), which builds the graph over all of them at once.
+  bool pipnn_pending_ = false;
+  GraphBuildInfo::PipnnSkip pipnn_skip_at_open_ = GraphBuildInfo::PipnnSkip::kNone;
+  // A PiPNN build normalized the staged rows and then gave up: insertion must not do it again.
+  bool staged_rows_normalized_ = false;
+  GraphBuildInfo graph_build_info_;
   std::vector<idx_t> staged_ids_;
   // Set while a graph build mutates the index; still set afterwards only if that build threw,
   // leaving the graph, storage and IDMap out of step, so the index must not be added to or written.
