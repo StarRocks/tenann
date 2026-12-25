@@ -35,6 +35,9 @@ class FaissIvfSqIndexBuilder final : public FaissIndexBuilderWithBuffer {
  protected:
   IndexRef InitIndex() override;
 
+  // Trains the coarse centroids with e-means if the writer options ask for it, then the encoder.
+  void TrainIndex(idx_t n, const float* x) override;
+
  private:
   FaissIvfSqIndexParams index_params_;
   FaissIvfSqSearchParams search_params_;

@@ -158,6 +158,9 @@ struct IndexWriterOptions {
   DEFINE_OPTIONAL_PARAM(bool, write_index_cache, false);
   // HNSW Flat: build-time distances on an 8-bit copy of the rows; the stored vectors stay float.
   DEFINE_OPTIONAL_PARAM(bool, hnsw_int8_build, true);
+  // IVF: when positive, train the coarse centroids with this many passes of e-means instead of
+  // faiss k-means (spherical e-means for cosine). The file format and search are the same.
+  DEFINE_OPTIONAL_PARAM(int, emeans_epochs, 0);
   std::string custom_cache_key = "";
   std::string cosine_backend = "l2";
 

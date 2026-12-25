@@ -61,9 +61,9 @@ jobs:
         run: ctest --test-dir build_Release --output-on-failure --timeout 900
 
       # OpenBLAS's AVX2 kernels round a block by its size more often than its AVX-512 ones, so on a runner with
-      # AVX-512 the tests above can miss a split of the flat search that changes the results.
-      - name: Run the flat search tests with the AVX2 BLAS kernels
-        run: OPENBLAS_CORETYPE=Haswell ctest --test-dir build_Release --output-on-failure --timeout 900 -R ParallelSearchFlat
+      # AVX-512 the tests above can miss a split of the flat search, or of e-means' assignment, that changes the results.
+      - name: Run the flat search and e-means tests with the AVX2 BLAS kernels
+        run: OPENBLAS_CORETYPE=Haswell ctest --test-dir build_Release --output-on-failure --timeout 900 -R 'ParallelSearchFlat|Emeans'
 
       - name: Upload test log
         if: failure()

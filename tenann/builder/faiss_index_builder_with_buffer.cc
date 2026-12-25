@@ -102,9 +102,9 @@ IndexBuilder& FaissIndexBuilderWithBuffer::Flush() {
     //   - SQ / PQ / IVFPQ: is_trained == false -> train on the buffered sample.
     if (GetFaissIndex()->is_trained == false) {
       if (data_buffer_.size()) {
-        GetFaissIndex()->train(data_buffer_.size() / common_params_.dim, data_buffer_.data());
+        TrainIndex(data_buffer_.size() / common_params_.dim, data_buffer_.data());
       } else if (input_row_iterator_) {
-        GetFaissIndex()->train(input_row_iterator_->size(), input_row_iterator_->data());
+        TrainIndex(input_row_iterator_->size(), input_row_iterator_->data());
       }
     }
 
@@ -146,6 +146,10 @@ IndexBuilder& FaissIndexBuilderWithBuffer::Flush() {
   CATCH_FAISS_ERROR;
 
   return *this;
+}
+
+void FaissIndexBuilderWithBuffer::TrainIndex(idx_t n, const float* x) {
+  GetFaissIndex()->train(n, x);
 }
 
 void FaissIndexBuilderWithBuffer::Merge(const TypedSliceIterator<float>& input_row_iterator,
