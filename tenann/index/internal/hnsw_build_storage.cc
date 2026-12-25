@@ -416,6 +416,10 @@ bool L2U8WithLevel(const char* level, const uint8_t* q, const uint8_t* const* y,
   k.four(q, y, d, four);
   return true;
 }
+
+bool Int8Range(const float* x, size_t count, bool normalized, float* lo, float* hi) {
+  return normalized ? ExactRange(x, count, lo, hi) : BatchRange(x, count, lo, hi);
+}
 }  // namespace hnsw_build_internal
 
 HnswBuildStorage::HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric,
@@ -553,7 +557,7 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
   float mn, mx;
   const float* x = xb() + from * d;
   const size_t count = (to - from) * d;
-  if (!(normalized_ ? ExactRange(x, count, &mn, &mx) : BatchRange(x, count, &mn, &mx))) {
+  if (!hnsw_build_internal::Int8Range(x, count, normalized_, &mn, &mx)) {
     T_LOG(WARNING) << "HNSW build: rows hold no finite value, building with float distances";
     DropInt8();
     return;

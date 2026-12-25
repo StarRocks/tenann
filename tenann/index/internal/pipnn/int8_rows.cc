@@ -1,0 +1,130 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "tenann/index/internal/pipnn/int8_rows.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+
+#include "tenann/index/internal/hnsw_build_storage.h"
+
+namespace tenann {
+namespace pipnn {
+
+namespace {
+
+// Set by ForceKernelLevelForTest: 0 = by CPU, 1 = the level below, 2 = none.
+int g_forced = 0;
+const Int8Kernels* g_forced_kernels = nullptr;
+
+const Int8Kernels* DetectKernels() {
+  for (const char* level : {"avx512vnni", "avx2"}) {
+    if (const Int8Kernels* k = KernelsFor(level)) return k;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+const Int8Kernels* KernelsFor(const char* level) {
+#if defined(__x86_64__)
+  __builtin_cpu_init();
+  const std::string name = level;
+  // The sketch runs AVX2 and FMA code at every level.
+  if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return nullptr;
+  if (name == "avx2") return internal::Avx2Kernels();
+  if (name == "avx512vnni") {
+    const bool has = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                     __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
+                     __builtin_cpu_supports("avx512vnni");
+    return has ? internal::Avx512VnniKernels() : nullptr;
+  }
+#endif
+  (void)level;
+  return nullptr;
+}
+
+const Int8Kernels* BestKernels() {
+  if (g_forced != 0) return g_forced_kernels;
+  static const Int8Kernels* const best = DetectKernels();
+  return best;
+}
+
+void ForceKernelLevelForTest(const char* level) {
+  if (level == nullptr) {
+    g_forced = 0;
+    g_forced_kernels = nullptr;
+    return;
+  }
+  g_forced_kernels = KernelsFor(level);
+  g_forced = std::string(level) == "none" ? 2 : 1;
+}
+
+PoolTable::PoolTable(size_t pools, int capacity, const int32_t* slot_of, int threads)
+    : pools_(pools), capacity_(capacity), slot_of_(slot_of) {
+  const size_t per_pool = size_t(capacity) * 8 + 2;
+  for (size_t begin = 0; begin < pools; begin += kChunkPools) {
+    chunks_.emplace_back(new uint8_t[std::min(kChunkPools, pools - begin) * per_pool]);
+  }
+  locks_.reset(new std::atomic<uint8_t>[pools]);
+  // Touches every page now, in the threads that will fill them.
+#pragma omp parallel for schedule(static, 8) num_threads(threads)
+  for (int64_t i = 0; i < int64_t(pools); i++) {
+    const Pool8 p = pool(size_t(i));
+    memset(p.bucket, 0, size_t(capacity) * 8);
+    *p.count = 0;
+    *p.farthest = kNoFarthest;
+    locks_[i].store(0, std::memory_order_relaxed);
+  }
+}
+
+bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, bool normalized,
+                int threads, Rows8* out) {
+  float mn, mx;
+  if (!hnsw_build_internal::Int8Range(x, n * d, normalized, &mn, &mx)) return false;
+  // Nearly every value the same: the codes would tell the rows apart by their few other values
+  // only.
+  if (!(mx > mn)) return false;
+  const float margin = 0.05f * std::max(mx - mn, 1e-20f);
+  mn -= margin;
+  mx += margin;
+  if (!(std::isfinite(mn) && std::isfinite(mx) && mx > mn)) return false;
+  // 8 bits: [mn, mx] onto -128..127; 7 bits: onto -63..63.
+  const float scale = kernels.bits == 8 ? 255.f / (mx - mn) : 126.f / (mx - mn);
+  const float mid = kernels.bits == 8 ? mn + 128.f / scale : (mn + mx) / 2;
+  if (!(std::isfinite(scale) && scale > 0)) return false;
+
+  out->n = n;
+  out->d = d;
+  out->stride = kernels.stride(d);
+  out->inv_scale2 = 1 / (scale * scale);
+  out->codes.reset(new int8_t[n * out->stride]);
+  out->norm.reset(new int32_t[n]);
+  out->sum.reset(new int32_t[n]);
+  const size_t stride = out->stride;
+  int8_t* codes = out->codes.get();
+  int32_t *norm = out->norm.get(), *sum = out->sum.get();
+  int bad = 0;
+#pragma omp parallel for schedule(static) num_threads(threads) reduction(| : bad)
+  for (int64_t i = 0; i < int64_t(n); i++) {
+    bad |= !kernels.encode_row(x + i * d, d, stride, mid, scale, codes + i * stride, norm + i,
+                               sum + i);
+  }
+  return bad == 0;
+}
+
+}  // namespace pipnn
+}  // namespace tenann

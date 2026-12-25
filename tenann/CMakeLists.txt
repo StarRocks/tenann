@@ -33,6 +33,9 @@ set(TENANN_SRC
     index/internal/metric_util.cc
     index/internal/sq8_fold.cc
     index/internal/hnsw_build_storage.cc
+    index/internal/pipnn/int8_rows.cc
+    index/internal/pipnn/int8_rows_avx2.cc
+    index/internal/pipnn/int8_rows_avx512.cc
     index/internal/index_ivfpq.cc
     index/internal/parallel_flat.cc
     index/index_ivfpq_writer.cc

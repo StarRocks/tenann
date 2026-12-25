@@ -32,6 +32,7 @@ set(TENANN_TEST_SRC
     index/test_ivf_sq_params.cc
     index/test_ivfpq_pq8_simd.cc
     index/test_sq8_fold.cc
+    index/test_pipnn_int8_rows.cc
     common/test_logging.cc
     common/test_simd_info.cc
     searcher/test_faiss_hnsw_ann_searcher.cc

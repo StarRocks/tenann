@@ -108,6 +108,11 @@ namespace hnsw_build_internal {
 /// candidate and four at once. Returns false when this CPU lacks the level. For tests.
 bool L2U8WithLevel(const char* level, const uint8_t* q, const uint8_t* const* y, size_t d,
                    int64_t* one, int64_t* four);
+
+/// The range an 8-bit copy spans for one batch of |count| values, before its margin: the exact
+/// extremes of normalized rows, else the 0.1% and 99.9% quantiles of a sample. Returns false if no
+/// value is finite. The PiPNN build encodes its rows by the same rule.
+bool Int8Range(const float* x, size_t count, bool normalized, float* lo, float* hi);
 }  // namespace hnsw_build_internal
 
 }  // namespace tenann
