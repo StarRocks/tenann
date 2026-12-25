@@ -28,12 +28,15 @@ namespace tenann {
 enum class CentroidTrainer {
   kNone = 0,    // nothing: not an IVF index, not trained yet, or the centroids were already there
   kKMeans = 1,  // faiss k-means
+  kEMeans = 2,  // e-means
 };
 
 inline const char* CentroidTrainerName(CentroidTrainer trainer) {
   switch (trainer) {
     case CentroidTrainer::kKMeans:
       return "kmeans";
+    case CentroidTrainer::kEMeans:
+      return "emeans";
     default:
       return "none";
   }
@@ -43,7 +46,7 @@ inline const char* CentroidTrainerName(CentroidTrainer trainer) {
 /// trains the index, the first one with rows; kNone and 0 before it, and for any other builder.
 struct CentroidTrainingStats {
   CentroidTrainer trainer = CentroidTrainer::kNone;
-  /// Wall time of training the centroids.
+  /// Wall time of training the centroids. When e-means gave way to k-means, it covers both.
   double seconds = 0;
 };
 

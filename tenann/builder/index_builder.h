@@ -114,7 +114,8 @@ class IndexBuilder {
 
   RuntimeProfile* profile();
 
-  /// How an IVF index got its coarse centroids and how long that took. Valid after Flush().
+  /// How an IVF index got its coarse centroids (k-means, or e-means when the writer option
+  /// emeans_epochs asked for it and it could run) and how long that took. Valid after Flush().
   const CentroidTrainingStats& centroid_training_stats() const;
 
  protected:

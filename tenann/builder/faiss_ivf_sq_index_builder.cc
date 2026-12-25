@@ -99,7 +99,9 @@ IndexRef FaissIvfSqIndexBuilder::InitIndex() {
 }
 
 void FaissIvfSqIndexBuilder::TrainIndex(idx_t n, const float* x) {
-  centroid_training_stats_ = TrainIvfIndex(GetFaissIndex(), n, x);
+  const bool cosine = common_params_.metric_type == MetricType::kCosineSimilarity;
+  centroid_training_stats_ =
+      TrainIvfIndex(GetFaissIndex(), n, x, index_writer_options_.emeans_epochs, cosine);
 }
 
 }  // namespace tenann

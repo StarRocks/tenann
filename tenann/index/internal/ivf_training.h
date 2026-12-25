@@ -24,8 +24,10 @@
 
 namespace tenann {
 
-// Trains an IVF index, alone or under a pre-transform, as its train() does, and says how the coarse
-// centroids were trained and how long that took.
-CentroidTrainingStats TrainIvfIndex(faiss::Index* index, faiss::idx_t n, const float* x);
+// Trains an IVF index, alone or under a pre-transform, as its train() does, except that with
+// emeans_epochs > 0 e-means trains the coarse centroids when it can run on the rows. `cosine`:
+// the rows are compared by cosine, so e-means keeps unit centroids, on the l2 backend as well.
+CentroidTrainingStats TrainIvfIndex(faiss::Index* index, faiss::idx_t n, const float* x,
+                                    int emeans_epochs, bool cosine);
 
 }  // namespace tenann
