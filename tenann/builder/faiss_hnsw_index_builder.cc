@@ -40,6 +40,7 @@
 #include "tenann/index/internal/hnsw_build_storage.h"
 #include "tenann/index/internal/metric_util.h"
 #include "tenann/index/internal/rabitq_util.h"
+#include "tenann/index/internal/sq8_fold.h"
 #include "tenann/index/parameter_serde.h"
 #include "tenann/util/runtime_profile.h"
 #include "tenann/util/runtime_profile_macros.h"
@@ -329,6 +330,12 @@ void FaissHnswIndexBuilder::BuildOnQuantizedStorage() {
       // As faiss builds IndexHNSWSQ: train the quantizer, then add, which encodes the rows and
       // inserts them comparing codes.
       index_hnsw->train(n, x);
+      // Compare codes through the folded kernels during the graph build too.
+      if (faiss::IndexScalarQuantizer* folded =
+              MakeFoldedSq(dynamic_cast<faiss::IndexScalarQuantizer*>(quantized_storage_.get()))) {
+        quantized_storage_.reset(folded);
+        index_hnsw->storage = folded;
+      }
       index_hnsw->add(n, x);
     }
   } catch (...) {

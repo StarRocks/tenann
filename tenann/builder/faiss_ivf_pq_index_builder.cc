@@ -30,6 +30,7 @@
 #include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/index_ivfpq.h"
 #include "tenann/index/internal/metric_util.h"
+#include "tenann/index/internal/parallel_flat.h"
 #include "tenann/index/parameter_serde.h"
 
 namespace tenann {
@@ -50,7 +51,7 @@ IndexRef FaissIvfPqIndexBuilder::InitIndex() {
   try {
     const auto faiss_metric = ToFaissMetric(physical_metric_);
     // use bruteforce coarse quantizer by default
-    auto quantizer = std::make_unique<faiss::IndexFlat>(common_params_.dim, faiss_metric);
+    auto quantizer = std::make_unique<ParallelSearchFlat>(common_params_.dim, faiss_metric);
     // Pass common_params_.dim (not quantizer->d) as the dim argument. Reading
     // quantizer->d in the same call expression as quantizer.release() is
     // unsequenced ([basic.exec]/10) and undefined behavior: if release() is

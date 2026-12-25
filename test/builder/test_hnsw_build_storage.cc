@@ -743,7 +743,10 @@ TEST_F(HnswBuildStorageTest, QuantizedIndexAsFaissBuildsIt) {
       Build(meta, data, dim, /*flush_rows=*/2500, staged);
       FaissQuantizedBuild(data, dim, metric, q, native);
       ExpectQuantizedIndex(staged, q, n);
-      if (q.type == ScalarQuantizerType::kPQ) {
+      // PQ builds its graph on the rows; SQ8 and SQ4 on their codes through the folded kernels, faiss' distances up
+      // to rounding, so a tie may link differently.
+      if (q.type == ScalarQuantizerType::kPQ || q.type == ScalarQuantizerType::kSQ8 ||
+          q.type == ScalarQuantizerType::kSQ4) {
         EXPECT_GE(Recall(meta, staged, queries, dim, k, truth),
                   Recall(meta, native, queries, dim, k, truth) - 0.02f);
       } else {

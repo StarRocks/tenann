@@ -26,6 +26,7 @@ set(TENANN_TEST_SRC
     builder/test_faiss_ivf_sq_index_builder.cc
     index/test_index.cc
     index/test_index_ivfpq.cc
+    index/test_parallel_flat.cc
     index/test_hnsw_quantizer_params.cc
     index/test_hnsw_factory_string.cc
     index/test_ivf_sq_params.cc
@@ -33,6 +34,7 @@ set(TENANN_TEST_SRC
     index/test_hnsw_rabitq.cc
     index/test_ivf_rabitq.cc
     index/test_ivfpq_pq8_simd.cc
+    index/test_sq8_fold.cc
     common/test_logging.cc
     common/test_simd_info.cc
     searcher/test_faiss_hnsw_ann_searcher.cc
@@ -48,6 +50,7 @@ set(TENANN_TEST_SRC
     store/test_index_file_writer.cc
     searcher/test_file_reader_search.cc
     thirdparty/test_fmt.cc
+    thirdparty/test_faiss_pq_train.cc
     util/test_runtime_profile.cc
     util/test_bruteforce_search.cc
     util/test_distance_util.cc

@@ -1,0 +1,74 @@
+name: UT
+
+on:
+  pull_request:
+  # Pushes to the development branch keep its third-party cache warm, which pull requests into it can restore.
+  push:
+    branches: [v0.5-dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ut-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: Release UT
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      # The system gcc (13) builds both the third-party libraries and tenann; build.sh compiles through ccache.
+      TENANN_GCC_HOME: /usr
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build automake ccache
+          nproc
+          grep -o -w -E 'avx2|fma|avx512f|avx512bw' /proc/cpuinfo | sort | uniq -c
+          gcc --version | head -1
+          cmake --version | head -1
+
+      # Third-party libraries change rarely: rebuild them only when their versions, patches or build scripts do,
+      # and save them as soon as they are built, so that a failing test does not throw the build away.
+      - name: Restore third-party libraries
+        id: thirdparty
+        uses: actions/cache/restore@v4
+        with:
+          path: thirdparty/installed
+          key: thirdparty-ubuntu24.04-gcc13-${{ hashFiles('thirdparty/vars*.sh', 'thirdparty/*-thirdparty.sh', 'thirdparty/patches/**') }}
+
+      - name: Build third-party libraries
+        if: steps.thirdparty.outputs.cache-hit != 'true'
+        run: |
+          export PARALLEL=$(nproc)
+          time bash thirdparty/build-thirdparty.sh
+
+      - name: Save third-party libraries
+        if: steps.thirdparty.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: thirdparty/installed
+          key: ${{ steps.thirdparty.outputs.cache-primary-key }}
+
+      - name: Build tenann with tests
+        run: time ./build.sh --with-tests --with-avx2 -j $(nproc)
+
+      # The tests write fixed paths under /tmp, so they run one at a time.
+      - name: Run unit tests
+        run: ctest --test-dir build_Release --output-on-failure --timeout 900
+
+      # OpenBLAS's AVX2 kernels round a block by its size more often than its AVX-512 ones, so on a runner with
+      # AVX-512 the tests above can miss a split of the flat search that changes the results.
+      - name: Run the flat search tests with the AVX2 BLAS kernels
+        run: OPENBLAS_CORETYPE=Haswell ctest --test-dir build_Release --output-on-failure --timeout 900 -R ParallelSearchFlat
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ut-log
+          path: build_Release/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore

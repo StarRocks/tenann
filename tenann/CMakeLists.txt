@@ -32,9 +32,11 @@ set(TENANN_SRC
     factory/index_factory.cc
     factory/ann_searcher_factory.cc
     index/internal/metric_util.cc
+    index/internal/sq8_fold.cc
     index/internal/hnsw_build_storage.cc
     index/internal/rabitq_util.cc
     index/internal/index_ivfpq.cc
+    index/internal/parallel_flat.cc
     index/index_ivfpq_writer.cc
     index/index_ivfpq_reader.cc
     index/index_ivf_rabitq_reader.cc
