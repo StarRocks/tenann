@@ -1,0 +1,100 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "tenann/index/internal/pipnn/int8_rows.h"
+#include "tenann/index/internal/pipnn/pipnn_graph.h"
+
+namespace faiss {
+struct HNSW;
+}  // namespace faiss
+
+namespace tenann {
+namespace pipnn {
+
+/// Up to this many rows the first-level groups of the partition, a quarter of the rows each on
+/// average, already fit a block: the second level never splits and a row is in a third of the
+/// blocks it was asked to be in. The build is left to HNSW insertion.
+constexpr size_t kMinRows = 4096;
+/// Integer distances are 32 bits: 255^2 per dimension.
+constexpr size_t kMaxDim = 32768;
+/// The top fan-out is a third of the replicas, and a split has 4 centers per fan-out, 1000 at most.
+constexpr int kMaxReplicas = 255;
+/// The repair links one row at a time, each at the cost of an insertion, on one thread. With more
+/// than one row in this many unreachable after the batch build, the batch graph is given up:
+/// insertion on T threads takes the time of rows / T of them. On 12 datasets where the batch graph
+/// is sound the walk missed at most 0.42% of the rows (one in 240); where it is not, 5.6% to 99.7%.
+constexpr size_t kMaxUnreachedShare = 64;
+
+struct HnswPipnnParams {
+  /// Three times the top-level fan-out: a multiple of 3, 3..kMaxReplicas. A row is in that many
+  /// blocks at most, and in fewer the smaller the value: first-level groups that fit a block
+  /// already are not split 3 ways again (67 blocks at 72 and 41 at 48, but 6.1 at 12 and 2.4 at 6,
+  /// on 100,000 rows).
+  int replicas = 0;
+  /// Candidate pool per row, 1..kMaxCandidates.
+  int candidates = 0;
+  /// Every row has unit length (cosine): the code range spans the exact extremes.
+  bool normalized = false;
+  int threads = 1;
+};
+
+struct HnswPipnnStats {
+  LayerStats level0;
+  double upper_levels_s = 0;
+  double repair_s = 0;
+  /// Rows a level-0 walk from its start missed before the repair. The start is the entry point,
+  /// or a row of the bulk when the entry point sits in a small group cut off from the rest.
+  size_t unreached_rows = 0;
+  /// Row repairs made, over all rounds: a row still out of reach after a round counts again.
+  size_t repaired_rows = 0;
+  /// Rows the walk still misses after the last round.
+  size_t unreached_after_repair = 0;
+};
+
+enum class HnswPipnnResult {
+  kBuilt,
+  /// A value that is not finite, a value range with no width, or every row the same.
+  kUnencodableRows,
+  /// Half of the row pairs are under kMinPairSteps code steps apart: the codes can't rank
+  /// neighbors.
+  kCoarseCodes,
+  /// More than one row in kMaxUnreachedShare was unreachable after the batch build.
+  kTooManyUnreached,
+};
+
+/// Builds a whole HNSW graph over n rows of d floats in one batch. `graph` comes in empty, with the
+/// index's degrees, efConstruction (the repair's search width) and level generator, and goes out as
+/// HNSW insertion would leave it: the levels insertion would draw, the links of every level, the
+/// entry point.
+///
+/// Rows are compared by squared L2, so they must be rows whose L2 order is the index's order: L2
+/// rows, or unit rows of a cosine index. Steps: level 0 by BuildLayer (degree 2M) -> levels -> each
+/// upper level by BuildLayer over its rows (degree M) -> rows unreachable from the entry point
+/// linked by an HNSW search. An entry point inside a small group of rows cut off from the rest is
+/// no measure of the graph: the walk then starts from a row that reaches the bulk, which also
+/// becomes the entry point if it is on the top level, and the small group is repaired.
+/// Deterministic for any thread count. Anything but kBuilt leaves `graph` to be thrown away, for
+/// the caller to build by insertion; the two checks that can end it cost a fraction of an insertion
+/// build. Throws std::bad_alloc when memory runs out.
+HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
+                               const HnswPipnnParams& params, faiss::HNSW* graph,
+                               HnswPipnnStats* stats);
+
+}  // namespace pipnn
+}  // namespace tenann

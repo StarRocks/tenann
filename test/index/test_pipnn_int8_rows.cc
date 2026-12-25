@@ -55,7 +55,10 @@ class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
  protected:
   void SetUp() override {
     k_ = KernelsFor(GetParam());
-    if (k_ == nullptr) GTEST_SKIP() << "this CPU has no " << GetParam();
+    if (k_ == nullptr) {
+      GTEST_SKIP() << "NOT TESTED: this CPU has no " << GetParam() << ", so these kernels "
+                   << "were not checked";
+    }
   }
 
   Rows8 Encode(const std::vector<float>& x, size_t d, bool normalized = false) {
