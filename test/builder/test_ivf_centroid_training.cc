@@ -225,8 +225,9 @@ class IvfCentroidTrainingTest : public ::testing::Test {
 }  // namespace
 
 // Built with emeans_epochs = 2, IVF-PQ and IVF-SQ report e-means, and read back by the searcher
-// they recall the exact neighbors as the k-means build does. Cosine gets unit centroids on both
-// backends, k-means over L2 does not. Same file on 1 and 8 threads.
+// they recall the exact neighbors as the k-means build does. Cosine over inner product gets unit
+// centroids; over L2 the centroids are the means of their rows, inside the unit sphere. Same file
+// on 1 and 8 threads.
 TEST_F(IvfCentroidTrainingTest, EmeansBuildsAnIndexAsGoodAsKMeans) {
   const auto x = ClusteredRows(kRows, 1);
   const auto queries = ClusteredRows(kQueries, 2);
@@ -249,7 +250,8 @@ TEST_F(IvfCentroidTrainingTest, EmeansBuildsAnIndexAsGoodAsKMeans) {
     EXPECT_EQ(stats.trainer, CentroidTrainer::kEMeans);
     ASSERT_EQ(norms.size(), static_cast<size_t>(kNlist));
     for (float norm : norms) {
-      if (cosine) EXPECT_NEAR(norm, 1, 1e-4);
+      if (cosine && !l2_backend) EXPECT_NEAR(norm, 1, 1e-4);
+      if (cosine && l2_backend) EXPECT_LT(norm, 1 - 1e-3);
     }
     if (!cosine) EXPECT_GT(std::abs(norms[0] - 1), 0.01f);
     EXPECT_STREQ(CentroidTrainerName(stats.trainer), "emeans");

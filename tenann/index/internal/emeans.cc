@@ -719,7 +719,7 @@ std::vector<float> Emeans::FinalCentroids() const {
     const double* sum = &pass_sums_[j * d_];
     for (size_t t = 0; t < d_; t++) centroids[j * d_ + t] = sum[t] / pass_counts_[j];
   }
-  if (options_.spherical) NormalizeRows(d_, k_, centroids.data());
+  if (options_.spherical && options_.unit_centroids) NormalizeRows(d_, k_, centroids.data());
   return centroids;
 }
 

@@ -45,6 +45,8 @@ bool TrainCentroidsWithEmeans(faiss::IndexIVF* ivf, faiss::idx_t n, const float*
   EmeansOptions options;
   options.epochs = epochs;
   options.spherical = spherical;
+  // Inner product needs unit centroids; over L2 the means keep the residuals the encoder sees small.
+  options.unit_centroids = ivf->cp.spherical;
   options.max_points_per_centroid = ivf->cp.max_points_per_centroid;
   options.min_points_per_centroid = ivf->cp.min_points_per_centroid;
   options.seed = ivf->cp.seed;
@@ -71,7 +73,9 @@ CentroidTrainingStats TrainCentroids(faiss::IndexIVF* ivf, faiss::idx_t n, const
   if (HasCentroids(*ivf)) return stats;
   const auto start = std::chrono::steady_clock::now();
   // Spherical where k-means is (inner product) and for cosine on either backend: on unit rows
-  // over L2, plain e-means left lists of very unequal sizes. k-means keeps the index's setting.
+  // over L2, plain e-means left lists of very unequal sizes. Over L2 the centroids it returns are
+  // the means of their rows: unit-length ones enlarge the residuals PQ encodes and cost recall.
+  // k-means keeps the index's setting.
   const bool spherical = ivf->cp.spherical || cosine;
   if (emeans_epochs > 0 && TrainCentroidsWithEmeans(ivf, n, x, emeans_epochs, spherical)) {
     stats.trainer = CentroidTrainer::kEMeans;

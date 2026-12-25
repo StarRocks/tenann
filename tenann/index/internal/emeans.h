@@ -31,6 +31,9 @@ struct EmeansOptions {
   int epochs = 2;
   // Assign rows by inner product and keep the centroids at unit length, as spherical k-means does.
   bool spherical = false;
+  // Spherical only: return the centroids at unit length. False returns the plain means of their
+  // rows, which is what an index that measures L2 distance to its centroids wants.
+  bool unit_centroids = true;
   // Above this many rows per centroid, train on a random sample of that many, as faiss does.
   int max_points_per_centroid = 256;
   // Below this many rows per centroid, where faiss k-means warns, e-means does not run: its first

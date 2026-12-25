@@ -95,7 +95,8 @@ class EmeansTest : public ::testing::Test {
 }  // namespace
 
 // On clustered rows, 2 passes reach the error of 10 k-means iterations, on a sample of the rows
-// (64 centroids) and on all of them (200). The spherical variant returns unit centroids.
+// (64 centroids) and on all of them (200). The spherical variant returns unit centroids, or the
+// means of their rows when asked for them.
 TEST_F(EmeansTest, ReachesTheErrorOfKMeans) {
   const int d = 32;
   const size_t n = 30000;
@@ -111,6 +112,18 @@ TEST_F(EmeansTest, ReachesTheErrorOfKMeans) {
       EXPECT_GT(error, 0.8 * kmeans_error);
       for (int j = 0; spherical && j < k; j++) {
         EXPECT_NEAR(faiss::fvec_norm_L2sqr(&centroids[static_cast<size_t>(j) * d], d), 1.0, 1e-5);
+      }
+      if (spherical) {
+        // Asked for the means instead, the centroids of unit rows fall inside the unit sphere.
+        EmeansOptions options;
+        options.spherical = true;
+        options.unit_centroids = false;
+        std::vector<float> means;
+        std::string reason;
+        ASSERT_TRUE(TrainEmeans(d, k, n, x.data(), options, &means, &reason, nullptr)) << reason;
+        for (int j = 0; j < k; j++) {
+          EXPECT_LT(faiss::fvec_norm_L2sqr(&means[static_cast<size_t>(j) * d], d), 1.0 - 1e-4);
+        }
       }
     }
   }
