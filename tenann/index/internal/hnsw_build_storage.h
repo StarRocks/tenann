@@ -59,6 +59,9 @@ class HnswBuildStorage : public faiss::IndexFlat {
   /// Drops the 8-bit copy, so distances are float from then on, and returns the block's spare
   /// capacity, so a finished index holds only its rows. Later rows grow it again.
   void FinishBuild();
+  /// Frees the 8-bit copy alone; distances are float from then on. For a graph that is built
+  /// without the storage's distances.
+  void DropInt8() noexcept;
   size_t capacity() const { return capacity_; }
 
   /// Rows already staged are taken in place; any other input is copied in first.
@@ -85,8 +88,6 @@ class HnswBuildStorage : public faiss::IndexFlat {
   void Encode(size_t from, size_t to);
   // Returns false if a value in the rows is not finite.
   bool EncodeRows(size_t from, size_t to);
-  // Frees the 8-bit copy; distances are float from then on.
-  void DropInt8() noexcept;
   void FreeRows() noexcept;
 
   MemoryAccountantPtr accountant_;
@@ -108,6 +109,17 @@ namespace hnsw_build_internal {
 /// candidate and four at once. Returns false when this CPU lacks the level. For tests.
 bool L2U8WithLevel(const char* level, const uint8_t* q, const uint8_t* const* y, size_t d,
                    int64_t* one, int64_t* four);
+
+/// The range an 8-bit copy spans for one batch of |count| values, before its margin: the exact
+/// extremes of normalized rows, else the 0.1% and 99.9% quantiles of a sample. Returns false if no
+/// value is finite. The PiPNN build encodes its rows by the same rule.
+bool Int8Range(const float* x, size_t count, bool normalized, float* lo, float* hi);
+/// The quantile range of n rows of d values with the d values of |center| subtracted from every
+/// row: what Int8Range gives a copy of the rows less |center| that is not normalized. The PiPNN
+/// build codes its rows around a row in their middle, where normalized rows have tails as any
+/// others do: the exact extremes are those of the few rows farthest from it.
+bool Int8RangeCentered(const float* x, size_t n, size_t d, const float* center, float* lo,
+                       float* hi);
 }  // namespace hnsw_build_internal
 
 }  // namespace tenann

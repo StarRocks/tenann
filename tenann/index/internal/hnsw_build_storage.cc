@@ -232,15 +232,19 @@ inline uint8_t EncodeValue(float v, float lo, float scale) {
 constexpr size_t kRangeSamples = 1 << 16;
 constexpr double kRangeTail = 1e-3;
 
-bool BatchRange(const float* x, size_t count, float* lo, float* hi) {
+// With |center|, d values, each value is taken less the |center| value of its place in a row of d.
+bool BatchRange(const float* x, size_t count, float* lo, float* hi, const float* center = nullptr,
+                size_t d = 1) {
+  auto value = [&](size_t i) { return center == nullptr ? x[i] : x[i] - center[i % d]; };
   std::vector<float> s;
   if (count <= kRangeSamples) {
-    s.assign(x, x + count);
+    s.resize(count);
+    for (size_t i = 0; i < count; i++) s[i] = value(i);
   } else {
     std::mt19937_64 rng(count);  // fixed per batch size: the same rows encode the same way
     std::uniform_int_distribution<size_t> pick(0, count - 1);
     s.resize(kRangeSamples);
-    for (auto& v : s) v = x[pick(rng)];
+    for (auto& v : s) v = value(pick(rng));
   }
   s.erase(std::remove_if(s.begin(), s.end(), [](float v) { return !std::isfinite(v); }), s.end());
   if (s.empty()) return false;
@@ -416,6 +420,15 @@ bool L2U8WithLevel(const char* level, const uint8_t* q, const uint8_t* const* y,
   k.four(q, y, d, four);
   return true;
 }
+
+bool Int8Range(const float* x, size_t count, bool normalized, float* lo, float* hi) {
+  return normalized ? ExactRange(x, count, lo, hi) : BatchRange(x, count, lo, hi);
+}
+
+bool Int8RangeCentered(const float* x, size_t n, size_t d, const float* center, float* lo,
+                       float* hi) {
+  return BatchRange(x, n * d, lo, hi, center, d);
+}
 }  // namespace hnsw_build_internal
 
 HnswBuildStorage::HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric,
@@ -553,7 +566,7 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
   float mn, mx;
   const float* x = xb() + from * d;
   const size_t count = (to - from) * d;
-  if (!(normalized_ ? ExactRange(x, count, &mn, &mx) : BatchRange(x, count, &mn, &mx))) {
+  if (!hnsw_build_internal::Int8Range(x, count, normalized_, &mn, &mx)) {
     T_LOG(WARNING) << "HNSW build: rows hold no finite value, building with float distances";
     DropInt8();
     return;
