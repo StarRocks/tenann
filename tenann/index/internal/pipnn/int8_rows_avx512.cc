@@ -276,8 +276,7 @@ PIPNN_VNNI void PackCenters(const Rows8& r, const int32_t* centers, size_t count
     for (size_t i = 0; i < m; i++) {
       const int32_t id = centers[p * kNr + i];
       rows[i] = r.row(id);
-      out->corr[p * kNr + i] =
-          r.norm[id];  // terms of the row alone do not change its order of centers
+      out->corr[p * kNr + i] = r.norm[id];
     }
     PackPanel(rows, m, r.stride, panels + p * psz);
   }
@@ -314,9 +313,16 @@ PIPNN_VNNI void AssignCenters(const Rows8& r, const int32_t* ids, size_t S, cons
         for (int t = 0; t < mr; t++) {
           int32_t *Dt = D + (i + t) * f, *It = I + (i + t) * f;
           const __m512i ti = _mm512_set1_epi32(Dt[f - 1]);
-          const __m512i d0 = _mm512_sub_epi32(c0, _mm512_slli_epi32(acc[t][0], 1));
-          const __m512i d1 = _mm512_sub_epi32(c1, _mm512_slli_epi32(acc[t][1], 1));
-          const __m512i d2 = _mm512_sub_epi32(c2, _mm512_slli_epi32(acc[t][2], 1));
+          // The terms of the row alone do not change its order of centers, but without them the
+          // sum can pass 32 bits where the distance fits.
+          const int32_t id = ids[b0 + i + t];
+          const __m512i ni = _mm512_set1_epi32(r.norm[id] + 256 * r.sum[id]);
+          const __m512i d0 =
+              _mm512_sub_epi32(_mm512_add_epi32(ni, c0), _mm512_slli_epi32(acc[t][0], 1));
+          const __m512i d1 =
+              _mm512_sub_epi32(_mm512_add_epi32(ni, c1), _mm512_slli_epi32(acc[t][1], 1));
+          const __m512i d2 =
+              _mm512_sub_epi32(_mm512_add_epi32(ni, c2), _mm512_slli_epi32(acc[t][2], 1));
           uint64_t hit = uint64_t(_mm512_cmplt_epi32_mask(d0, ti)) |
                          uint64_t(_mm512_cmplt_epi32_mask(d1, ti)) << 16 |
                          uint64_t(_mm512_cmplt_epi32_mask(d2, ti)) << 32;

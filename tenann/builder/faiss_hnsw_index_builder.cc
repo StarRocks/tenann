@@ -283,6 +283,8 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
                                            : GraphBuildInfo::PipnnSkip::kNotFirstBuild;
       return false;
     }
+    // Room for the row ids now: once the graph is built nothing may fail before the index has it.
+    if (id_map != nullptr) id_map->id_map.reserve(id_map->id_map.size() + staged_ids_.size());
 
     pipnn::HnswPipnnParams params;
     // Within range, then the nearest multiple of 3, as the partition is 3 ways at its second level.
@@ -383,12 +385,12 @@ void FaissHnswIndexBuilder::EncodeIntoQuantizedStorage() {
       index_hnsw->train(n, rows->get_xb());
       index_hnsw->storage->add(n, rows->get_xb());
     }
+    TakeQuantizedStorage(n > 0);
   } catch (...) {
     // The index owns the float rows again; the quantized storage stays ours.
     index_hnsw->storage = rows;
     throw;
   }
-  TakeQuantizedStorage(n > 0);
   graph_broken_ = false;
 }
 
@@ -423,21 +425,23 @@ void FaissHnswIndexBuilder::BuildOnQuantizedStorage(faiss::HNSW* graph) {
         index_hnsw->add(n, x);
       }
     }
+    if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
+    if (id_map != nullptr) {
+      id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
+      id_map->ntotal = index_hnsw->ntotal;
+    }
+    TakeQuantizedStorage(n > 0);
   } catch (...) {
+    // As above: until TakeQuantizedStorage() is through, the quantized storage has its owner here.
     index_hnsw->storage = rows;
     throw;
   }
-  if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
-  if (id_map != nullptr) {
-    id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
-    id_map->ntotal = index_hnsw->ntotal;
-  }
   std::vector<idx_t>().swap(staged_ids_);
-  TakeQuantizedStorage(n > 0);
   graph_broken_ = false;
 }
 
 void FaissHnswIndexBuilder::TakeQuantizedStorage(bool trained) {
+  // The one step that can throw: from here on the storage changes hands.
   auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
   HnswBuildStorage* rows = build_storage_;
   index_hnsw->storage = quantized_storage_.release();

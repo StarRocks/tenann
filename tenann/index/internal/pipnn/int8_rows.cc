@@ -75,6 +75,7 @@ void ForceKernelLevelForTest(const char* level) {
 PoolTable::PoolTable(size_t pools, int capacity, const int32_t* slot_of, int threads)
     : pools_(pools), capacity_(capacity), slot_of_(slot_of) {
   const size_t per_pool = size_t(capacity) * 8 + 2;
+  chunks_.reserve((pools + kChunkPools - 1) / kChunkPools);
   for (size_t begin = 0; begin < pools; begin += kChunkPools) {
     chunks_.emplace_back(new uint8_t[std::min(kChunkPools, pools - begin) * per_pool]);
   }

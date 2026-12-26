@@ -353,7 +353,7 @@ TEST_P(PipnnInt8RowsTest, PruneMatchesPlainLoops) {
 // overflow.
 TEST_P(PipnnInt8RowsTest, DistancesAreExactAtTheEndsOfTheCodeRange) {
   const int top = k_->bits == 8 ? 127 : 63, bottom = k_->bits == 8 ? -128 : -63;
-  for (size_t d : {64, 1000, 4096}) {
+  for (size_t d : {64, 1000, 4096, 32768}) {  // 32768: kMaxDim
     // Rows of all-top, all-bottom, alternating, half-and-half and mixed codes.
     const size_t n = 96;
     std::vector<float> x(n * d);

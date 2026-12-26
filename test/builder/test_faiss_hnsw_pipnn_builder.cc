@@ -802,6 +802,44 @@ TEST_F(FaissHnswPipnnBuilderTest, NoMemoryForTheBatchBuildEndsInInsertion) {
   }
 }
 
+// Out of memory once the graph is built, while the rows are encoded and written: Flush() may throw
+// then, but the builder must still be safe to destroy, with one owner for the storage it was
+// putting in place. (Out of memory inside an insertion build ends the process: faiss inserts in a
+// parallel region.)
+TEST_F(FaissHnswPipnnBuilderTest, NoMemoryAfterTheGraphLeavesTheBuilderSafeToDestroy) {
+  OmpThreads one(1);
+  const uint32_t dim = 8;
+  const size_t n = 4200;
+  const auto data = ClusteredVectors(n, dim, 23);
+  const PipnnOptions pipnn{12, 10, -1};
+  const auto path = TempPath("nomem_late");
+  for (int quantizer : {kFlat, kSQ8}) {
+    const auto meta = MakeMeta(dim, MetricType::kL2Distance, quantizer, &pipnn);
+    auto flush = [&](long fail_at) {
+      auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+      builder->EnableCustomRowId();
+      builder->Open(path);
+      AddRows(builder.get(), data, dim, 0, n);
+      AllocFailureInjector::Arm(fail_at);
+      bool threw = false;
+      try {
+        builder->Flush();
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      const long allocations = AllocFailureInjector::Disarm();
+      return std::make_pair(threw, allocations);
+    };
+    const long allocations = flush(0).second;
+    size_t threw = 0;
+    // The last of the graph's repair, which ends in insertion, and all that comes after the graph:
+    // the training, the encoding, the row ids, the write.
+    for (long k = allocations - 30; k <= allocations; k++) threw += flush(k).first;
+    EXPECT_GT(threw, 0u) << "quantizer " << quantizer;
+  }
+  std::remove(path.c_str());
+}
+
 // Builders on several threads at once, as a BE flushing several segments: each builds the file it
 // builds alone.
 TEST_F(FaissHnswPipnnBuilderTest, BuildersRunningAtOnceBuildTheFilesTheyBuildAlone) {
