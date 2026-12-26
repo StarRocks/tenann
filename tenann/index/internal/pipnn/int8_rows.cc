@@ -17,9 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
-
-#include "tenann/index/internal/hnsw_build_storage.h"
 
 namespace tenann {
 namespace pipnn {
@@ -123,16 +122,57 @@ std::unique_ptr<float[]> CenterRow(const float* x, size_t n, size_t d, int threa
   return center;
 }
 
+// The smallest and the largest value of a row less |center|. In lanes, which the compiler turns
+// into vector code. A NaN is passed over: the encoding ends at it.
+void RowExtremes(const float* x, const float* center, size_t d, float* low, float* high) {
+  constexpr size_t kLanes = 8;
+  float lo[kLanes], hi[kLanes];
+  std::fill(lo, lo + kLanes, std::numeric_limits<float>::infinity());
+  std::fill(hi, hi + kLanes, -std::numeric_limits<float>::infinity());
+  size_t j = 0;
+  for (; j + kLanes <= d; j += kLanes) {
+    for (size_t t = 0; t < kLanes; t++) {
+      const float v = x[j + t] - center[j + t];
+      lo[t] = v < lo[t] ? v : lo[t];
+      hi[t] = v > hi[t] ? v : hi[t];
+    }
+  }
+  for (; j < d; j++) {
+    const float v = x[j] - center[j];
+    lo[0] = v < lo[0] ? v : lo[0];
+    hi[0] = v > hi[0] ? v : hi[0];
+  }
+  *low = *std::min_element(lo, lo + kLanes);
+  *high = *std::max_element(hi, hi + kLanes);
+}
+
+// The range of the rows less |center|, without those that reach farthest: half of one row in
+// kClippedRowShare is left out at either end, and one at least, so that a single row far off does
+// not set the range of a small layer. Of fewer than 5 rows none is.
+void CodeRange(const float* x, size_t n, size_t d, const std::vector<int32_t>& ids,
+               const float* center, int threads, float* lo, float* hi) {
+  const size_t rows = ids.empty() ? n : ids.size();
+  std::vector<float> low(rows), high(rows);
+#pragma omp parallel for schedule(static) num_threads(threads)
+  for (int64_t i = 0; i < int64_t(rows); i++) {
+    const size_t row = ids.empty() ? size_t(i) : size_t(ids[i]);
+    RowExtremes(x + row * d, center, d, &low[i], &high[i]);
+  }
+  const size_t out = std::min(rows / (2 * kClippedRowShare) + 1, (rows - 1) / 4);
+  std::nth_element(low.begin(), low.begin() + out, low.end());
+  std::nth_element(high.begin(), high.end() - 1 - out, high.end());
+  *lo = low[out];
+  *hi = high[rows - 1 - out];
+}
+
 }  // namespace
 
-bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, int threads,
-                Rows8* out) {
+bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
+                const std::vector<int32_t>& ids, int threads, Rows8* out) {
   out->center = CenterRow(x, n, d, threads);
   const float* center = out->center.get();
   float mn, mx;
-  if (!hnsw_build_internal::Int8RangeCentered(x, n, d, center, &mn, &mx)) return false;
-  // Nearly every value the same: the codes would tell the rows apart by their few other values
-  // only.
+  CodeRange(x, n, d, ids, center, threads, &mn, &mx);
   if (!(mx > mn)) return false;
   const float margin = 0.05f * std::max(mx - mn, 1e-20f);
   mn -= margin;

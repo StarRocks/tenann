@@ -321,8 +321,8 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
     int replicas, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
-  for (const Case& c : {Case{12, 10, 0xe0945525e1bc4c43ull, 0x27b06fdde178d300ull},
-                        Case{48, 40, 0x0247f2ec08f16e7full, 0xabdb3a124340da28ull}}) {
+  for (const Case& c : {Case{12, 10, 0x1ee687b9218f0608ull, 0x01cce41b26c209baull},
+                        Case{48, 40, 0x9fd4e0d6b9db7906ull, 0xc9cb39dfa03ce87cull}}) {
     SCOPED_TRACE("replicas " + std::to_string(c.replicas));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -351,7 +351,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, PartitionCoversEveryRowWithBoundedBlocks) 
   const size_t n = 30000, d = 24;
   const std::vector<float> x = ClusteredRows(n, d, 4);
   Rows8 rows;
-  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 4, &rows));
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, {}, 4, &rows));
   std::vector<std::vector<int32_t>> reference;
   for (int threads : {1, 8}) {
     std::vector<std::vector<std::vector<int32_t>>> per_thread(threads);
@@ -752,10 +752,9 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RowsShiftedByOneVectorBuildTheSameGraph) {
 
 // Unit rows that share one dominant coordinate, all but a few thousandths of every row, and five
 // rows at the far end of it: the center row is that coordinate, and coded around it, in the range
-// that holds all but a thousandth of the values at either end, the rows spend the codes on what
-// tells them apart. Coded as they are they are 7 code steps apart, where 32 is the least the batch
-// build takes; so they are in a range that reaches the five rows, the exact extremes that suit
-// unit rows coded as they are. Either way the build gave them up as too coarse.
+// that all but the farthest rows need, the rows spend the codes on what tells them apart. Coded as
+// they are they are 7 code steps apart, where 32 is the least the batch build takes; so they are in
+// a range that reaches the five rows. Either way the build gave them up as too coarse.
 TEST_F(PipnnHnswBuildBestKernelsTest, BuildsUnitRowsThatShareADominantCoordinate) {
   const size_t n = 12000, d = 33, nq = 200;
   const int M = 16;
@@ -786,6 +785,33 @@ TEST_F(PipnnHnswBuildBestKernelsTest, BuildsUnitRowsThatShareADominantCoordinate
   EXPECT_GT(recall, Recall(x, d, inserted.hnsw, M, queries) - 0.02);
 }
 
+// Rows that differ by one large value each, in one of 256 coordinates, over noise in all 1536: that
+// value is 1 in 1536 of all values, and a range cut by the share of the values clipped it. Every
+// row then looked like the next, well over kMinPairSteps apart by the noise and all within reach,
+// and the graph found 4 of 10 neighbors where insertion finds all.
+TEST_P(PipnnHnswBuildTest, FindsRowsToldApartByOneValueEach) {
+  const size_t n = 4200, d = 1536, nq = 100;
+  const int M = 16;
+  std::mt19937 rng(3);
+  std::normal_distribution<float> noise(0.f, 0.01f);
+  std::vector<float> x((n + nq) * d);
+  for (auto& v : x) v = noise(rng);
+  for (size_t i = 0; i < n + nq; i++) {
+    float* row = &x[i * d];
+    row[rng() % 256] += 1;
+    float norm = 0;
+    for (size_t j = 0; j < d; j++) norm += row[j] * row[j];
+    for (size_t j = 0; j < d; j++) row[j] /= std::sqrt(norm);
+  }
+  const std::vector<float> queries(x.begin() + n * d, x.end());
+  x.resize(n * d);
+  faiss::HNSW graph = EmptyGraph(M, 64);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {24, 32, 8}, &graph, &stats), kBuilt);
+  EXPECT_GT(stats.level0.pair_steps, kMinPairSteps);
+  EXPECT_GT(Recall(x, d, graph, M, queries), 0.9);
+}
+
 TEST_F(PipnnHnswBuildBestKernelsTest, LeavesRowsItCannotEncodeToTheCaller) {
   const size_t n = 6000, d = 20;
   HnswPipnnStats stats;
@@ -802,12 +828,41 @@ TEST_F(PipnnHnswBuildBestKernelsTest, LeavesRowsItCannotEncodeToTheCaller) {
   faiss::HNSW graph = EmptyGraph(8, 40);
   EXPECT_EQ(BuildHnswGraph(*k_, same.data(), n, d, {12, 24, 4}, &graph, &stats),
             HnswPipnnResult::kUnencodableRows);
-  // All but a few values the same: the quantile range has no width.
-  std::vector<float> flat(n * d, 0.f);
-  for (size_t i = 0; i < n; i += 100) flat[i * d + (i / 100) % d] = float(1 + i % 7);
+  // Values too far apart for a range.
+  std::vector<float> wide = ClusteredRows(n, d, 7);
+  for (size_t i = 0; i < n; i++) wide[i * d + i % d] = i % 2 ? 3e38f : -3e38f;
   graph = EmptyGraph(8, 40);
-  EXPECT_EQ(BuildHnswGraph(*k_, flat.data(), n, d, {12, 24, 4}, &graph, &stats),
+  EXPECT_EQ(BuildHnswGraph(*k_, wide.data(), n, d, {12, 24, 4}, &graph, &stats),
             HnswPipnnResult::kUnencodableRows);
+}
+
+// 99 rows in 100 are the zero row. The others, 60 rows with one value each, set the code range by
+// themselves: they are few among all rows and all there is among the distinct ones.
+TEST_F(PipnnHnswBuildBestKernelsTest, RepeatedRowsDoNotSetTheCodeRange) {
+  const size_t n = 6000, d = 20;
+  std::vector<float> x(n * d, 0.f);
+  for (size_t i = 0; i < n; i += 100) x[i * d + (i / 100) % d] = float(1 + i / 100);
+  faiss::HNSW graph = EmptyGraph(8, 40);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 24, 4}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  EXPECT_EQ(stats.level0.copies, n - 61);
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
+  // The 60 are found from among the 5940 rows at one place, but for a few whose search ends there.
+  // (Insertion loses all of them: the zero rows link each other and nothing else.)
+  faiss::IndexHNSWFlat index(int(d), 8);
+  index.storage->add(n, x.data());
+  index.ntotal = n;
+  index.hnsw = std::move(graph);
+  index.hnsw.efSearch = 64;
+  size_t found = 0;
+  for (size_t i = 0; i < n; i += 100) {
+    float distance;
+    faiss::idx_t id;
+    index.search(1, &x[i * d], 1, &distance, &id);
+    found += id == faiss::idx_t(i);
+  }
+  EXPECT_GE(found, 50u);
 }
 
 }  // namespace

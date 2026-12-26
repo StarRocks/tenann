@@ -217,15 +217,18 @@ void ForceKernelLevelForTest(const char* level);
 /// many rows: the mean row, but for rows with values far off, which move a mean and not this.
 constexpr size_t kCenterChunkRows = 256;
 
-/// Encodes n rows of d floats less their center row, with the range rule HnswBuildStorage has for
-/// a batch of rows that are not normalized applied to what is left: one range for all dimensions,
-/// the 0.1% and 99.9% quantiles of a sample; 5% margin; values outside are clipped. Unit rows are
-/// coded the same way: around their center the exact extremes are those of the few rows farthest
-/// from it, 10 times the quantile range on one table of unit rows with one dominant coordinate.
-/// The same codes for any thread count. Returns false, leaving `out` unusable, when a value is not
-/// finite, or the range is not finite or has no width.
-bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, int threads,
-                Rows8* out);
+/// The code range is what all rows but about one in this many need.
+constexpr size_t kClippedRowShare = 256;
+
+/// Encodes n rows of d floats less their center row. One range serves all dimensions: what is left
+/// of all rows but one in kClippedRowShare, and a 5% margin; the values of the other rows outside
+/// it are clipped. The share is one of rows, not of values: a value per row is a small share of the
+/// values of a wide row, and can be all that tells the row apart. `ids` are the rows the range is
+/// taken from, all if empty: a row repeated many times counts once. The same codes for any thread
+/// count. Returns false, leaving `out` unusable, when a value is not finite, or the range is not
+/// finite or has no width.
+bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
+                const std::vector<int32_t>& ids, int threads, Rows8* out);
 
 namespace internal {
 const Int8Kernels* Avx512VnniKernels();
