@@ -47,9 +47,10 @@ namespace {
 constexpr size_t kStripe = 1024;
 /// Positions per counting-sort block.
 constexpr size_t kScatterBlock = 65536;
-/// Rows (counted once per group they are in) whose groups are split side by side, which bounds
-/// memory.
-constexpr size_t kWaveBudget = size_t(1) << 30;
+/// Rows (counted once per group they are in) whose groups are split side by side. It bounds memory,
+/// 18 bytes for each of them (the 3 centers a row goes to and its place under each), and changes
+/// nothing else.
+constexpr size_t kWaveBudget = size_t(1) << 22;
 /// Groups at this depth are cut into slices by row id instead of being split.
 constexpr int kMaxDepth = 32;
 /// Above any center index, so the merge-order seed never equals a child's.
