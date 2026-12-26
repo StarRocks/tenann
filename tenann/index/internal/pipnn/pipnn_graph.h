@@ -50,7 +50,6 @@ struct LayerParams {
   int top_fanout = 0;
   /// Pool size, 1..kMaxCandidates.
   int candidates = 0;
-  bool normalized = false;
   /// Give up when the codes are too coarse for the rows (kMinPairSteps). For the layer of all rows:
   /// the few rows of an upper level can be close together by chance.
   bool check_code_steps = false;
@@ -90,7 +89,8 @@ enum class LayerResult {
 };
 
 /// Builds the links of one layer over n rows of d floats, compared by squared L2 on integer codes
-/// of the rows: encode -> partition into overlapping blocks -> k-NN inside each block -> a
+/// of the rows (taken around a row in their middle: a shift of all rows by one vector changes
+/// nothing): encode -> partition into overlapping blocks -> k-NN inside each block -> a
 /// candidate pool per row -> HNSW's neighbor selection over each pool -> backlinks into the free
 /// slots. The same rows and parameters give the same links whatever the thread count. Anything but
 /// kBuilt leaves `out` unusable.

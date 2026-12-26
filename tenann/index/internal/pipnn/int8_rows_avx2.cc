@@ -60,19 +60,24 @@ PIPNN_AVX2 inline int32_t Sum(__m256i v) {
   return _mm_cvtsi128_si32(_mm_add_epi32(t, _mm_shuffle_epi32(t, 0xb1)));
 }
 
-PIPNN_AVX2 bool EncodeRow(const float* x, size_t d, size_t stride, float mid, float scale,
-                          int8_t* code, int32_t* norm, int32_t* sum) {
+PIPNN_AVX2 bool EncodeRow(const float* x, const float* center, size_t d, size_t stride, float mid,
+                          float scale, int8_t* code, int32_t* norm, int32_t* sum) {
   const __m256 sc = _mm256_set1_ps(scale), md = _mm256_set1_ps(mid);
   const __m256 lo = _mm256_set1_ps(-63.f), hi = _mm256_set1_ps(63.f);
   const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-  alignas(32) float tail[32];
+  alignas(32) float tail[32], tail_center[32];
   __m256i nn = _mm256_setzero_si256(), ss = nn;
   int bad = 0;
   for (size_t j = 0; j < stride; j += 32) {
     const float* src = x + j;
+    const float* ctr = center + j;
     if (j + 32 > d) {  // the padding encodes as 0
-      for (size_t t = 0; t < 32; t++) tail[t] = j + t < d ? x[j + t] : mid;
+      for (size_t t = 0; t < 32; t++) {
+        tail[t] = j + t < d ? x[j + t] : mid;
+        tail_center[t] = j + t < d ? center[j + t] : 0.f;
+      }
       src = tail;
+      ctr = tail_center;
     }
     __m256i w[4];
     for (int t = 0; t < 4; t++) {
@@ -81,8 +86,9 @@ PIPNN_AVX2 bool EncodeRow(const float* x, size_t d, size_t stride, float mid, fl
           _mm256_movemask_ps(_mm256_cmp_ps(_mm256_sub_ps(v, v), _mm256_setzero_ps(), _CMP_NEQ_UQ));
       // Clipped as floats: the conversion turns a value beyond int32 into INT32_MIN, the wrong end
       // for a large one.
+      const __m256 centered = _mm256_sub_ps(v, _mm256_loadu_ps(ctr + t * 8));
       w[t] = _mm256_cvtps_epi32(
-          _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(v, md), sc), lo), hi));
+          _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(centered, md), sc), lo), hi));
     }
     const __m256i packed =
         _mm256_packs_epi16(_mm256_packs_epi32(w[0], w[1]), _mm256_packs_epi32(w[2], w[3]));

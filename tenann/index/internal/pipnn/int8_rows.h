@@ -35,11 +35,14 @@ namespace pipnn {
 
 /// Rows as signed integer codes for the PiPNN graph build, where every distance is squared L2
 /// between two stored rows. One scale serves all dimensions, so an integer distance is the float
-/// one times scale^2 up to rounding. A row also carries what every distance to it needs: the sum of
-/// its squared codes and the sum of its codes.
+/// one times scale^2 up to rounding. The codes are of the rows less one row, `center`, which stands
+/// in their middle: a row taken from all rows leaves every distance as it is, and the code range
+/// is not spent on what the rows have in common. A row also carries what every distance to it
+/// needs: the sum of its squared codes and the sum of its codes.
 struct Rows8 {
   size_t n = 0, d = 0;
   size_t stride = 0;  // bytes per row: d padded with zeros to what the kernels read at once
+  std::unique_ptr<float[]> center;  // d: the row the codes are taken around
   std::unique_ptr<int8_t[]> codes;  // n * stride
   std::unique_ptr<int32_t[]> norm;  // sum of q^2
   std::unique_ptr<int32_t[]> sum;   // sum of q
@@ -166,10 +169,10 @@ struct Int8Kernels {
   int bits;
   size_t (*stride)(size_t d);
 
-  /// Codes of one row, round((x - mid) * scale) clipped to the code range, with their norm and sum.
-  /// False if a value of the row is not finite.
-  bool (*encode_row)(const float* x, size_t d, size_t stride, float mid, float scale, int8_t* code,
-                     int32_t* norm, int32_t* sum);
+  /// Codes of one row, round((x - center - mid) * scale) clipped to the code range, with their
+  /// norm and sum; center has d values. False if a value of the row is not finite.
+  bool (*encode_row)(const float* x, const float* center, size_t d, size_t stride, float mid,
+                     float scale, int8_t* code, int32_t* norm, int32_t* sum);
 
   /// The k nearest rows of each row of a block (s rows, k each): positions in the block by
   /// (distance, position), -1 past the block's size, and their integer distances.
@@ -210,12 +213,19 @@ const Int8Kernels* BestKernels();
 /// choice by CPU.
 void ForceKernelLevelForTest(const char* level);
 
-/// Encodes n rows of d floats with the range rule of HnswBuildStorage for one batch: one range for
-/// all dimensions, the exact extremes of normalized rows, else the 0.1% and 99.9% quantiles of a
-/// sample; 5% margin; values outside are clipped. Returns false, leaving `out` unusable, when a
-/// value is not finite, or the range is not finite or has no width.
-bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, bool normalized,
-                int threads, Rows8* out);
+/// The center of a table is, in every dimension, the median of the means of its chunks of this
+/// many rows: the mean row, but for rows with values far off, which move a mean and not this.
+constexpr size_t kCenterChunkRows = 256;
+
+/// Encodes n rows of d floats less their center row, with the range rule HnswBuildStorage has for
+/// a batch of rows that are not normalized applied to what is left: one range for all dimensions,
+/// the 0.1% and 99.9% quantiles of a sample; 5% margin; values outside are clipped. Unit rows are
+/// coded the same way: around their center the exact extremes are those of the few rows farthest
+/// from it, 10 times the quantile range on one table of unit rows with one dominant coordinate.
+/// The same codes for any thread count. Returns false, leaving `out` unusable, when a value is not
+/// finite, or the range is not finite or has no width.
+bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, int threads,
+                Rows8* out);
 
 namespace internal {
 const Int8Kernels* Avx512VnniKernels();

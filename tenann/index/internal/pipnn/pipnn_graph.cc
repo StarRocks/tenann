@@ -57,10 +57,11 @@ uint16_t DistanceKey(float v) {
   return (b & 0x8000) ? static_cast<uint16_t>(~b) : static_cast<uint16_t>(b | 0x8000);
 }
 
-// 16 floats per row: its projections on kBucketBits Gaussian directions drawn from the seed, the
-// rest 0.
+// 16 floats per row: the projections of the row less |center| on kBucketBits Gaussian directions
+// drawn from the seed, the rest 0. A bucket is the signs of a difference of two sketches, which
+// what the rows have in common would leave little precision for.
 std::unique_ptr<float[]> SketchRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                                    int64_t seed, int threads) {
+                                    const float* center, int64_t seed, int threads) {
   std::vector<float> directions(size_t(kBucketBits) * d);
   faiss::float_randn(directions.data(), directions.size(), seed);
   std::vector<float> planes(d * 16, 0.f);  // transposed: 16 per dimension
@@ -68,9 +69,12 @@ std::unique_ptr<float[]> SketchRows(const Int8Kernels& kernels, const float* x, 
     for (size_t j = 0; j < d; j++) planes[j * 16 + i] = directions[size_t(i) * d + j];
   }
   std::unique_ptr<float[]> sketch(new float[n * 16]);
+  std::vector<float> centered(size_t(threads) * d);  // a row per thread
 #pragma omp parallel for schedule(static, 256) num_threads(threads)
   for (int64_t i = 0; i < int64_t(n); i++) {
-    kernels.sketch_row(x + size_t(i) * d, d, planes.data(), sketch.get() + size_t(i) * 16);
+    float* row = centered.data() + size_t(omp_get_thread_num()) * d;
+    for (size_t j = 0; j < d; j++) row[j] = x[size_t(i) * d + j] - center[j];
+    kernels.sketch_row(row, d, planes.data(), sketch.get() + size_t(i) * 16);
   }
   return sketch;
 }
@@ -314,14 +318,15 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
   }
 
   Rows8 rows;
-  if (!EncodeRows(kernels, x, n, d, params.normalized, threads, &rows)) {
+  if (!EncodeRows(kernels, x, n, d, threads, &rows)) {
     return LayerResult::kUnencodableRows;
   }
   if (params.check_code_steps) {
     stats->pair_steps = MedianPairSteps(rows, dup, distinct);
     if (stats->pair_steps < kMinPairSteps) return LayerResult::kCoarseCodes;
   }
-  std::unique_ptr<float[]> sketch = SketchRows(kernels, x, n, d, params.seed, threads);
+  std::unique_ptr<float[]> sketch =
+      SketchRows(kernels, x, n, d, rows.center.get(), params.seed, threads);
   stats->encode_s = Seconds() - t0;
   t0 = Seconds();
 

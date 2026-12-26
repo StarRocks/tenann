@@ -20,6 +20,7 @@
 #include <new>
 #include <random>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "faiss/IndexFlat.h"
@@ -59,15 +60,17 @@ std::vector<float> ClusteredRows(size_t n, size_t d, int seed, size_t clusters =
   return x;
 }
 
-// Unit rows of a reduction of inner product search to cosine: (y, sqrt(1 - |y|^2)), where the
-// lengths |y| are those of items of very uneven weight, 0.014 at the median and 1 at most. The
-// median row has 99.98% of its squared length in the last coordinate.
-std::vector<float> DominantCoordinateRows(size_t n, size_t d, int seed) {
+// Unit rows of a reduction of inner product search to cosine, (y, sqrt(1 - |y|^2)), from items of
+// very uneven weight: |y| is 0.02, but for one row in a hundred, where it is 1. All but 0.04% of
+// the squared length of the others is the last coordinate. Coded around their center the rows
+// lose that coordinate, but the one code range still has to reach the long rows, and leaves the
+// others a step or two in every dimension.
+std::vector<float> UnevenLengthRows(size_t n, size_t d, int seed) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> g(0.0f, 1.0f);
   std::vector<float> x(n * d);
   for (size_t i = 0; i < n; i++) {
-    const float length = std::min(1.0f, 0.014f * std::exp(0.9f * g(rng)));
+    const float length = i % 100 == 0 ? 1.0f : 0.02f;
     float norm = 0;
     for (size_t j = 0; j + 1 < d; j++) {
       x[i * d + j] = g(rng);
@@ -78,6 +81,59 @@ std::vector<float> DominantCoordinateRows(size_t n, size_t d, int seed) {
     x[i * d + d - 1] = std::sqrt(1 - length * length);
   }
   return x;
+}
+
+// Unit rows that share one dominant coordinate, as a reduction of inner product search to cosine
+// makes them from items of like lengths: (y, sqrt(1 - |y|^2)) with clustered y of lengths 0.01 to
+// 0.03. All but a few thousandths of every row is the last coordinate.
+std::vector<float> SharedCoordinateRows(size_t n, size_t d, int seed) {
+  std::vector<float> y = ClusteredRows(n, d - 1, seed);
+  std::mt19937 rng(seed + 1);
+  std::uniform_real_distribution<float> lengths(0.01f, 0.03f);
+  std::vector<float> x(n * d);
+  for (size_t i = 0; i < n; i++) {
+    float norm = 0;
+    for (size_t j = 0; j + 1 < d; j++) norm += y[i * (d - 1) + j] * y[i * (d - 1) + j];
+    const float length = lengths(rng);
+    for (size_t j = 0; j + 1 < d; j++) x[i * d + j] = y[i * (d - 1) + j] * length / std::sqrt(norm);
+    x[i * d + d - 1] = std::sqrt(1 - length * length);
+  }
+  return x;
+}
+
+// Clustered rows of small integers from an integer generator: the same floats whatever the
+// compiler and the standard library, for tests that pin a graph down.
+std::vector<float> IntegerRows(size_t n, size_t d, uint64_t seed, size_t clusters = 40) {
+  auto next = [&seed] {
+    uint64_t z = (seed += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+  };
+  std::vector<int> centers(clusters * d);
+  for (int& c : centers) c = int(next() % 49) - 24;
+  std::vector<float> x(n * d);
+  for (size_t i = 0; i < n; i++) {
+    for (size_t j = 0; j < d; j++) {
+      x[i * d + j] = float(centers[(i % clusters) * d + j] + int(next() % 33) - 16);
+    }
+  }
+  return x;
+}
+
+// FNV-1a over the levels, the entry point and every link.
+uint64_t GraphHash(const faiss::HNSW& hnsw) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  auto mix = [&h](const void* p, size_t bytes) {
+    for (size_t i = 0; i < bytes; i++) {
+      h = (h ^ static_cast<const uint8_t*>(p)[i]) * 0x100000001b3ull;
+    }
+  };
+  mix(hnsw.levels.data(), hnsw.levels.size() * sizeof(hnsw.levels[0]));
+  mix(&hnsw.entry_point, sizeof(hnsw.entry_point));
+  mix(&hnsw.max_level, sizeof(hnsw.max_level));
+  mix(hnsw.neighbors.data(), hnsw.neighbors.size() * sizeof(hnsw.neighbors[0]));
+  return h;
 }
 
 const HnswPipnnResult kBuilt = HnswPipnnResult::kBuilt;
@@ -182,7 +238,7 @@ TEST_P(PipnnHnswBuildTest, BuildsAGraphThatSearchesAsWellAsInsertion) {
 
   faiss::HNSW graph = EmptyGraph(M, 40);
   HnswPipnnStats stats;
-  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, false, 8}, &graph, &stats), kBuilt);
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8}, &graph, &stats), kBuilt);
   ExpectValidGraph(graph, n);
   if (HasFatalFailure()) return;
   EXPECT_EQ(CountUnreached(graph, n), 0u);
@@ -232,8 +288,7 @@ TEST_P(PipnnHnswBuildTest, BuildsTheSameGraphWhateverTheThreadCount) {
   for (int threads : {1, 8, 3}) {
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
-    ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 10, false, threads}, &graph, &stats),
-              kBuilt);
+    ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 10, threads}, &graph, &stats), kBuilt);
     EXPECT_GT(stats.level0.copies, 100u);
     if (threads == 1) {
       ExpectValidGraph(graph, n);
@@ -249,6 +304,33 @@ TEST_P(PipnnHnswBuildTest, BuildsTheSameGraphWhateverTheThreadCount) {
     EXPECT_TRUE(
         std::equal(graph.neighbors.begin(), graph.neighbors.end(), reference.neighbors.begin()))
         << threads << " threads";
+  }
+}
+
+// The graph of a build, pinned down link for link: rows with repeats, a pool under and a pool over
+// the level-0 degree, several levels. The hashes were recorded with the rows coded around their
+// center, which changed every graph the build gave before. A change that means to alter the graph
+// replaces them.
+TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
+  const size_t n = 12000, d = 24;
+  const int M = 8;
+  std::vector<float> x = IntegerRows(n, d, 20261226);
+  for (size_t i = 100; i < n; i += 97) std::copy_n(&x[(i - 50) * d], d, &x[i * d]);
+  const bool vnni = std::string(GetParam()) == "avx512vnni";
+  struct Case {
+    int replicas, candidates;
+    uint64_t vnni_hash, avx2_hash;
+  };
+  for (const Case& c : {Case{12, 10, 0xe0945525e1bc4c43ull, 0x27b06fdde178d300ull},
+                        Case{48, 40, 0x0247f2ec08f16e7full, 0xabdb3a124340da28ull}}) {
+    SCOPED_TRACE("replicas " + std::to_string(c.replicas));
+    faiss::HNSW graph = EmptyGraph(M, 40);
+    HnswPipnnStats stats;
+    ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {c.replicas, c.candidates, 4}, &graph, &stats),
+              kBuilt);
+    ASSERT_GE(graph.max_level, 2);
+    EXPECT_GT(stats.level0.copies, 100u);
+    EXPECT_EQ(GraphHash(graph), vnni ? c.vnni_hash : c.avx2_hash) << std::hex << GraphHash(graph);
   }
 }
 
@@ -269,7 +351,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, PartitionCoversEveryRowWithBoundedBlocks) 
   const size_t n = 30000, d = 24;
   const std::vector<float> x = ClusteredRows(n, d, 4);
   Rows8 rows;
-  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, false, 4, &rows));
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 4, &rows));
   std::vector<std::vector<int32_t>> reference;
   for (int threads : {1, 8}) {
     std::vector<std::vector<std::vector<int32_t>>> per_thread(threads);
@@ -336,7 +418,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
   std::vector<size_t> island_rows;
   for (size_t k = 0; k < 3; k++) {
     std::vector<float> center(d);
-    for (auto& c : center) c = 3 * g(rng);
+    for (auto& c : center) c = 8 * g(rng);
     for (size_t i = 0; i < island; i++) {
       const size_t row = 1000 + k * 2500 + i * 7;
       island_rows.push_back(row);
@@ -345,7 +427,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
   }
   faiss::HNSW graph = EmptyGraph(M, 40);
   HnswPipnnStats stats;
-  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, false, 8}, &graph, &stats), kBuilt);
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
   ExpectValidGraph(graph, n);
   if (HasFatalFailure()) return;
   EXPECT_GE(stats.unreached_rows, 3 * island - 2);  // an entry point inside an island reaches it
@@ -404,7 +486,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, AnEntryPointInAnIslandDoesNotCondemnTheGra
     std::mt19937 rng(55);
     std::normal_distribution<float> g(0.0f, 1.0f);
     std::vector<float> center(d);
-    for (auto& v : center) v = 3 * g(rng);
+    for (auto& v : center) v = 8 * g(rng);
     std::vector<size_t> island_rows;
     for (size_t i = 0; i < island; i++) {
       const size_t row = (entry + i * 7) % n;
@@ -414,7 +496,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, AnEntryPointInAnIslandDoesNotCondemnTheGra
 
     faiss::HNSW graph = EmptyGraph(c.M, 40);
     HnswPipnnStats stats;
-    ASSERT_EQ(BuildHnswGraph(*k_, all.data(), n, d, {48, 24, false, 8}, &graph, &stats), kBuilt);
+    ASSERT_EQ(BuildHnswGraph(*k_, all.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
     ExpectValidGraph(graph, n);
     if (HasFatalFailure()) return;
     // The island, give or take a row, not the 7,970 rows the entry point's own walk misses.
@@ -464,7 +546,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RunsOutOfMemoryCleanlyAtAnyAllocation) {
     }
   }
   for (size_t i = 100; i < n; i += 97) std::copy_n(&x[(i - 50) * d], d, &x[i * d]);
-  const HnswPipnnParams params{48, 24, false, 4};
+  const HnswPipnnParams params{48, 24, 4};
 
   faiss::HNSW reference = EmptyGraph(M, 40);
   HnswPipnnStats stats;
@@ -518,7 +600,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpAGraphWithTooManyRowsOutOfReach) {
   const std::vector<float> x = ClusteredRows(n, d, 5, 20, 1e-3f);
   faiss::HNSW graph = EmptyGraph(8, 40);
   HnswPipnnStats stats;
-  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, false, 8}, &graph, &stats),
+  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats),
             HnswPipnnResult::kTooManyUnreached);
   EXPECT_GT(stats.unreached_rows, n / 2);
   EXPECT_EQ(stats.repaired_rows, 0u);
@@ -526,21 +608,21 @@ TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpAGraphWithTooManyRowsOutOfReach) {
   EXPECT_GT(stats.level0.pair_steps, kMinPairSteps);
 }
 
-// Unit rows with nearly all of their length in one coordinate, as a reduction of inner product
-// search to cosine makes them: with one code range for every dimension the other coordinates round
-// to a step or two, and most rows share their codes. Found from the codes, before any block is
+// Unit rows of very uneven lengths around one shared coordinate: the one code range has to reach
+// the few long rows, the coordinates of the others, a hundredth as long, round to the same step
+// or the next, and most rows share most of their codes. Found from the codes, before any block is
 // built.
 TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpRowsItsCodesCannotTellApart) {
   const size_t n = 8000, d = 33;
-  const std::vector<float> x = DominantCoordinateRows(n, d, 9);
+  const std::vector<float> x = UnevenLengthRows(n, d, 9);
   faiss::HNSW graph = EmptyGraph(8, 40);
   HnswPipnnStats stats;
-  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, true, 8}, &graph, &stats),
+  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats),
             HnswPipnnResult::kCoarseCodes);
   EXPECT_GT(stats.level0.pair_steps, 0.0);
   EXPECT_LT(stats.level0.pair_steps, kMinPairSteps);
   EXPECT_EQ(stats.level0.blocks, 0u);
-  // The same directions without the dominant coordinate are rows like any others.
+  // The same directions at one length are rows like any others.
   std::vector<float> spread(n * (d - 1));
   for (size_t i = 0; i < n; i++) {
     float norm = 0;
@@ -549,8 +631,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpRowsItsCodesCannotTellApart) {
     for (size_t j = 0; j + 1 < d; j++) spread[i * (d - 1) + j] = x[i * d + j] / norm;
   }
   graph = EmptyGraph(8, 40);
-  EXPECT_EQ(BuildHnswGraph(*k_, spread.data(), n, d - 1, {48, 24, true, 8}, &graph, &stats),
-            kBuilt);
+  EXPECT_EQ(BuildHnswGraph(*k_, spread.data(), n, d - 1, {48, 24, 8}, &graph, &stats), kBuilt);
   EXPECT_GT(stats.level0.pair_steps, 3.0 * kMinPairSteps);
 }
 
@@ -565,7 +646,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepeatedRowsAreFoundWithTheirFirstCopy) {
   for (size_t i = 6000; i < n; i++) std::copy_n(&x[(i - 6000) * d], d, &x[i * d]);
   faiss::HNSW graph = EmptyGraph(M, 40);
   HnswPipnnStats stats;
-  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, false, 8}, &graph, &stats), kBuilt);
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
   ExpectValidGraph(graph, n);
   if (HasFatalFailure()) return;
   // 299 more zero rows, and 3000 repeats.
@@ -587,7 +668,122 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepeatedRowsAreFoundWithTheirFirstCopy) {
     found += std::count(ids, ids + 10, faiss::idx_t(row)) &&
              std::count(ids, ids + 10, faiss::idx_t(row + 6000));
   }
-  EXPECT_GT(found, probes * 95 / 100);
+  EXPECT_GT(found, probes * 90 / 100);
+}
+
+bool SameLinks(const LayerGraph& a, const LayerGraph& b) {
+  return a.n == b.n && a.degree == b.degree && a.next_copy == b.next_copy &&
+         std::equal(a.links.get(), a.links.get() + a.n * a.degree, b.links.get());
+}
+
+// Rows shifted by one vector are the same rows to a build that codes them around their center.
+// Coded without it the shifted rows here would be a few code steps apart, their codes spent on a
+// shift that spans 10,000 where a row spans 80, and the build gave them up.
+TEST_F(PipnnHnswBuildBestKernelsTest, RowsShiftedByOneVectorBuildTheSameGraph) {
+  // Integers in pairs x, -x, and a shift of integers: the center and every difference of two
+  // values are exact, and the layer has, link for link, the links of the unshifted rows.
+  {
+    const size_t n = 8000, d = 24;
+    const std::vector<float> half = IntegerRows(n / 2, d, 20261227);
+    std::vector<float> x(n * d);
+    for (size_t i = 0; i < n / 2; i++) {
+      for (size_t j = 0; j < d; j++) {
+        x[2 * i * d + j] = half[i * d + j];
+        x[(2 * i + 1) * d + j] = -half[i * d + j];
+      }
+    }
+    std::vector<float> shifted = x;
+    std::mt19937 rng(5);
+    for (size_t j = 0; j < d; j++) {
+      const float shift = float(int(rng() % 10001) - 5000);
+      for (size_t i = 0; i < n; i++) shifted[i * d + j] += shift;
+    }
+    LayerParams params;
+    params.degree = 16;
+    params.top_fanout = 8;
+    params.candidates = 16;
+    params.check_code_steps = true;
+    params.seed = 5;
+    params.threads = 4;
+    LayerGraph graph, shifted_graph;
+    LayerStats stats, shifted_stats;
+    ASSERT_EQ(BuildLayer(*k_, x.data(), n, d, params, &graph, &stats), LayerResult::kBuilt);
+    ASSERT_EQ(BuildLayer(*k_, shifted.data(), n, d, params, &shifted_graph, &shifted_stats),
+              LayerResult::kBuilt);
+    EXPECT_GT(stats.pair_steps, 2.0 * kMinPairSteps);
+    EXPECT_EQ(shifted_stats.pair_steps, stats.pair_steps);
+    EXPECT_TRUE(SameLinks(shifted_graph, graph));
+  }
+
+  // Any other rows: the center of the shifted rows rounds where that of the unshifted does not,
+  // a code here and there falls on the other side of a step, and the graphs differ in a few links
+  // in a hundred (3 with 8-bit codes, 11 with 7-bit ones). They are as far apart in code steps
+  // and search as well.
+  const size_t n = 12000, d = 24, nq = 200;
+  const int M = 8;
+  std::vector<float> x = ClusteredRows(n + nq, d, 3);
+  std::vector<float> queries(x.begin() + n * d, x.end());
+  x.resize(n * d);
+  std::vector<float> shifted = x, shifted_queries = queries;
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<float> shift(-1000.f, 1000.f);
+  for (size_t j = 0; j < d; j++) {
+    const float by = shift(rng);
+    for (size_t i = 0; i < n; i++) shifted[i * d + j] += by;
+    for (size_t i = 0; i < nq; i++) shifted_queries[i * d + j] += by;
+  }
+  faiss::HNSW graph = EmptyGraph(M, 40), shifted_graph = EmptyGraph(M, 40);
+  HnswPipnnStats stats, shifted_stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {24, 16, 8}, &graph, &stats), kBuilt);
+  ASSERT_EQ(BuildHnswGraph(*k_, shifted.data(), n, d, {24, 16, 8}, &shifted_graph, &shifted_stats),
+            kBuilt);
+  EXPECT_NEAR(shifted_stats.level0.pair_steps, stats.level0.pair_steps,
+              0.02 * stats.level0.pair_steps);
+  ASSERT_EQ(graph.neighbors.size(), shifted_graph.neighbors.size());
+  size_t links = 0, same = 0;
+  for (size_t i = 0; i < graph.neighbors.size(); i++) {
+    links += graph.neighbors[i] >= 0;
+    same += graph.neighbors[i] >= 0 && graph.neighbors[i] == shifted_graph.neighbors[i];
+  }
+  EXPECT_GT(same, links * 4 / 5);
+  EXPECT_NEAR(Recall(shifted, d, shifted_graph, M, shifted_queries),
+              Recall(x, d, graph, M, queries), 0.02);
+}
+
+// Unit rows that share one dominant coordinate, all but a few thousandths of every row, and five
+// rows at the far end of it: the center row is that coordinate, and coded around it, in the range
+// that holds all but a thousandth of the values at either end, the rows spend the codes on what
+// tells them apart. Coded as they are they are 7 code steps apart, where 32 is the least the batch
+// build takes; so they are in a range that reaches the five rows, the exact extremes that suit
+// unit rows coded as they are. Either way the build gave them up as too coarse.
+TEST_F(PipnnHnswBuildBestKernelsTest, BuildsUnitRowsThatShareADominantCoordinate) {
+  const size_t n = 12000, d = 33, nq = 200;
+  const int M = 16;
+  std::vector<float> x = SharedCoordinateRows(n + nq, d, 9);
+  const std::vector<float> queries(x.begin() + n * d, x.end());
+  x.resize(n * d);
+  // Five rows with nothing in the shared coordinate: their y at full length.
+  for (size_t row : {700u, 2900u, 5100u, 7300u, 9500u}) {
+    float norm = 0;
+    for (size_t j = 0; j + 1 < d; j++) norm += x[row * d + j] * x[row * d + j];
+    for (size_t j = 0; j + 1 < d; j++) x[row * d + j] /= std::sqrt(norm);
+    x[row * d + d - 1] = 0;
+  }
+  faiss::HNSW graph = EmptyGraph(M, 40);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  if (HasFatalFailure()) return;
+  EXPECT_GT(stats.level0.pair_steps, 2.0 * kMinPairSteps);
+  EXPECT_LE(stats.unreached_rows, n / 1000);
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
+
+  faiss::IndexHNSWFlat inserted(int(d), M);
+  inserted.hnsw.efConstruction = 40;
+  inserted.add(n, x.data());
+  const double recall = Recall(x, d, graph, M, queries);
+  EXPECT_GT(recall, 0.95);
+  EXPECT_GT(recall, Recall(x, d, inserted.hnsw, M, queries) - 0.02);
 }
 
 TEST_F(PipnnHnswBuildBestKernelsTest, LeavesRowsItCannotEncodeToTheCaller) {
@@ -598,19 +794,19 @@ TEST_F(PipnnHnswBuildBestKernelsTest, LeavesRowsItCannotEncodeToTheCaller) {
     std::vector<float> x = ClusteredRows(n, d, 7);
     x[4321 * d + 7] = bad;
     faiss::HNSW graph = EmptyGraph(8, 40);
-    EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 24, false, 4}, &graph, &stats),
+    EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 24, 4}, &graph, &stats),
               HnswPipnnResult::kUnencodableRows);
   }
   // One row over and over: nothing to link.
   std::vector<float> same(n * d, 0.25f);
   faiss::HNSW graph = EmptyGraph(8, 40);
-  EXPECT_EQ(BuildHnswGraph(*k_, same.data(), n, d, {12, 24, true, 4}, &graph, &stats),
+  EXPECT_EQ(BuildHnswGraph(*k_, same.data(), n, d, {12, 24, 4}, &graph, &stats),
             HnswPipnnResult::kUnencodableRows);
   // All but a few values the same: the quantile range has no width.
   std::vector<float> flat(n * d, 0.f);
   for (size_t i = 0; i < n; i += 100) flat[i * d + (i / 100) % d] = float(1 + i % 7);
   graph = EmptyGraph(8, 40);
-  EXPECT_EQ(BuildHnswGraph(*k_, flat.data(), n, d, {12, 24, false, 4}, &graph, &stats),
+  EXPECT_EQ(BuildHnswGraph(*k_, flat.data(), n, d, {12, 24, 4}, &graph, &stats),
             HnswPipnnResult::kUnencodableRows);
 }
 

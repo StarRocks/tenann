@@ -49,8 +49,8 @@ size_t Stride(size_t d) { return (d + 3) / 4 * 4; }
 
 inline __mmask64 Tail64(size_t bytes) { return bytes >= 64 ? ~0ull : (1ull << bytes) - 1; }
 
-PIPNN_VNNI bool EncodeRow(const float* x, size_t d, size_t stride, float mid, float scale,
-                          int8_t* code, int32_t* norm, int32_t* sum) {
+PIPNN_VNNI bool EncodeRow(const float* x, const float* center, size_t d, size_t stride, float mid,
+                          float scale, int8_t* code, int32_t* norm, int32_t* sum) {
   const __m512 sc = _mm512_set1_ps(scale), md = _mm512_set1_ps(mid);
   const __m512 lo = _mm512_set1_ps(-128.f), hi = _mm512_set1_ps(127.f);
   __mmask16 bad = 0;
@@ -62,7 +62,9 @@ PIPNN_VNNI bool EncodeRow(const float* x, size_t d, size_t stride, float mid, fl
                               _CMP_NEQ_UQ);  // inf - inf and NaN
     // Clipped as floats: the conversion turns a value beyond int32 into INT32_MIN, the wrong end
     // for a large one.
-    const __m512 f = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(v, md), sc), lo), hi);
+    const __m512 centered = _mm512_sub_ps(v, _mm512_maskz_loadu_ps(m, center + j));
+    const __m512 f =
+        _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(centered, md), sc), lo), hi);
     _mm512_mask_cvtsepi32_storeu_epi8(code + j, m, _mm512_cvtps_epi32(f));
   }
   const __m512i ones8 = _mm512_set1_epi8(1), flip = _mm512_set1_epi8(char(0x80));

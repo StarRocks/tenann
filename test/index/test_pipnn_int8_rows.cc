@@ -51,6 +51,20 @@ std::vector<float> UnevenRows(size_t n, size_t d, std::mt19937* rng) {
   return x;
 }
 
+// The center of dimension j: the median (the lower of two) of the means of the chunks of
+// kCenterChunkRows rows, each summed in double in row order.
+float MedianOfChunkMeans(const std::vector<float>& x, size_t n, size_t d, size_t j) {
+  std::vector<double> means;
+  for (size_t begin = 0; begin < n; begin += kCenterChunkRows) {
+    const size_t end = std::min(n, begin + kCenterChunkRows);
+    double sum = 0;
+    for (size_t i = begin; i < end; i++) sum += x[i * d + j];
+    means.push_back(sum / (end - begin));
+  }
+  std::sort(means.begin(), means.end());
+  return float(means[(means.size() - 1) / 2]);
+}
+
 class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
  protected:
   void SetUp() override {
@@ -61,9 +75,9 @@ class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
     }
   }
 
-  Rows8 Encode(const std::vector<float>& x, size_t d, bool normalized = false) {
+  Rows8 Encode(const std::vector<float>& x, size_t d) {
     Rows8 r;
-    EXPECT_TRUE(EncodeRows(*k_, x.data(), x.size() / d, d, normalized, 4, &r));
+    EXPECT_TRUE(EncodeRows(*k_, x.data(), x.size() / d, d, 4, &r));
     return r;
   }
 
@@ -75,18 +89,24 @@ class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
 TEST_P(PipnnInt8RowsTest, EncodeFollowsTheStorageRangeRule) {
   const int top = k_->bits == 8 ? 127 : 63, bottom = k_->bits == 8 ? -128 : -63;
   for (size_t d : {1, 3, 4, 31, 32, 33, 100, 256, 960}) {
-    for (bool normalized : {false, true}) {
+    for (bool bounded : {false, true}) {
       const size_t n = 700;
       std::vector<float> x = UnevenRows(n, d, &rng_);
-      if (normalized) {
-        for (auto& v : x) v = std::tanh(v);  // within [-1, 1]
+      if (bounded) {
+        for (auto& v : x) v = std::tanh(v);  // within [-1, 1], as the values of unit rows are
       }
-      const Rows8 r = Encode(x, d, normalized);
+      const Rows8 r = Encode(x, d);
       ASSERT_EQ(r.stride % 4, 0u);
       ASSERT_GE(r.stride, d);
 
+      // The rows are coded less their center row, by the storage's rule for what is left.
+      std::vector<float> centered(n * d);
+      for (size_t j = 0; j < d; j++) {
+        ASSERT_EQ(r.center[j], MedianOfChunkMeans(x, n, d, j)) << "d=" << d << " dim " << j;
+        for (size_t i = 0; i < n; i++) centered[i * d + j] = x[i * d + j] - r.center[j];
+      }
       float mn, mx;
-      ASSERT_TRUE(hnsw_build_internal::Int8Range(x.data(), n * d, normalized, &mn, &mx));
+      ASSERT_TRUE(hnsw_build_internal::Int8Range(centered.data(), n * d, false, &mn, &mx));
       const float margin = 0.05f * std::max(mx - mn, 1e-20f);
       mn -= margin;
       mx += margin;
@@ -100,7 +120,7 @@ TEST_P(PipnnInt8RowsTest, EncodeFollowsTheStorageRangeRule) {
           const int c = r.row(i)[j];
           if (j < d) {
             const float f =
-                std::min(std::max((x[i * d + j] - mid) * scale, float(bottom)), float(top));
+                std::min(std::max((centered[i * d + j] - mid) * scale, float(bottom)), float(top));
             ASSERT_EQ(c, int(std::nearbyint(f))) << "d=" << d << " row " << i << " dim " << j;
             clipped += c == top || c == bottom;
           } else {
@@ -112,14 +132,30 @@ TEST_P(PipnnInt8RowsTest, EncodeFollowsTheStorageRangeRule) {
         ASSERT_EQ(r.sum[i], sum) << "d=" << d << " row " << i;
         ASSERT_EQ(r.norm[i], norm) << "d=" << d << " row " << i;
       }
-      // Quantile ranges clip the tails of rows this uneven; exact extremes clip nothing.
-      if (normalized) {
-        EXPECT_EQ(clipped, 0u);
-      } else if (n * d > 10000) {
-        EXPECT_GT(clipped, 0u);
-      }
+      // The quantile range clips the tails of rows this uneven; bounded values have none beyond
+      // its margin.
+      if (!bounded && n * d > 10000) EXPECT_GT(clipped, 0u);
     }
   }
+}
+
+// The center row comes from fixed chunks of rows: the same center, and so the same codes, for any
+// thread count.
+TEST_P(PipnnInt8RowsTest, EncodeGivesTheSameCodesWhateverTheThreadCount) {
+  const size_t n = 10000, d = 33;
+  const std::vector<float> x = UnevenRows(n, d, &rng_);
+  Rows8 one, many;
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 1, &one));
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 7, &many));
+  for (size_t j = 0; j < d; j++) {
+    ASSERT_EQ(one.center[j], MedianOfChunkMeans(x, n, d, j)) << "dim " << j;
+    ASSERT_EQ(many.center[j], one.center[j]) << "dim " << j;
+  }
+  EXPECT_EQ(many.inv_scale2, one.inv_scale2);
+  ASSERT_EQ(many.stride, one.stride);
+  EXPECT_TRUE(std::equal(one.codes.get(), one.codes.get() + n * one.stride, many.codes.get()));
+  EXPECT_TRUE(std::equal(one.norm.get(), one.norm.get() + n, many.norm.get()));
+  EXPECT_TRUE(std::equal(one.sum.get(), one.sum.get() + n, many.sum.get()));
 }
 
 TEST_P(PipnnInt8RowsTest, EncodeClipsOutliersToTheirOwnEndAndRejectsNonFiniteRows) {
@@ -141,8 +177,7 @@ TEST_P(PipnnInt8RowsTest, EncodeClipsOutliersToTheirOwnEndAndRejectsNonFiniteRow
       std::vector<float> y = x;
       y[at] = bad;
       Rows8 out;
-      EXPECT_FALSE(EncodeRows(*k_, y.data(), n, d, false, 4, &out)) << bad << " at " << at;
-      EXPECT_FALSE(EncodeRows(*k_, y.data(), n, d, true, 4, &out)) << bad << " at " << at;
+      EXPECT_FALSE(EncodeRows(*k_, y.data(), n, d, 4, &out)) << bad << " at " << at;
     }
   }
 }
@@ -281,8 +316,9 @@ TEST_P(PipnnInt8RowsTest, DistancesAreExactAtTheEndsOfTheCodeRange) {
     r.codes.reset(new int8_t[n * r.stride]);
     r.norm.reset(new int32_t[n]);
     r.sum.reset(new int32_t[n]);
+    const std::vector<float> center(d, 0.f);
     for (size_t i = 0; i < n; i++) {
-      ASSERT_TRUE(k_->encode_row(x.data() + i * d, d, r.stride, 0.f, 100.f,
+      ASSERT_TRUE(k_->encode_row(x.data() + i * d, center.data(), d, r.stride, 0.f, 100.f,
                                  r.codes.get() + i * r.stride, r.norm.get() + i, r.sum.get() + i));
     }
     ASSERT_EQ(r.row(0)[0], top);

@@ -116,15 +116,17 @@ std::vector<float> ClusteredVectors(size_t n, uint32_t dim, int seed) {
   return v;
 }
 
-// Unit rows of a reduction of inner product search to cosine: (y, sqrt(1 - |y|^2)), where the
-// lengths |y| are those of items of very uneven weight, 0.014 at the median and 1 at most. The
-// median row has 99.98% of its squared length in the last coordinate.
-std::vector<float> DominantCoordinateRows(size_t n, uint32_t dim, int seed) {
+// Unit rows of a reduction of inner product search to cosine, (y, sqrt(1 - |y|^2)), from items of
+// very uneven weight: |y| is 0.02, but for one row in a hundred, where it is 1. All but 0.04% of
+// the squared length of the others is the last coordinate. Coded around their center the rows
+// lose that coordinate, but the one code range still has to reach the long rows, and leaves the
+// others a step or two in every dimension.
+std::vector<float> UnevenLengthRows(size_t n, uint32_t dim, int seed) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> g(0.0f, 1.0f);
   std::vector<float> v(n * dim);
   for (size_t i = 0; i < n; i++) {
-    const float length = std::min(1.0f, 0.014f * std::exp(0.9f * g(rng)));
+    const float length = i % 100 == 0 ? 1.0f : 0.02f;
     float norm = 0;
     for (uint32_t j = 0; j + 1 < dim; j++) {
       v[i * dim + j] = g(rng);
@@ -533,10 +535,10 @@ TEST_F(FaissHnswPipnnBuilderTest, RowsABatchBuildIsNoGoodForEndInInsertion) {
     Skip skip;
   };
   const Case cases[] = {
-      {"one dominant coordinate, cosine", 65, DominantCoordinateRows(n, 65, 21),
+      {"rows of very uneven lengths, cosine", 65, UnevenLengthRows(n, 65, 21),
        MetricType::kCosineSimilarity, Skip::kCoarseCodes},
-      {"one dominant coordinate, L2", 65, DominantCoordinateRows(n, 65, 21),
-       MetricType::kL2Distance, Skip::kCoarseCodes},
+      {"rows of very uneven lengths, L2", 65, UnevenLengthRows(n, 65, 21), MetricType::kL2Distance,
+       Skip::kCoarseCodes},
       {"islands", 24, IslandVectors(n, 24, 22), MetricType::kL2Distance, Skip::kUnreachedRows},
   };
   for (const Case& c : cases) {
@@ -748,9 +750,9 @@ TEST_F(FaissHnswPipnnBuilderTest, NoMemoryForTheBatchBuildEndsInInsertion) {
   faiss::HNSW graph(16);
   pipnn::HnswPipnnStats stats;
   AllocFailureInjector::Arm(0);
-  ASSERT_EQ(pipnn::BuildHnswGraph(*pipnn::BestKernels(), all.data(), n, dim, {48, 24, false, 4},
-                                  &graph, &stats),
-            pipnn::HnswPipnnResult::kBuilt);
+  ASSERT_EQ(
+      pipnn::BuildHnswGraph(*pipnn::BestKernels(), all.data(), n, dim, {48, 24, 4}, &graph, &stats),
+      pipnn::HnswPipnnResult::kBuilt);
   const long allocations = AllocFailureInjector::Disarm();
   ASSERT_GT(allocations, 200);
 

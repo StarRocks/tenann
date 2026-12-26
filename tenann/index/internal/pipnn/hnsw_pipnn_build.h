@@ -49,8 +49,6 @@ struct HnswPipnnParams {
   int replicas = 0;
   /// Candidate pool per row, 1..kMaxCandidates.
   int candidates = 0;
-  /// Every row has unit length (cosine): the code range spans the exact extremes.
-  bool normalized = false;
   int threads = 1;
 };
 

@@ -291,7 +291,6 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
     params.replicas = (replicas + 1) / 3 * 3;
     params.candidates =
         std::min(std::max(index_writer_options_.pipnn_candidates, 1), pipnn::kMaxCandidates);
-    params.normalized = unit_rows_;
     params.threads = omp_get_max_threads();
     info.replicas = params.replicas;
     info.candidates = params.candidates;

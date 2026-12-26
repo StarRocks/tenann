@@ -58,7 +58,6 @@ LayerParams LayerParamsFor(const HnswPipnnParams& params, const faiss::HNSW& hns
   lp.degree = hnsw.nb_neighbors(level);  // 2M at level 0, M above
   lp.top_fanout = params.replicas / 3;
   lp.candidates = params.candidates;
-  lp.normalized = params.normalized;
   lp.check_code_steps = level == 0;
   lp.seed = kSeed + level;
   lp.threads =

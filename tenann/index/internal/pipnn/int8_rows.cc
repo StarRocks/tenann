@@ -91,10 +91,46 @@ PoolTable::PoolTable(size_t pools, int capacity, const int32_t* slot_of, int thr
   }
 }
 
-bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, bool normalized,
-                int threads, Rows8* out) {
+namespace {
+
+// The row the codes are taken around: in every dimension the median, over chunks of
+// kCenterChunkRows rows, of the chunk's mean. On rows without outliers that is their mean row,
+// near enough. A mean row itself would follow a single value far off, which the code range clips:
+// one value of 1e30 among a million rows moves the mean of its dimension by 1e24, and the range
+// with it. The chunks are fixed and their means are summed in double in row order: the same bits
+// whatever the thread count.
+std::unique_ptr<float[]> CenterRow(const float* x, size_t n, size_t d, int threads) {
+  const size_t chunks = (n + kCenterChunkRows - 1) / kCenterChunkRows;
+  std::vector<double> means(chunks * d, 0.0);
+#pragma omp parallel for schedule(static) num_threads(threads)
+  for (int64_t c = 0; c < int64_t(chunks); c++) {
+    double* mean = means.data() + size_t(c) * d;
+    const size_t begin = size_t(c) * kCenterChunkRows, end = std::min(n, begin + kCenterChunkRows);
+    for (size_t i = begin; i < end; i++) {
+      for (size_t j = 0; j < d; j++) mean[j] += x[i * d + j];
+    }
+    // A value that is not finite ends the encoding anyway; it must not unsettle the median.
+    for (size_t j = 0; j < d; j++) mean[j] = std::isfinite(mean[j]) ? mean[j] / (end - begin) : 0;
+  }
+  std::unique_ptr<float[]> center(new float[d]);
+  std::vector<double> column(chunks);
+  const size_t middle = (chunks - 1) / 2;
+  for (size_t j = 0; j < d; j++) {
+    for (size_t c = 0; c < chunks; c++) column[c] = means[c * d + j];
+    std::nth_element(column.begin(), column.begin() + middle, column.end());
+    center[j] = static_cast<float>(column[middle]);
+  }
+  return center;
+}
+
+}  // namespace
+
+bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, int threads,
+                Rows8* out) {
+  out->center = CenterRow(x, n, d, threads);
+  const float* center = out->center.get();
   float mn, mx;
-  if (!hnsw_build_internal::Int8Range(x, n * d, normalized, &mn, &mx)) return false;
+  if (!hnsw_build_internal::Int8RangeCentered(x, n, d, center, &mn, &mx)) return false;
   // Nearly every value the same: the codes would tell the rows apart by their few other values
   // only.
   if (!(mx > mn)) return false;
@@ -120,8 +156,8 @@ bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, 
   int bad = 0;
 #pragma omp parallel for schedule(static) num_threads(threads) reduction(| : bad)
   for (int64_t i = 0; i < int64_t(n); i++) {
-    bad |= !kernels.encode_row(x + i * d, d, stride, mid, scale, codes + i * stride, norm + i,
-                               sum + i);
+    bad |= !kernels.encode_row(x + i * d, center, d, stride, mid, scale, codes + i * stride,
+                               norm + i, sum + i);
   }
   return bad == 0;
 }
