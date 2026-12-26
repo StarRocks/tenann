@@ -27,8 +27,8 @@
 namespace tenann {
 
 struct EmeansOptions {
-  // Passes over the training rows.
-  int epochs = 2;
+  // Passes over the training rows; faiss makes 3.
+  int epochs = 3;
   // Assign rows by inner product and keep the centroids at unit length, as spherical k-means does.
   bool spherical = false;
   // Spherical only: return the centroids at unit length. False returns the plain means of their
@@ -51,7 +51,9 @@ struct EmeansStats {
 
 // E-means (arXiv 2611.09501): clusters the n rows of x into k centroids in a few mini-batch passes,
 // the same on any thread count. False, with the cause in *reason, when it cannot run on the rows.
+// *labels, for tests: the centroid each training row is counted in, when no rows were sampled.
 bool TrainEmeans(size_t d, size_t k, size_t n, const float* x, const EmeansOptions& options,
-                 std::vector<float>* centroids, std::string* reason, EmeansStats* stats = nullptr);
+                 std::vector<float>* centroids, std::string* reason, EmeansStats* stats = nullptr,
+                 std::vector<int32_t>* labels = nullptr);
 
 }  // namespace tenann

@@ -224,7 +224,7 @@ class IvfCentroidTrainingTest : public ::testing::Test {
 
 }  // namespace
 
-// Built with emeans_epochs = 2, IVF-PQ and IVF-SQ report e-means, and read back by the searcher
+// Built with emeans_epochs = 3, IVF-PQ and IVF-SQ report e-means, and read back by the searcher
 // they recall the exact neighbors as the k-means build does. Cosine over inner product gets unit
 // centroids; over L2 the centroids are the means of their rows, inside the unit sphere. Same file
 // on 1 and 8 threads.
@@ -244,7 +244,7 @@ TEST_F(IvfCentroidTrainingTest, EmeansBuildsAnIndexAsGoodAsKMeans) {
     EXPECT_GT(kmeans_stats.seconds, 0);
     const double kmeans_recall = Recall(MakeMeta(config, kNoOption), kmeans_path_, queries, exact);
 
-    const IndexMeta meta = MakeMeta(config, 2);
+    const IndexMeta meta = MakeMeta(config, 3);
     omp_set_num_threads(8);
     const auto stats = Build(meta, x, emeans_path_, &norms);
     EXPECT_EQ(stats.trainer, CentroidTrainer::kEMeans);
@@ -299,7 +299,7 @@ TEST_F(IvfCentroidTrainingTest, EmeansFallsBackToKMeans) {
   for (const Config& config : kConfigs) {
     SCOPED_TRACE(Name(config));
     Build(MakeMeta(config, kNoOption), few, kmeans_path_);
-    const auto stats = Build(MakeMeta(config, 2), few, emeans_path_);
+    const auto stats = Build(MakeMeta(config, 3), few, emeans_path_);
     EXPECT_EQ(stats.trainer, CentroidTrainer::kKMeans);
     EXPECT_GT(stats.seconds, 0);
     EXPECT_TRUE(ReadFile(emeans_path_) == ReadFile(kmeans_path_));
@@ -312,7 +312,7 @@ TEST_F(IvfCentroidTrainingTest, EmeansFallsBackToKMeans) {
         error = e.message();
       }
       try {
-        Build(MakeMeta(config, 2), *rows, emeans_path_);
+        Build(MakeMeta(config, 3), *rows, emeans_path_);
       } catch (const Error& e) {
         error_with_option = e.message();
       }

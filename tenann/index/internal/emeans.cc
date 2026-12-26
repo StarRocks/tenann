@@ -217,6 +217,7 @@ class Emeans {
   // False when the distances of a row to the centroids are not finite: its values are too large.
   bool Train(std::vector<float>* centroids);
   EmeansStats stats() const { return {pass_objective_, num_splits_, split_events_.size()}; }
+  const std::vector<int32_t>& labels() const { return labels_; }
 
  private:
   // Buffers of one thread: the rows of a block, their inner products with a tile of centroids,
@@ -726,12 +727,14 @@ std::vector<float> Emeans::FinalCentroids() const {
 }  // namespace
 
 bool TrainEmeans(size_t d, size_t k, size_t n, const float* x, const EmeansOptions& options,
-                 std::vector<float>* centroids, std::string* reason, EmeansStats* stats) {
+                 std::vector<float>* centroids, std::string* reason, EmeansStats* stats,
+                 std::vector<int32_t>* labels) {
   *reason = WhyNotRunnable(d, k, n, x, options);
   if (!reason->empty()) return false;
   Emeans emeans(d, k, n, x, options);
   if (!emeans.Train(centroids)) *reason = kNotFinite;
   if (stats != nullptr) *stats = emeans.stats();
+  if (labels != nullptr) *labels = emeans.labels();
   return reason->empty();
 }
 

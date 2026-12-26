@@ -94,7 +94,7 @@ class EmeansTest : public ::testing::Test {
 
 }  // namespace
 
-// On clustered rows, 2 passes reach the error of 10 k-means iterations, on a sample of the rows
+// On clustered rows, 3 passes reach the error of 10 k-means iterations, on a sample of the rows
 // (64 centroids) and on all of them (200). The spherical variant returns unit centroids, or the
 // means of their rows when asked for them.
 TEST_F(EmeansTest, ReachesTheErrorOfKMeans) {
@@ -149,6 +149,59 @@ TEST_F(EmeansTest, SameCentroidsOnAnyThreadCount) {
       EXPECT_EQ(stats.objective, threaded_stats.objective) << threads << " threads";
       EXPECT_EQ(stats.splits, threaded_stats.splits) << threads << " threads";
     }
+  }
+}
+
+// What the last pass leaves when centroids still move in it: each centroid is the mean of the rows
+// counted in it, and those are the rows near it now. A row counted where its centroid was before a
+// split moved it is 10 times farther from it than from its nearest centroid; one kept by a donor
+// that was split, 1.3 times.
+TEST_F(EmeansTest, CentroidsAreTheMeansOfTheRowsNearThem) {
+  const int d = 72, k = 1100;
+  const size_t n = 45000;
+  for (bool spherical : {false, true}) {
+    SCOPED_TRACE(spherical);
+    auto x = Blobs(n, d, 300, 0.5f, 2);
+    if (spherical) faiss::fvec_renorm_L2(d, n, x.data());
+    EmeansOptions options;
+    options.spherical = spherical;
+    options.unit_centroids = false;
+    std::vector<float> centroids;
+    std::string reason;
+    EmeansStats stats;
+    std::vector<int32_t> labels;
+    ASSERT_TRUE(TrainEmeans(d, k, n, x.data(), options, &centroids, &reason, &stats, &labels))
+        << reason;
+    ASSERT_GT(stats.last_pass_splits, 0u);
+    ASSERT_EQ(labels.size(), n);
+
+    std::vector<double> sums(centroids.size(), 0);
+    std::vector<int> counts(k, 0);
+    for (size_t i = 0; i < n; i++) {
+      ASSERT_GE(labels[i], 0);
+      ASSERT_LT(labels[i], k);
+      counts[labels[i]]++;
+      for (int t = 0; t < d; t++) sums[size_t(labels[i]) * d + t] += x[i * d + t];
+    }
+    for (int j = 0; j < k; j++) {
+      ASSERT_GT(counts[j], 0) << "centroid " << j;
+      for (int t = 0; t < d; t++) {
+        const size_t at = size_t(j) * d + t;
+        ASSERT_NEAR(centroids[at], sums[at] / counts[j], 1e-5) << "centroid " << j;
+      }
+    }
+
+    faiss::IndexFlatL2 index(d);
+    index.add(k, centroids.data());
+    std::vector<float> nearest(n);
+    std::vector<faiss::idx_t> ids(n);
+    index.search(n, x.data(), 1, nearest.data(), ids.data());
+    double farthest = 0;
+    for (size_t i = 0; i < n; i++) {
+      const float own = faiss::fvec_L2sqr(&x[i * d], &centroids[size_t(labels[i]) * d], d);
+      farthest = std::max(farthest, double(own) / nearest[i]);
+    }
+    EXPECT_LT(farthest, 1.2);
   }
 }
 
