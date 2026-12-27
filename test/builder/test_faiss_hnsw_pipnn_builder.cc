@@ -902,7 +902,7 @@ TEST_F(FaissHnswPipnnBuilderTest, BuildersRunningAtOnceBuildTheFilesTheyBuildAlo
 
   std::string together[kBuilders];
   std::string errors[kBuilders];
-  Method methods[kBuilders];
+  Method methods[kBuilders] = {};  // kNone where a build throws
   std::vector<std::thread> threads;
   for (size_t b = 0; b < kBuilders; b++) {
     threads.emplace_back([&, b] {
