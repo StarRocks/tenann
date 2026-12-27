@@ -27,11 +27,13 @@
 #include "faiss/IndexFlat.h"
 #include "faiss/impl/DistanceComputer.h"
 #include "faiss/impl/HNSW.h"
+#include "faiss/impl/ResultHandler.h"
 #include "faiss/impl/VisitedTable.h"
 #include "faiss/impl/hnsw/LockVector.h"
 #include "faiss/utils/random.h"
 #include "tenann/common/logging.h"
 #include "tenann/index/internal/pipnn/insert_layer.h"
+#include "tenann/index/internal/pipnn/omp_guard.h"
 
 namespace tenann {
 namespace pipnn {
@@ -44,6 +46,8 @@ constexpr int64_t kSeed = 1234;
 /// A repaired row can be the way into others, so the walk and the repair repeat, at most this
 /// often.
 constexpr int kRepairRounds = 4;
+/// The length of the result list when the finished graph is searched for some of its rows.
+constexpr int kFoundEf = 128;
 /// Upper levels are small: a thread per this many rows, so that idle ones don't spin.
 constexpr size_t kRowsPerThread = 4096;
 /// When the walk from the entry point misses too many rows, the walks from this many other rows
@@ -161,6 +165,69 @@ std::vector<int32_t> InsertionOrder(const std::vector<int32_t>& ids, int64_t see
     return ea != eb ? ea : hnsw.levels[ids[a]] > hnsw.levels[ids[b]];
   });
   return order;
+}
+
+// Links the rows that most others link, one in kHubShare, to one another on level 0, by insertion
+// into a layer of their own. Where rows form groups, a search that starts in the wrong one ends at
+// the rows of that group nearest to it, which are such rows, more so where lengths differ and short
+// rows are near to everything. Its way out has to start there; links of near rows only lead back
+// into the group. Such rows have full lists: a link gives way if it is in the second half, where
+// the links are that others chose, and many rows link the same row.
+void AddHubLinks(const Int8Kernels& kernels, const Rows8& codes,
+                 const std::vector<uint8_t>& is_copy, int threads, faiss::HNSW* hnsw) {
+  constexpr size_t kHubShare = 64;
+  constexpr int32_t kEnoughLinks = 4;
+  const size_t n = codes.n, R = size_t(hnsw->nb_neighbors(0));
+  auto links_of = [&](size_t i) { return &hnsw->neighbors[hnsw->offsets[i]]; };
+  std::vector<int32_t> linked(n, 0);  // how many rows link the row
+#pragma omp parallel for schedule(static) num_threads(threads)
+  for (int64_t i = 0; i < int64_t(n); i++) {
+    const int32_t* links = links_of(size_t(i));
+    for (size_t j = 0; j < R && links[j] >= 0; j++) {
+      __atomic_fetch_add(&linked[links[j]], 1, __ATOMIC_RELAXED);
+    }
+  }
+  std::vector<int32_t> hubs;
+  for (size_t i = 0; i < n; i++) {
+    if (!is_copy[i]) hubs.push_back(int32_t(i));
+  }
+  const size_t count = std::min(hubs.size(), n / kHubShare);
+  if (count < 2) return;
+  std::nth_element(hubs.begin(), hubs.begin() + count - 1, hubs.end(), [&](int32_t a, int32_t b) {
+    return linked[a] > linked[b] || (linked[a] == linked[b] && a < b);
+  });
+  hubs.resize(count);
+  std::sort(hubs.begin(), hubs.end());
+
+  InsertParams lp;
+  lp.degree = int(std::max<size_t>(R / 2, 1));
+  lp.ef = std::max(hnsw->efConstruction, 1);
+  lp.threads = std::min<int>(threads, int(1 + count / kRowsPerThread));
+  LayerGraph layer;
+  InsertLayer(kernels, SelectRows(codes, hubs, lp.threads), InsertionOrder(hubs, kSeed, *hnsw), lp,
+              &layer);
+  for (size_t i = 0; i < count; i++) {
+    int32_t* links = links_of(size_t(hubs[i]));
+    size_t len = size_t(std::find(links, links + R, -1) - links);
+    size_t slot = R;  // the slots from here on have given way or can't
+    for (int j = 0; j < layer.degree; j++) {
+      const int32_t at = layer.links[i * layer.degree + j];
+      if (at < 0) break;
+      const int32_t hub = hubs[at];
+      if (std::find(links, links + len, hub) != links + len) continue;
+      if (len < R) {
+        links[len++] = hub;
+      } else {
+        do {
+          slot--;
+        } while (slot >= R / 2 && (is_copy[links[slot]] || linked[links[slot]] <= kEnoughLinks));
+        if (slot < R / 2) break;
+        linked[links[slot]]--;
+        links[slot] = hub;
+      }
+      linked[hub]++;
+    }
+  }
 }
 
 // Every level above 0 is a layer of its own over the rows on it, built by insertion: there are few
@@ -334,15 +401,87 @@ void RepairUnreached(const float* x, size_t n, size_t d, const HnswPipnnParams& 
   if (stats->repaired_rows > 0) RemoveRepeatedLinks(n, params.threads, hnsw);
 }
 
+bool IsZero(const float* row, size_t d) {
+  return std::all_of(row, row + d, [](float v) { return v == 0; });
+}
+
+bool HasZeroRow(const float* x, size_t n, size_t d, int threads) {
+  int zero = 0;
+#pragma omp parallel for schedule(static) num_threads(threads) reduction(| : zero)
+  for (int64_t i = 0; i < int64_t(n); i++) zero |= IsZero(x + size_t(i) * d, d);
+  return zero != 0;
+}
+
+// Keeps the best distance of a search, or the largest product.
+struct BestResult : faiss::ResultHandler {
+  explicit BestResult(bool similarity) {
+    const float worst = std::numeric_limits<float>::infinity();
+    threshold = similarity ? -worst : worst;
+  }
+  bool add_result(float distance, int64_t) override {
+    threshold = distance;
+    return true;
+  }
+};
+
+// Searches the finished graph for up to kMaxSample of its rows, as the index will be searched, and
+// returns the share that is found: the row or one as near. A walk that reaches every row says
+// little about searches, which only ever follow the nearest rows they have seen.
+double FoundShare(const float* x, size_t n, size_t d, const std::vector<uint8_t>& is_copy,
+                  int threads, const faiss::HNSW& hnsw) {
+  constexpr size_t kMinSample = 100, kMaxSample = 500;
+  const size_t sample = std::min(n, std::clamp(n / 50, kMinSample, kMaxSample));
+  faiss::IndexFlat rows(
+      static_cast<faiss::idx_t>(d),
+      hnsw.is_similarity ? faiss::METRIC_INNER_PRODUCT : faiss::METRIC_L2);  // a view of x
+  rows.codes = faiss::MaybeOwnedVector<uint8_t>::create_view(const_cast<float*>(x),
+                                                             n * d * sizeof(float), nullptr);
+  rows.ntotal = static_cast<faiss::idx_t>(n);
+  faiss::SearchParametersHNSW params;
+  params.efSearch = kFoundEf;
+  size_t tried = 0, found = 0;
+  OmpGuard guard;
+#pragma omp parallel for schedule(dynamic, 8) num_threads(threads) reduction(+ : tried, found)
+  for (int64_t s = 0; s < int64_t(sample); s++) {
+    guard.Run([&] {
+      // The first row of its stretch that stands for itself. A zero row is no answer by product.
+      size_t row = size_t(s) * n / sample;
+      const size_t end = (size_t(s) + 1) * n / sample;
+      while (row < end && (is_copy[row] || (hnsw.is_similarity && IsZero(x + row * d, d)))) row++;
+      if (row == end) return;
+      const std::unique_ptr<faiss::DistanceComputer> dis(rows.get_distance_computer());
+      dis->set_query(x + row * d);
+      const std::unique_ptr<faiss::VisitedTable> visited =
+          faiss::VisitedTable::create(n, hnsw.use_visited_hashset);
+      BestResult best(hnsw.is_similarity);
+      hnsw.search(*dis, nullptr, best, *visited, &params);
+      const float itself = (*dis)(static_cast<faiss::idx_t>(row));
+      tried++;
+      found += hnsw.is_similarity ? best.threshold >= itself : best.threshold <= itself;
+    });
+  }
+  guard.Rethrow();
+  return tried == 0 ? 1 : double(found) / tried;
+}
+
 }  // namespace
 
 HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                               const HnswPipnnParams& params, faiss::HNSW* graph,
+                               const HnswPipnnParams& requested, faiss::HNSW* graph,
                                HnswPipnnStats* stats) {
+  HnswPipnnParams params = requested;
   T_CHECK_EQ(graph->levels.size(), 0u) << "the PiPNN build needs an empty graph";
   T_CHECK(n > 0 && n <= size_t(std::numeric_limits<int32_t>::max()) && d > 0 && d <= kMaxDim);
   T_CHECK(params.fanout >= 3 && params.fanout <= kMaxFanout && params.fanout % 3 == 0);
   T_CHECK(params.candidates >= 1 && params.candidates <= kMaxCandidates);
+
+  // Unit rows are in the same order by L2 as by inner product, but not a zero row among them: by L2
+  // it is nearer to a row than all rows more than 60 degrees away, often nearer than any other. An
+  // index searched by inner product then got a graph where every row links the zero row and little
+  // else.
+  if (graph->is_similarity && !params.inner_product) {
+    params.inner_product = HasZeroRow(x, n, d, params.threads);
+  }
 
   // The levels insertion draws, except that copies are on level 0 only.
   std::vector<int> levels(n);
@@ -376,6 +515,7 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
   PutLevel(level0, 0, {}, params.threads, graph);
   LinkCopies(level0, is_copy, graph);
   level0 = LayerGraph();
+  AddHubLinks(kernels, codes, is_copy, params.threads, graph);
 
   // A sound batch graph leaves a few rows out of reach, for the repair. A graph that leaves many
   // is not worth repairing one row at a time.
@@ -392,8 +532,13 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
 
   t0 = Seconds();
   RepairUnreached(x, n, d, params, is_copy, std::move(start), graph, stats);
+  if (stats->unreached_after_repair > n / kMaxUnreachedShare) {
+    return HnswPipnnResult::kTooManyUnreached;
+  }
+  stats->found_share = FoundShare(x, n, d, is_copy, params.threads, *graph);
   stats->repair_s += Seconds() - t0;
-  return HnswPipnnResult::kBuilt;
+  return stats->found_share < params.min_found_share ? HnswPipnnResult::kRowsNotFound
+                                                     : HnswPipnnResult::kBuilt;
 }
 
 }  // namespace pipnn

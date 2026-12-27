@@ -41,6 +41,11 @@ constexpr int kMaxFanout = 255;
 /// is sound the walk missed at most 0.42% of the rows (one in 240); where it is not, 5.6% to 99.7%.
 constexpr size_t kMaxUnreachedShare = 64;
 
+/// The least share of a sample of rows that a search of the finished graph has to find. On 12
+/// datasets it is 87% and more, in the sparsest graphs (M 12) too; insertion's finds under half on
+/// some. A graph that finds fewer has gone wrong in a way the other checks don't know.
+constexpr double kMinFoundShare = 0.5;
+
 struct HnswPipnnParams {
   /// Three times the top-level fan-out: a multiple of 3, 3..kMaxFanout. A row is in that many
   /// blocks at most, and in fewer the smaller the value: first-level groups that fit a block
@@ -52,6 +57,8 @@ struct HnswPipnnParams {
   int threads = 1;
   /// The index compares rows by inner product instead of L2.
   bool inner_product = false;
+  /// Below this share of rows found the graph is given up; for tests to change.
+  double min_found_share = kMinFoundShare;
 };
 
 struct HnswPipnnStats {
@@ -66,6 +73,8 @@ struct HnswPipnnStats {
   size_t repaired_rows = 0;
   /// Rows the walk still misses after the last round.
   size_t unreached_after_repair = 0;
+  /// The share of a sample of rows that a search of the finished graph finds.
+  double found_share = 0;
 };
 
 enum class HnswPipnnResult {
@@ -78,8 +87,11 @@ enum class HnswPipnnResult {
   kCoarseCodes,
   /// Inner product, and the lengths of the rows spread more than kMaxLengthSpread.
   kUnevenLengths,
-  /// More than one row in kMaxUnreachedShare was unreachable after the batch build.
+  /// More than one row in kMaxUnreachedShare was unreachable after the batch build, or still after
+  /// the repair.
   kTooManyUnreached,
+  /// A search of the finished graph found less than kMinFoundShare of a sample of rows.
+  kRowsNotFound,
 };
 
 /// Builds a whole HNSW graph over n rows of d floats in one batch. `graph` comes in empty, with the
@@ -89,7 +101,8 @@ enum class HnswPipnnResult {
 /// above level 0.
 ///
 /// Rows are compared by squared L2, right for L2 rows and for unit rows of a cosine index, or by
-/// inner product. Steps: levels -> level 0 by BuildLayer (degree 2M) -> each upper level by
+/// inner product. Steps: levels -> level 0 by BuildLayer (degree 2M), with links between the rows
+/// that most others link -> each upper level by
 /// InsertLayer over its rows (degree M), whose level-1 links go on level 0 too where slots are free
 /// -> rows unreachable from the entry point linked by an HNSW search. An entry point inside a small
 /// group of rows cut off from the rest is no measure of the graph: the walk then starts from a row

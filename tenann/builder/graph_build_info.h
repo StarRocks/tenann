@@ -58,6 +58,9 @@ struct GraphBuildInfo {
     /// After the batch build more than 1 row in 64 could not be reached from the entry point
     /// (unreached_rows); linking them one at a time would cost more than insertion.
     kUnreachedRows,
+    /// Searches of the finished graph for a sample of its rows found fewer than half of them
+    /// (found_share).
+    kRowsNotFound,
     /// Inner product: the lengths of the rows spread more than 20% (length_spread). The nearest
     /// rows are then the longest ones, not close ones, which is what the batch build looks for.
     kUnevenLengths,
@@ -98,6 +101,9 @@ struct GraphBuildInfo {
   int64_t repaired_rows = 0;
   /// Rows the walk still misses after the repair.
   int64_t unreached_after_repair = 0;
+  /// The share of a sample of rows that a search of the finished graph found, before the graph was
+  /// taken; 0 where it did not come to that.
+  double found_share = 0;
   /// Seconds of the batch build, and of its steps (level 0 unless named otherwise): codes, bucket
   /// sketches and repeated rows; partition, k-NN inside the blocks and candidate pools; neighbor
   /// selection; backlinks; the levels above 0; the walk and the repair.

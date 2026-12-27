@@ -480,8 +480,8 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
     int fanout, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
-  for (const Case& c : {Case{12, 10, 0xf2b5a0bb5b5bd60dull, 0x91f23cd9bea0ece6ull},
-                        Case{48, 40, 0x032de344798b90bfull, 0x814a271714463061ull}}) {
+  for (const Case& c : {Case{12, 10, 0xc8ee73dfd9a345d4ull, 0x29d64dcae843c40eull},
+                        Case{48, 40, 0xa51bc25ee7309180ull, 0x3917fc4637c1eec8ull}}) {
     SCOPED_TRACE("fanout " + std::to_string(c.fanout));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -565,21 +565,22 @@ TEST_F(PipnnHnswBuildBestKernelsTest, PartitionCoversEveryRowWithBoundedBlocks) 
   }
 }
 
-// Three islands of 30 rows, each far tighter than its distance to anything else: every candidate
-// of an island row is in its island, no row outside links into it, and a walk from the entry point
-// misses all 90. The repair links them the way insertion links a row, and a walk reaches them all.
+// Ten islands of 8 rows, each far tighter than its distance to anything else: nearly every
+// candidate of an island row is in its island, no row outside links into it, and a walk from the
+// entry point misses all 80. (Larger islands have rows that many link, and are linked to the others
+// for that.) The repair links them the way insertion links a row, and a walk reaches them all.
 TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
-  const size_t n = 8000, d = 24, island = 30;
+  const size_t n = 8000, d = 24, island = 8, islands = 10;
   const int M = 8;
   std::vector<float> x = ClusteredRows(n, d, 5);
   std::mt19937 rng(55);
   std::normal_distribution<float> g(0.0f, 1.0f);
   std::vector<size_t> island_rows;
-  for (size_t k = 0; k < 3; k++) {
+  for (size_t k = 0; k < islands; k++) {
     std::vector<float> center(d);
     for (auto& c : center) c = 8 * g(rng);
     for (size_t i = 0; i < island; i++) {
-      const size_t row = 1000 + k * 2500 + i * 7;
+      const size_t row = 500 + k * 700 + i * 7;
       island_rows.push_back(row);
       for (size_t j = 0; j < d; j++) x[row * d + j] = center[j] + 1e-3f * g(rng);
     }
@@ -589,14 +590,14 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
   ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
   ExpectValidGraph(graph, n);
   if (HasFatalFailure()) return;
-  EXPECT_GE(stats.unreached_rows, 3 * island - 2);  // an entry point inside an island reaches it
+  EXPECT_GE(stats.unreached_rows, (islands - 2) * island);
   EXPECT_LE(stats.unreached_rows, n / kMaxUnreachedShare);
   EXPECT_GE(stats.repaired_rows, stats.unreached_rows);
   EXPECT_EQ(CountUnreached(graph, n), 0u);
   EXPECT_EQ(stats.unreached_after_repair, 0u);
 
   // A search is not a walk: it follows the nearest rows only, and an island hangs on the few links
-  // the repair's insertions left in rows around it. Two of the three islands are found here.
+  // the repair's insertions left in rows around it. Most islands are found here.
   faiss::IndexHNSWFlat index(int(d), M);
   index.storage->add(n, x.data());
   index.ntotal = n;
@@ -609,10 +610,10 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
     index.search(1, &x[row * d], 10, dist, ids);
     for (faiss::idx_t id : ids) {
       in_island += std::count(island_rows.begin(), island_rows.end(), size_t(id)) > 0 &&
-                   (size_t(id) - 1000) / 2500 == (row - 1000) / 2500;
+                   (size_t(id) - 500) / 700 == (row - 500) / 700;
     }
   }
-  EXPECT_GE(in_island, island * 10);
+  EXPECT_GE(in_island, islands * island * island * 7 / 10);
 }
 
 // The same for rows compared by inner product: unit rows here, so that an island is what is closest
@@ -675,7 +676,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, AnEntryPointInAnIslandDoesNotCondemnTheGra
   };
   for (const Case& c : {Case{8, 8000, 2}, Case{10, 10000, 1}}) {
     SCOPED_TRACE("M " + std::to_string(c.M) + " n " + std::to_string(c.n));
-    const size_t n = c.n, d = 24, island = 30;
+    const size_t n = c.n, d = 24, island = 8;
     // The levels depend on the number of rows and M alone.
     faiss::HNSW probe(c.M);
     const int max_level = probe.prepare_level_tab(n);
@@ -705,7 +706,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, AnEntryPointInAnIslandDoesNotCondemnTheGra
     ASSERT_EQ(BuildHnswGraph(*k_, all.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
     ExpectValidGraph(graph, n);
     if (HasFatalFailure()) return;
-    // The island, give or take a row, not the 7,970 rows the entry point's own walk misses.
+    // The island, give or take a row, not the 7,990 rows the entry point's own walk misses.
     EXPECT_GE(stats.unreached_rows, island - 2);
     EXPECT_LE(stats.unreached_rows, 2 * island);
     EXPECT_EQ(stats.unreached_after_repair, 0u);
@@ -729,7 +730,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, AnEntryPointInAnIslandDoesNotCondemnTheGra
         in_island += std::count(island_rows.begin(), island_rows.end(), size_t(id)) > 0;
       }
     }
-    EXPECT_GT(in_island, island * 10 * 9 / 10);
+    EXPECT_GE(in_island, island * island * 9 / 10);
   }
 }
 
@@ -743,11 +744,11 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RunsOutOfMemoryCleanlyAtAnyAllocation) {
   // Islands for the repair, and repeated rows.
   std::mt19937 rng(55);
   std::normal_distribution<float> g(0.0f, 1.0f);
-  for (size_t k = 0; k < 3; k++) {
+  for (size_t k = 0; k < 8; k++) {
     std::vector<float> center(d);
     for (auto& v : center) v = 3 * g(rng);
-    for (size_t i = 0; i < 30; i++) {
-      const size_t row = 1000 + k * 1500 + i * 7;
+    for (size_t i = 0; i < 8; i++) {
+      const size_t row = 1000 + k * 600 + i * 7;
       for (size_t j = 0; j < d; j++) x[row * d + j] = center[j] + 1e-3f * g(rng);
     }
   }
@@ -912,6 +913,60 @@ TEST_P(PipnnHnswBuildTest, SearchesPassManyCopiesOfARow) {
     const double recall = Recall(x, d, graph, M, queries, ef);
     EXPECT_GT(recall, ef == 16 ? 0.8 : 0.95) << "ef " << ef << " insertion " << inserted_recall;
     EXPECT_GT(recall, inserted_recall - 0.02) << "ef " << ef << " insertion " << inserted_recall;
+  }
+}
+
+// Unit rows in all directions and one zero row in a hundred, in an index searched by inner product
+// as quantized cosine columns are: by L2 the zero row is at distance 1 from every row and the next
+// one farther, so that every row linked it and dropped all others for it.
+TEST_P(PipnnHnswBuildTest, ZeroRowsAreFarByInnerProduct) {
+  const size_t n = 12000, d = 64, nq = 200;
+  const int M = 16;
+  const auto kIp = faiss::METRIC_INNER_PRODUCT;
+  std::mt19937 rng(3);
+  std::normal_distribution<float> g(0.0f, 1.0f);
+  std::vector<float> x((n + nq) * d);
+  for (auto& v : x) v = g(rng);
+  faiss::fvec_renorm_L2(d, n + nq, x.data());
+  const std::vector<float> queries(x.begin() + n * d, x.end());
+  x.resize(n * d);
+  for (size_t i = 0; i < n; i += 100) std::fill_n(&x[i * d], d, 0.f);
+  faiss::IndexHNSWFlat inserted(int(d), M, kIp);
+  inserted.hnsw.efConstruction = 40;
+  inserted.add(n, x.data());
+  faiss::HNSW graph(inserted.hnsw);
+  graph.reset();
+  ASSERT_TRUE(graph.is_similarity);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  if (HasFatalFailure()) return;
+  EXPECT_GT(stats.found_share, 0.85);
+  const double inserted_recall = Recall(x, d, inserted.hnsw, M, queries, 64, kIp);
+  EXPECT_GT(Recall(x, d, graph, M, queries, 64, kIp), inserted_recall - 0.02)
+      << "insertion " << inserted_recall;
+}
+
+// The finished graph is searched for some of its rows before it is taken, and given up if too few
+// are found: a graph can be of one piece and still lead no search anywhere.
+TEST_P(PipnnHnswBuildTest, SearchesTheFinishedGraph) {
+  const size_t n = 6000, d = 24;
+  std::vector<float> x = ClusteredRows(n, d, 5);
+  std::fill_n(x.begin(), 20 * d, 0.f);  // zero rows and copies are not looked for
+  for (bool inner_product : {false, true}) {
+    if (inner_product) faiss::fvec_renorm_L2(d, n, x.data());
+    HnswPipnnParams params{48, 48, 8, inner_product};
+    faiss::HNSW graph = EmptyGraph(16, 40);
+    graph.is_similarity = inner_product;
+    HnswPipnnStats stats;
+    EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, params, &graph, &stats), kBuilt);
+    EXPECT_GT(stats.found_share, 0.9);
+    EXPECT_LE(stats.found_share, 1.0);
+    params.min_found_share = 1.01;
+    graph = EmptyGraph(16, 40);
+    graph.is_similarity = inner_product;
+    EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, params, &graph, &stats),
+              HnswPipnnResult::kRowsNotFound);
   }
 }
 
@@ -1119,6 +1174,37 @@ TEST_P(PipnnHnswBuildTest, SearchesLeaveTheWrongGroup) {
     found += id == faiss::idx_t(i);
   }
   EXPECT_GE(found, tried * 95 / 100);
+}
+
+// Groups with noise in all of 256 dimensions and rows of lengths that spread 15%, by L2: the short
+// rows of a group are near to all others, every list leads to them, and none of them out of the
+// group. One search in seven that started in a wrong group stayed there.
+TEST_P(PipnnHnswBuildTest, HubsLeadOutOfTheirGroup) {
+  const size_t n = 12000, d = 256, groups = 60, nq = 200;
+  const int M = 16;
+  std::mt19937 rng(6);
+  std::normal_distribution<float> g(0.0f, 1.0f);
+  std::vector<float> centers(groups * d), x((n + nq) * d);
+  for (auto& c : centers) c = g(rng);
+  for (size_t i = 0; i < n + nq; i++) {
+    const float* c = &centers[(rng() % groups) * d];
+    float square = 0;
+    for (size_t j = 0; j < d; j++) {
+      x[i * d + j] = c[j] + 0.5f * g(rng);
+      square += x[i * d + j] * x[i * d + j];
+    }
+    const float scale = (1 + 0.15f * g(rng)) / std::sqrt(square);
+    for (size_t j = 0; j < d; j++) x[i * d + j] *= scale;
+  }
+  const std::vector<float> queries(x.begin() + n * d, x.end());
+  x.resize(n * d);
+  faiss::HNSW graph = EmptyGraph(M, 40);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 54, 8}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  if (HasFatalFailure()) return;
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
+  EXPECT_GT(Recall(x, d, graph, M, queries, 32), 0.93);
 }
 
 // The links InsertLayer gives, on one thread or several: whole graphs of the size of these tests

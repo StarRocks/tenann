@@ -320,6 +320,9 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
       case pipnn::HnswPipnnResult::kUnevenLengths:
         info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnevenLengths;
         break;
+      case pipnn::HnswPipnnResult::kRowsNotFound:
+        info.pipnn_skip = GraphBuildInfo::PipnnSkip::kRowsNotFound;
+        break;
       case pipnn::HnswPipnnResult::kTooManyUnreached:
         info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnreachedRows;
         break;
@@ -342,6 +345,7 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
   info.unreached_rows = stats.unreached_rows;
   info.repaired_rows = stats.repaired_rows;
   info.unreached_after_repair = stats.unreached_after_repair;
+  info.found_share = stats.found_share;
   info.encode_seconds = stats.level0.encode_s;
   info.blocks_seconds = stats.level0.blocks_s;
   info.prune_seconds = stats.level0.prune_s;
