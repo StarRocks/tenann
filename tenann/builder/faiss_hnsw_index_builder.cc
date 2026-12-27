@@ -288,13 +288,12 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
 
     pipnn::HnswPipnnParams params;
     // Within range, then the nearest multiple of 3, as the partition is 3 ways at its second level.
-    const int replicas =
-        std::min(std::max(index_writer_options_.pipnn_replicas, 3), pipnn::kMaxReplicas);
-    params.replicas = (replicas + 1) / 3 * 3;
+    const int fanout = std::min(std::max(index_writer_options_.pipnn_fanout, 3), pipnn::kMaxFanout);
+    params.fanout = (fanout + 1) / 3 * 3;
     params.candidates =
         std::min(std::max(index_writer_options_.pipnn_candidates, 1), pipnn::kMaxCandidates);
     params.threads = omp_get_max_threads();
-    info.replicas = params.replicas;
+    info.fanout = params.fanout;
     info.candidates = params.candidates;
     info.kernel = kernels->name;
 

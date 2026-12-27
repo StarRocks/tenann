@@ -56,7 +56,7 @@ LayerParams LayerParamsFor(const HnswPipnnParams& params, const faiss::HNSW& hns
                            size_t rows) {
   LayerParams lp;
   lp.degree = hnsw.nb_neighbors(level);  // 2M at level 0, M above
-  lp.top_fanout = params.replicas / 3;
+  lp.top_fanout = params.fanout / 3;
   lp.candidates = params.candidates;
   lp.check_code_steps = level == 0;
   lp.seed = kSeed + level;
@@ -279,7 +279,7 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
                                HnswPipnnStats* stats) {
   T_CHECK_EQ(graph->levels.size(), 0u) << "the PiPNN build needs an empty graph";
   T_CHECK(n > 0 && n <= size_t(std::numeric_limits<int32_t>::max()) && d > 0 && d <= kMaxDim);
-  T_CHECK(params.replicas >= 3 && params.replicas <= kMaxReplicas && params.replicas % 3 == 0);
+  T_CHECK(params.fanout >= 3 && params.fanout <= kMaxFanout && params.fanout % 3 == 0);
   T_CHECK(params.candidates >= 1 && params.candidates <= kMaxCandidates);
 
   LayerGraph level0;

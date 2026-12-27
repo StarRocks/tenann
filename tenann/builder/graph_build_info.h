@@ -60,7 +60,7 @@ struct GraphBuildInfo {
   };
 
   Method method = Method::kNone;
-  /// Both pipnn_replicas and pipnn_candidates were given.
+  /// Both pipnn_fanout and pipnn_candidates were given.
   bool pipnn_requested = false;
   PipnnSkip pipnn_skip = PipnnSkip::kNone;
 
@@ -72,7 +72,7 @@ struct GraphBuildInfo {
 
   // The rest is set where a PiPNN build started, whether it built the graph or gave up on the way.
   /// As used: within 3..255 and rounded to a multiple of 3.
-  int replicas = 0;
+  int fanout = 0;
   /// As used: within 1..255.
   int candidates = 0;
   /// "avx512vnni" (8-bit codes) or "avx2" (7-bit codes).

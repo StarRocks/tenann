@@ -318,15 +318,15 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
   for (size_t i = 100; i < n; i += 97) std::copy_n(&x[(i - 50) * d], d, &x[i * d]);
   const bool vnni = std::string(GetParam()) == "avx512vnni";
   struct Case {
-    int replicas, candidates;
+    int fanout, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
   for (const Case& c : {Case{12, 10, 0x1ee687b9218f0608ull, 0x01cce41b26c209baull},
                         Case{48, 40, 0x9fd4e0d6b9db7906ull, 0xc9cb39dfa03ce87cull}}) {
-    SCOPED_TRACE("replicas " + std::to_string(c.replicas));
+    SCOPED_TRACE("fanout " + std::to_string(c.fanout));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
-    ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {c.replicas, c.candidates, 4}, &graph, &stats),
+    ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {c.fanout, c.candidates, 4}, &graph, &stats),
               kBuilt);
     ASSERT_GE(graph.max_level, 2);
     EXPECT_GT(stats.level0.copies, 100u);

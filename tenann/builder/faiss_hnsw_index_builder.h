@@ -58,7 +58,7 @@ class HnswBuildStorage;
 /// Rows added after the first Flush() go through the parent
 /// (FaissIndexBuilderWithBuffer), straight into the quantized storage.
 ///
-/// With the writer options pipnn_replicas and pipnn_candidates the first Flush() builds the whole
+/// With the writer options pipnn_fanout and pipnn_candidates the first Flush() builds the whole
 /// graph in one batch with PiPNN (tenann/index/internal/pipnn) instead of inserting row by row. The
 /// index and its file are the same faiss HNSW either way. Rows then stay staged past the flush
 /// threshold until that Flush(), which falls back to insertion, in the batches Add() would have

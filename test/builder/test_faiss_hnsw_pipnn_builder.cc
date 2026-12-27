@@ -61,7 +61,7 @@ using Skip = GraphBuildInfo::PipnnSkip;
 enum Quantizer { kFlat = 0, kSQ4 = 1, kSQ8 = 2, kPQ = 3 };
 
 struct PipnnOptions {
-  int replicas = 48;
+  int fanout = 48;
   int candidates = 48;
   int min_rows = -1;  // not given
 };
@@ -86,7 +86,7 @@ IndexMeta MakeMeta(uint32_t dim, MetricType metric, int quantizer, const PipnnOp
   meta.index_writer_options()["write_index_cache"] = false;
   meta.index_writer_options()["cosine_backend"] = cosine_backend;
   if (pipnn != nullptr) {
-    meta.index_writer_options()["pipnn_replicas"] = pipnn->replicas;
+    meta.index_writer_options()["pipnn_fanout"] = pipnn->fanout;
     meta.index_writer_options()["pipnn_candidates"] = pipnn->candidates;
     if (pipnn->min_rows >= 0) meta.index_writer_options()["pipnn_min_rows"] = pipnn->min_rows;
   }
@@ -304,7 +304,7 @@ TEST_F(FaissHnswPipnnBuilderTest, BuildsEveryStorageAndMetricInOneBatch) {
       EXPECT_TRUE(info.pipnn_requested);
       EXPECT_EQ(info.pipnn_skip, Skip::kNone);
       EXPECT_EQ(info.rows, static_cast<int64_t>(n));
-      EXPECT_EQ(info.replicas, 48);
+      EXPECT_EQ(info.fanout, 48);
       EXPECT_EQ(info.candidates, 48);
       EXPECT_STREQ(info.kernel, pipnn::BestKernels()->name);
       EXPECT_GT(info.blocks_per_row, 24.0);
@@ -674,29 +674,29 @@ TEST_F(FaissHnswPipnnBuilderTest, RowsAfterTheFirstFlushAreInserted) {
 }
 
 // PiPNN is asked for by giving both options above 0; values beyond their range are brought into
-// it, not refused. 3000 replicas are 255: a row is in 255 blocks at most, not in 1000.
+// it, not refused. A fanout of 3000 is 255: a row is in 255 blocks at most, not in 1000.
 TEST_F(FaissHnswPipnnBuilderTest, OptionsAreRoundedAndClamped) {
   const uint32_t dim = 8;
   const size_t n = 4096;
   const auto data = ClusteredVectors(n, dim, 18);
   struct Case {
-    int replicas, candidates, used_replicas, used_candidates;
+    int fanout, candidates, used_fanout, used_candidates;
   };
   for (const Case& c :
        {Case{47, 300, 48, 255}, Case{50, 48, 51, 48}, Case{1, 48, 3, 48}, Case{254, 48, 255, 48},
         Case{3000, 48, 255, 48}, Case{std::numeric_limits<int>::max(), 1, 255, 1}}) {
-    SCOPED_TRACE(std::to_string(c.replicas) + " / " + std::to_string(c.candidates));
-    const PipnnOptions pipnn{c.replicas, c.candidates, -1};
+    SCOPED_TRACE(std::to_string(c.fanout) + " / " + std::to_string(c.candidates));
+    const PipnnOptions pipnn{c.fanout, c.candidates, -1};
     const auto path = TempPath("options");
     const GraphBuildInfo info =
         Build(MakeMeta(dim, MetricType::kL2Distance, kFlat, &pipnn), data, dim, 1000, path);
     EXPECT_TRUE(info.pipnn_requested);
-    EXPECT_EQ(info.replicas, c.used_replicas);
+    EXPECT_EQ(info.fanout, c.used_fanout);
     EXPECT_EQ(info.candidates, c.used_candidates);
-    EXPECT_LE(info.blocks_per_row, c.used_replicas) << info.ToString();
+    EXPECT_LE(info.blocks_per_row, c.used_fanout) << info.ToString();
     // In range is not the same as good: with a third of a block per row, or a pool of one
     // candidate, the batch graph leaves most rows out of reach and the builder inserts them.
-    if (c.used_replicas >= 48 && c.used_candidates >= 48) {
+    if (c.used_fanout >= 48 && c.used_candidates >= 48) {
       EXPECT_EQ(info.method, Method::kPipnn) << info.ToString();
     } else {
       EXPECT_EQ(info.method, Method::kInsertion) << info.ToString();
@@ -708,17 +708,16 @@ TEST_F(FaissHnswPipnnBuilderTest, OptionsAreRoundedAndClamped) {
   // One of the two alone asks for nothing, and neither does a value that is not above 0.
   struct Unrequested {
     const char* what;
-    int replicas, candidates;  // 0 here: not given
+    int fanout, candidates;  // 0 here: not given
   };
   for (const Unrequested& u :
-       {Unrequested{"replicas alone", 48, 0}, Unrequested{"candidates alone", 0, 48},
-        Unrequested{"replicas 0", -1, 48}, Unrequested{"candidates 0", 48, -1},
+       {Unrequested{"fanout alone", 48, 0}, Unrequested{"candidates alone", 0, 48},
+        Unrequested{"fanout 0", -1, 48}, Unrequested{"candidates 0", 48, -1},
         Unrequested{"both negative", -9, -9}}) {
     SCOPED_TRACE(u.what);
     auto meta = MakeMeta(dim, MetricType::kL2Distance, kFlat, nullptr);
     // -1 stands for a given 0, -9 for itself.
-    if (u.replicas != 0)
-      meta.index_writer_options()["pipnn_replicas"] = u.replicas == -1 ? 0 : u.replicas;
+    if (u.fanout != 0) meta.index_writer_options()["pipnn_fanout"] = u.fanout == -1 ? 0 : u.fanout;
     if (u.candidates != 0) {
       meta.index_writer_options()["pipnn_candidates"] = u.candidates == -1 ? 0 : u.candidates;
     }
@@ -728,7 +727,7 @@ TEST_F(FaissHnswPipnnBuilderTest, OptionsAreRoundedAndClamped) {
     EXPECT_EQ(info.method, Method::kInsertion) << info.ToString();
     EXPECT_FALSE(info.pipnn_requested);
     EXPECT_EQ(info.pipnn_skip, Skip::kNone);
-    EXPECT_EQ(info.replicas, 0);
+    EXPECT_EQ(info.fanout, 0);
     std::remove(path.c_str());
   }
 }

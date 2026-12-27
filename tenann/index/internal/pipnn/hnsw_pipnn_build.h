@@ -33,8 +33,8 @@ namespace pipnn {
 constexpr size_t kMinRows = 4096;
 /// Integer distances are 32 bits: 255^2 per dimension.
 constexpr size_t kMaxDim = 32768;
-/// The top fan-out is a third of the replicas, and a split has 4 centers per fan-out, 1000 at most.
-constexpr int kMaxReplicas = 255;
+/// The top level's fan-out is a third of this, and a split has 4 centers per fan-out, 1000 at most.
+constexpr int kMaxFanout = 255;
 /// The repair links one row at a time, each at the cost of an insertion, on one thread. With more
 /// than one row in this many unreachable after the batch build, the batch graph is given up:
 /// insertion on T threads takes the time of rows / T of them. On 12 datasets where the batch graph
@@ -42,11 +42,11 @@ constexpr int kMaxReplicas = 255;
 constexpr size_t kMaxUnreachedShare = 64;
 
 struct HnswPipnnParams {
-  /// Three times the top-level fan-out: a multiple of 3, 3..kMaxReplicas. A row is in that many
+  /// Three times the top-level fan-out: a multiple of 3, 3..kMaxFanout. A row is in that many
   /// blocks at most, and in fewer the smaller the value: first-level groups that fit a block
   /// already are not split 3 ways again (67 blocks at 72 and 41 at 48, but 6.1 at 12 and 2.4 at 6,
   /// on 100,000 rows).
-  int replicas = 0;
+  int fanout = 0;
   /// Candidate pool per row, 1..kMaxCandidates.
   int candidates = 0;
   int threads = 1;

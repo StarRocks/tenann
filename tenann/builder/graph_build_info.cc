@@ -69,16 +69,16 @@ std::string GraphBuildInfo::ToString() const {
   if (pipnn_requested && method != Method::kPipnn) {
     out += std::string(" pipnn_skip=") + PipnnSkipName(pipnn_skip);
   }
-  if (replicas > 0) {
+  if (fanout > 0) {
     out.append(
         buf,
         written(snprintf(
             buf, sizeof(buf),
-            " replicas=%d candidates=%d kernel=%s median_pair_steps=%.1f blocks_per_row=%.1f "
+            " fanout=%d candidates=%d kernel=%s median_pair_steps=%.1f blocks_per_row=%.1f "
             "repeated_rows=%lld unreached_rows=%lld repaired_rows=%lld "
             "unreached_after_repair=%lld pipnn_s=%.3f encode_s=%.3f blocks_s=%.3f "
             "prune_s=%.3f backlinks_s=%.3f upper_levels_s=%.3f repair_s=%.3f",
-            replicas, candidates, kernel, median_pair_steps, blocks_per_row,
+            fanout, candidates, kernel, median_pair_steps, blocks_per_row,
             static_cast<long long>(repeated_rows), static_cast<long long>(unreached_rows),
             static_cast<long long>(repaired_rows), static_cast<long long>(unreached_after_repair),
             pipnn_seconds, encode_seconds, blocks_seconds, prune_seconds, backlinks_seconds,
