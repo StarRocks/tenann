@@ -36,15 +36,16 @@ namespace tenann {
 /// heap. While the graph is built it can serve distances from an 8-bit copy of the rows. Graph
 /// construction is bound by the latency of reading candidate vectors, and a quarter of the bytes
 /// roughly halves it; the stored vectors, the written index and search stay float. It serializes
-/// as a plain IndexFlat.
+/// as a plain IndexFlat. For inner product the 8-bit copy holds each row's direction, and its
+/// length as a float behind it: the distances are the products of the rows, lengths included.
 ///
 /// The codes are a view over that block, so the faiss calls that resize codes in place
 /// (remove_ids, merge_from, add_sa_codes) throw instead of asserting, and a copy of the index
 /// (faiss::clone_index) must not outlive it. Read it back from its serialized form instead.
 class HnswBuildStorage : public faiss::IndexFlat {
  public:
-  /// |normalized|: every value lies in [-1, 1], so the 8-bit range spans the rows' exact extremes;
-  /// other rows take what all but a few outlying rows need.
+  /// |normalized|: every value lies in [-1, 1], so for L2 the 8-bit range spans the rows' exact
+  /// extremes; other rows take what all but a few outlying rows need.
   HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric, MemoryAccountantPtr accountant,
                    bool int8_build, bool normalized);
   ~HnswBuildStorage() override;
@@ -84,6 +85,9 @@ class HnswBuildStorage : public faiss::IndexFlat {
   // bulk falls outside it. A non-finite value, or codes too coarse to tell the rows apart, turn the
   // 8-bit build off.
   void Encode(size_t from, size_t to);
+  // What a row is multiplied by before it is encoded: the inverse of its length for inner product,
+  // whose codes are of directions, and 1 for L2.
+  float EncodeFactor(size_t row) const;
   // Whether the codes of the first |rows| rows leave most pairs of them only a few steps apart.
   bool CodesTooCoarse(size_t rows) const;
   // Returns false if a value in the rows is not finite.
@@ -95,6 +99,7 @@ class HnswBuildStorage : public faiss::IndexFlat {
   MemoryAccountantPtr accountant_;
   uint8_t* rows_ = nullptr;  // float rows, capacity_ of them
   uint8_t* int8_ = nullptr;  // 8-bit codes, int8_capacity_ of them while int8_on_
+  size_t int8_stride_;       // bytes of a row there: its d codes, for inner product then its length
   bool int8_on_ = false;
   mutable bool int8_used_ = false;
   size_t capacity_ = 0;

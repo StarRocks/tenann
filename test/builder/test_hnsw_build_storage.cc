@@ -153,17 +153,19 @@ bool Build(const IndexMeta& meta, const std::vector<float>& data, uint32_t dim, 
   return int8_used;
 }
 
-// Exact top-k row ids over the (optionally normalized) rows that are not null.
+// Exact top-k row ids over the (optionally normalized) rows that are not null, by L2 or by inner
+// product.
 std::vector<int64_t> ExactTopK(std::vector<float> base, const std::vector<float>& queries,
                                uint32_t dim, size_t k, bool normalize,
-                               const std::vector<uint8_t>* nulls = nullptr) {
+                               const std::vector<uint8_t>* nulls = nullptr,
+                               bool inner_product = false) {
   const size_t n = base.size() / dim, nq = queries.size() / dim;
   std::vector<float> q = queries;
   if (normalize) {
     faiss::fvec_renorm_L2(dim, n, base.data());
     faiss::fvec_renorm_L2(dim, nq, q.data());
   }
-  faiss::IndexFlatL2 flat(dim);
+  faiss::IndexFlat flat(dim, inner_product ? faiss::METRIC_INNER_PRODUCT : faiss::METRIC_L2);
   faiss::IndexIDMap idmap(&flat);
   std::vector<int64_t> ids;
   std::vector<float> rows;
@@ -274,10 +276,11 @@ TEST_F(HnswBuildStorageTest, AccountantChargedForMappedRows) {
   const uint32_t dim = 32;
   const size_t n = 50000;
   auto data = ClusteredVectors(n, dim, 41);
-  auto accountant = std::make_shared<CountingAccountant>();
-  auto meta = MakeMeta(dim, MetricType::kCosineSimilarity, /*int8_build=*/true);
-  auto path = TempPath("accountant");
-  {
+  for (MetricType metric : {MetricType::kCosineSimilarity, MetricType::kInnerProduct}) {
+    SCOPED_TRACE(static_cast<int>(metric));
+    auto accountant = std::make_shared<CountingAccountant>();
+    auto meta = MakeMeta(dim, metric, /*int8_build=*/true);
+    auto path = TempPath("accountant");
     auto builder = IndexFactory::CreateBuilderFromMeta(meta);
     builder->SetFlushThresholdRows(20000);
     builder->SetMemoryAccountant(accountant);
@@ -289,7 +292,10 @@ TEST_F(HnswBuildStorageTest, AccountantChargedForMappedRows) {
     builder->Add({View(data, 0, n, dim)}, ids.data(), nulls.data());
     const int64_t rows_bytes = static_cast<int64_t>(n) * dim * sizeof(float);
     const int64_t codes_bytes =
-        HnswBuildStorage::Int8BuildSupported() ? static_cast<int64_t>(n) * dim : 0;
+        !HnswBuildStorage::Int8BuildSupported()
+            ? 0
+            : static_cast<int64_t>(n) *
+                  (dim + (metric == MetricType::kInnerProduct ? sizeof(float) : 0));
     builder->Flush();
     const int64_t page = sysconf(_SC_PAGESIZE);
     // The finished build keeps only the pages its rows need; the 8-bit codes are released.
@@ -297,9 +303,10 @@ TEST_F(HnswBuildStorageTest, AccountantChargedForMappedRows) {
     EXPECT_GE(accountant->peak.load(), rows_bytes + codes_bytes);
     EXPECT_LE(accountant->peak.load(), (rows_bytes + codes_bytes) * 1.15 + (2 << 20));
     builder->Close();
+    builder.reset();
+    EXPECT_EQ(accountant->current.load(), 0);
+    std::remove(path.c_str());
   }
-  EXPECT_EQ(accountant->current.load(), 0);
-  std::remove(path.c_str());
 }
 
 TEST_F(HnswBuildStorageTest, NullRowsSkippedAndRowIdsKept) {
@@ -351,17 +358,22 @@ TEST_F(HnswBuildStorageTest, Int8BuildRecallMatchesFloatBuild) {
   struct Case {
     MetricType metric;
     uint32_t dim;  // 37: exercises the kernels' scalar tail
+    const char* cosine_backend = "l2";
   };
-  for (Case c : {Case{MetricType::kCosineSimilarity, 64}, Case{MetricType::kL2Distance, 37}}) {
-    SCOPED_TRACE(static_cast<int>(c.metric));
+  for (Case c : {Case{MetricType::kCosineSimilarity, 64}, Case{MetricType::kL2Distance, 37},
+                 Case{MetricType::kInnerProduct, 37},
+                 Case{MetricType::kCosineSimilarity, 64, "inner_product"}}) {
+    SCOPED_TRACE(std::to_string(static_cast<int>(c.metric)) + " " + c.cosine_backend);
     const size_t n = 8000, k = 10;
     auto data = ManifoldVectors(n, c.dim, 5, 11);
     auto queries = ManifoldVectors(200, c.dim, 5, 12);
     const bool cosine = c.metric == MetricType::kCosineSimilarity;
-    auto truth = ExactTopK(data, queries, c.dim, k, cosine);
+    auto truth =
+        ExactTopK(data, queries, c.dim, k, cosine, nullptr, c.metric == MetricType::kInnerProduct);
     float recall[2];
     for (int int8 = 0; int8 < 2; int8++) {
       auto meta = MakeMeta(c.dim, c.metric, int8 == 1);
+      meta.index_writer_options()["cosine_backend"] = c.cosine_backend;
       auto path = TempPath("recall");
       EXPECT_EQ(Build(meta, data, c.dim, 3000, path), int8 == 1);
       // A small ef keeps recall below 1, where a worse graph shows.
@@ -372,6 +384,60 @@ TEST_F(HnswBuildStorageTest, Int8BuildRecallMatchesFloatBuild) {
     EXPECT_GE(recall[1], recall[0] - 0.02f) << "float " << recall[0] << " int8 " << recall[1];
     printf("metric %d dim %u: recall@10 float build %.4f, int8 build %.4f\n",
            static_cast<int>(c.metric), c.dim, recall[0], recall[1]);
+  }
+}
+
+// By inner product the build compares the rows as they are: lengths from 0.01 to 100 and a zero row
+// take part in full, and only the directions are rounded.
+TEST_F(HnswBuildStorageTest, Int8InnerProductsKeepTheLengths) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  for (uint32_t dim : {24u, 100u, 768u}) {
+    SCOPED_TRACE(dim);
+    const size_t n = 2000;
+    auto data = ManifoldVectors(n, dim, 5, 21);
+    std::mt19937 rng(22);
+    std::uniform_real_distribution<float> exponent(-2, 2);
+    for (size_t i = 0; i < n; i++) {
+      const float length = i == 7 ? 0 : std::pow(10.0f, exponent(rng));
+      const float norm = std::sqrt(faiss::fvec_norm_L2sqr(&data[i * dim], dim));
+      for (uint32_t j = 0; j < dim; j++) data[i * dim + j] *= length / norm;
+    }
+    // Rows 1001 to 1999 point where rows 1 to 999 do, and are 10 times as long.
+    for (size_t i = 1; i < 1000; i++) {
+      for (uint32_t j = 0; j < dim; j++) data[(1000 + i) * dim + j] = 10 * data[i * dim + j];
+    }
+    HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true,
+                             /*normalized=*/false);
+    storage.add(n, data.data());
+    std::unique_ptr<faiss::DistanceComputer> dis(storage.get_distance_computer());
+    ASSERT_TRUE(storage.int8_used());
+
+    const auto length = [&](const float* x) { return std::sqrt(faiss::fvec_norm_L2sqr(x, dim)); };
+    // Once a row of the storage, once a query of its own.
+    const std::vector<float> outside(&data[3 * dim], &data[4 * dim]);
+    const float* stored = storage.get_xb() + 3 * dim;
+    for (const float* q : {stored, outside.data()}) {
+      dis->set_query(q);
+      for (size_t i = 0; i < n; i += 4) {
+        float four[4];
+        dis->distances_batch_4(i, i + 1, i + 2, i + 3, four[0], four[1], four[2], four[3]);
+        for (size_t t = 0; t < 4; t++) {
+          const float* y = &data[(i + t) * dim];
+          const float exact = faiss::fvec_inner_product(q, y, dim);
+          ASSERT_NEAR(four[t], exact, 0.03f * length(q) * length(y)) << "row " << i + t;
+          ASSERT_EQ((*dis)(i + t), four[t]) << "row " << i + t;
+          ASSERT_EQ(dis->symmetric_dis(3, i + t), four[t]) << "row " << i + t;
+        }
+      }
+      EXPECT_EQ((*dis)(7), 0.0f) << "the zero row";
+      for (size_t i = 1; i < 1000; i++) {
+        if (i == 7) continue;
+        const float near = (*dis)(i), far = (*dis)(1000 + i);
+        ASSERT_NEAR(far, 10 * near, 0.02f * length(q) * length(&data[(1000 + i) * dim])) << i;
+      }
+    }
   }
 }
 
@@ -403,6 +469,36 @@ TEST_F(HnswBuildStorageTest, Int8RangeWidensForLaterBatches) {
   // costs ~10.
   EXPECT_GE(recall[1], recall[0] - 0.05f) << "float " << recall[0] << " int8 " << recall[1];
   printf("widened range: recall@10 float build %.4f, int8 build %.4f\n", recall[0], recall[1]);
+}
+
+// Rows of a later batch 20 times as long, by inner product: they do not cost the short rows of the
+// first batch their codes, as the range is one of directions.
+TEST_F(HnswBuildStorageTest, Int8InnerProductBuildTakesRowsOfAnyLength) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 32;
+  const size_t n = 6000, k = 10;
+  auto data = ManifoldVectors(n, dim, 5, 31);
+  std::mt19937 rng(33);
+  std::uniform_real_distribution<float> wide(0.5f, 1.5f);
+  for (size_t i = 0; i < n; i++) {
+    const float norm = std::sqrt(faiss::fvec_norm_L2sqr(&data[i * dim], dim));
+    const float length = wide(rng) * (i < n / 2 ? 1 : 20);
+    for (uint32_t j = 0; j < dim; j++) data[i * dim + j] *= length / norm;
+  }
+  auto queries = ManifoldVectors(200, dim, 5, 32);
+  auto truth = ExactTopK(data, queries, dim, k, false, nullptr, /*inner_product=*/true);
+  float recall[2];
+  for (int int8 = 0; int8 < 2; int8++) {
+    auto meta = MakeMeta(dim, MetricType::kInnerProduct, int8 == 1);
+    auto path = TempPath("lengths");
+    EXPECT_EQ(Build(meta, data, dim, 2000, path), int8 == 1);
+    recall[int8] = Recall(meta, path, queries, dim, k, truth, /*ef_search=*/10);
+    std::remove(path.c_str());
+  }
+  EXPECT_GE(recall[1], recall[0] - 0.03f) << "float " << recall[0] << " int8 " << recall[1];
+  printf("uneven lengths: recall@10 float build %.4f, int8 build %.4f\n", recall[0], recall[1]);
 }
 
 // A couple of corrupt rows far outside the rest must not set the 8-bit range: stretched over them,
@@ -482,6 +578,9 @@ TEST_F(HnswBuildStorageTest, Int8BuildGivesWayWhenItsCodesAreTooCoarse) {
     auto path = TempPath("coarse");
     EXPECT_EQ(Build(meta, data, dim, 2000, path), shared == 10.0f) << "8-bit distances used";
     EXPECT_GE(Recall(meta, path, queries, dim, k, truth, /*ef_search=*/10), 0.9f);
+    // The directions of such rows are as close together.
+    meta = MakeMeta(dim, MetricType::kInnerProduct, /*int8_build=*/true);
+    EXPECT_EQ(Build(meta, data, dim, 2000, path), shared == 10.0f) << "8-bit products used";
     std::remove(path.c_str());
   }
 }
@@ -540,6 +639,75 @@ TEST_F(HnswBuildStorageTest, Int8BuildFallsBackOnNonFinite) {
   std::iota(truth.begin(), truth.end(), 1900);
   EXPECT_GE(Recall(meta, path, self, dim, 1, truth), 0.95f);
   std::remove(path.c_str());
+}
+
+// By inner product a length beyond a float ends the 8-bit build as a non-finite value does.
+TEST_F(HnswBuildStorageTest, Int8InnerProductBuildFallsBackOnNonFinite) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 16;
+  const size_t n = 3000;
+  for (float bad : {INFINITY, NAN, 3e38f}) {
+    SCOPED_TRACE(bad);
+    auto data = ManifoldVectors(n, dim, 5, 61);
+    std::fill_n(&data[1500 * dim], dim, bad);
+    HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true,
+                             /*normalized=*/false);
+    storage.add(1000, data.data());
+    std::unique_ptr<faiss::DistanceComputer> before(storage.get_distance_computer());
+    before->set_query(storage.get_xb());
+    const float* x = data.data();
+    const float exact = faiss::fvec_inner_product(x, x + dim, dim);
+    EXPECT_NE((*before)(1), exact) << "from codes";
+    storage.add(2000, data.data() + 1000 * dim);
+    std::unique_ptr<faiss::DistanceComputer> after(storage.get_distance_computer());
+    after->set_query(storage.get_xb());
+    EXPECT_FLOAT_EQ((*after)(1), exact) << "float again";
+  }
+}
+
+// Without room for the 8-bit copy, at the start or when it has to grow, the build goes on in float
+// with every row, and all that was charged is released.
+TEST_F(HnswBuildStorageTest, Int8BuildGoesOnInFloatWithoutRoomForItsCopy) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  struct FailingAccountant : CountingAccountant {
+    explicit FailingAccountant(int nth) : fail_at(nth) {}
+    void Charge(int64_t bytes) override {
+      if (++charges == fail_at) throw std::runtime_error("no memory");
+      CountingAccountant::Charge(bytes);
+    }
+    int fail_at, charges = 0;
+  };
+  const uint32_t dim = 16;
+  const size_t n = 9000, k = 10;
+  const auto data = ManifoldVectors(n, dim, 5, 71);
+  const auto queries = ManifoldVectors(100, dim, 5, 72);
+  for (MetricType metric : {MetricType::kL2Distance, MetricType::kInnerProduct}) {
+    const bool inner_product = metric == MetricType::kInnerProduct;
+    const auto truth = ExactTopK(data, queries, dim, k, false, nullptr, inner_product);
+    const auto plain_path = TempPath("room");
+    const auto plain = MakeMeta(dim, metric, /*int8_build=*/false);
+    Build(plain, data, dim, 3000, plain_path);
+    const float recall = Recall(plain, plain_path, queries, dim, k, truth);
+    std::remove(plain_path.c_str());
+    // Charges alternate: the rows, then their 8-bit copy.
+    for (int nth : {2, 4}) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(metric)) + " charge " + std::to_string(nth));
+      const auto meta = MakeMeta(dim, metric, /*int8_build=*/true);
+      const auto path = TempPath("no_room");
+      const auto accountant = std::make_shared<FailingAccountant>(nth);
+      EXPECT_EQ(Build(meta, data, dim, 3000, path, nullptr, accountant), nth > 2);
+      EXPECT_GE(accountant->charges, nth);
+      EXPECT_EQ(accountant->current.load(), 0);
+      std::unique_ptr<faiss::Index> index(faiss::read_index(path.c_str()));
+      EXPECT_EQ(index->ntotal, static_cast<faiss::idx_t>(n));
+      EXPECT_GE(Recall(meta, path, queries, dim, k, truth), recall - 0.02f) << "float " << recall;
+      std::remove(path.c_str());
+    }
+  }
 }
 
 // Every SIMD kernel this CPU has must give the scalar result exactly: tails of every width, codes
@@ -828,8 +996,8 @@ TEST_F(HnswBuildStorageTest, QuantizedIndexAsFaissBuildsIt) {
       Build(meta, data, dim, /*flush_rows=*/2500, staged);
       FaissQuantizedBuild(data, dim, metric, q, native);
       ExpectQuantizedIndex(staged, q, n);
-      // PQ builds its graph on the rows; SQ8 and SQ4 on their codes through the folded kernels, faiss' distances up
-      // to rounding, so a tie may link differently.
+      // PQ builds its graph on the rows; SQ8 and SQ4 on their codes through the folded kernels,
+      // faiss' distances up to rounding, so a tie may link differently.
       if (q.type == ScalarQuantizerType::kPQ || q.type == ScalarQuantizerType::kSQ8 ||
           q.type == ScalarQuantizerType::kSQ4) {
         EXPECT_GE(Recall(meta, staged, queries, dim, k, truth),
