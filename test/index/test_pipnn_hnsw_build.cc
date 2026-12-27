@@ -369,6 +369,41 @@ TEST_P(PipnnHnswBuildTest, TheFirstLinkIsTheNearestRowByTheMetric) {
   EXPECT_LT(same, n / 2);
 }
 
+// The scale of the rows does not matter, down to values whose code step is too small to square in a
+// float: with keys that are all 0 a pool would keep the lowest row ids, not the nearest rows.
+TEST_P(PipnnHnswBuildTest, TheFirstLinkIsTheNearestRowAtAnyScale) {
+  const size_t n = 1000, d = 24;
+  const std::vector<float> rows = RowsOfLengthsAround1(n, d, 9, 0.15f);
+  for (bool inner_product : {false, true}) {
+    faiss::IndexFlat flat(d, inner_product ? faiss::METRIC_INNER_PRODUCT : faiss::METRIC_L2);
+    flat.add(n, rows.data());
+    std::vector<float> dist(n * 2);
+    std::vector<faiss::idx_t> ids(n * 2);
+    flat.search(n, rows.data(), 2, dist.data(), ids.data());
+    for (float scale : {1.f, 1e-15f, 1e-18f, 1e-19f, 1e-20f}) {
+      std::vector<float> x(rows);
+      for (auto& v : x) v *= scale;
+      LayerParams params;
+      params.degree = 32;
+      params.top_fanout = 16;
+      params.candidates = 4;
+      params.inner_product = inner_product;
+      params.check_rows = true;
+      params.seed = 5;
+      params.threads = 4;
+      LayerGraph graph;
+      LayerStats stats;
+      ASSERT_EQ(BuildLayer(*k_, x.data(), n, d, params, &graph, &stats), LayerResult::kBuilt);
+      size_t first = 0;
+      for (size_t i = 0; i < n; i++) {
+        first +=
+            graph.links[i * 32] == (ids[i * 2] == faiss::idx_t(i) ? ids[i * 2 + 1] : ids[i * 2]);
+      }
+      EXPECT_GE(first, n * 95 / 100) << (inner_product ? "inner product" : "L2") << " at " << scale;
+    }
+  }
+}
+
 // Lengths that spread more than kMaxLengthSpread end an inner product build before it encodes a
 // row. By L2 they do not matter, and zero rows do not count.
 TEST_P(PipnnHnswBuildTest, LeavesInnerProductRowsOfUnevenLengthsToTheCaller) {

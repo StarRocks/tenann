@@ -54,7 +54,7 @@ struct Rows8 {
   std::unique_ptr<int32_t[]> sum;      // sum of q
   std::unique_ptr<int32_t[]> ip_term;  // inner product: the pair terms; null for L2
   float mid = 0, scale = 1;            // a code is round((x - center - mid) * scale)
-  float inv_scale2 = 1;                // integer distance to the float one
+  float inv_scale2 = 1;                // integer distance to the float one, or 1: see EncodeRows
 
   const int8_t* row(size_t i) const { return codes.get() + i * stride; }
   const int32_t* pair_terms() const { return ip_term != nullptr ? ip_term.get() : norm.get(); }
