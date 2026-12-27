@@ -37,7 +37,7 @@ struct GraphBuildInfo {
     kNone,
     /// Fewer rows than pipnn_min_rows, or than the 4096 the partition needs.
     kTooFewRows,
-    /// Inner product: only L2 and cosine rows can be compared by L2.
+    /// Rows of a cosine index that are not known to be unit rows.
     kMetric,
     /// No AVX2 and FMA.
     kCpu,
@@ -46,7 +46,9 @@ struct GraphBuildInfo {
     kStorage,
     /// Rows added to an index that has a graph already.
     kNotFirstBuild,
-    /// A value that is not finite, rows that are all the same, or a value range with no width.
+    /// A value that is not finite, rows that are all the same, a value range with no width, or
+    /// inner
+    /// products beyond 32 bits of code steps.
     kUnencodableRows,
     /// The temporary memory of the batch build could not be allocated.
     kNoMemory,
@@ -57,6 +59,10 @@ struct GraphBuildInfo {
     /// After the batch build more than 1 row in 64 could not be reached from the entry point
     /// (unreached_rows); linking them one at a time would cost more than insertion.
     kUnreachedRows,
+    /// Inner product: the lengths of the rows spread more than 10% (length_spread). The nearest
+    /// rows
+    /// are then the longest ones rather than close ones, and the batch build looks for close ones.
+    kUnevenLengths,
   };
 
   Method method = Method::kNone;
@@ -79,6 +85,8 @@ struct GraphBuildInfo {
   const char* kernel = "";
   /// The median distance of two rows in code steps.
   double median_pair_steps = 0;
+  /// Inner product: the standard deviation of the rows' lengths over their mean; 0 otherwise.
+  double length_spread = 0;
   double blocks_per_row = 0;
   /// Rows with the content of an earlier row, linked behind it.
   int64_t repeated_rows = 0;

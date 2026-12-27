@@ -245,11 +245,13 @@ IndexBuilder& FaissHnswIndexBuilder::Flush() {
 }
 
 GraphBuildInfo::PipnnSkip FaissHnswIndexBuilder::PipnnSkipAtOpen() const {
-  // Rows are compared by L2: right for L2 rows and for unit rows of a cosine index, not for inner
-  // product.
-  const bool l2_order = common_params_.metric_type == MetricType::kL2Distance ||
-                        (common_params_.metric_type == MetricType::kCosineSimilarity && unit_rows_);
-  if (!l2_order) return GraphBuildInfo::PipnnSkip::kMetric;
+  // Rows are compared by inner product, or by L2: right for L2 rows and unit rows of a cosine
+  // index.
+  const bool comparable =
+      common_params_.metric_type == MetricType::kInnerProduct ||
+      common_params_.metric_type == MetricType::kL2Distance ||
+      (common_params_.metric_type == MetricType::kCosineSimilarity && unit_rows_);
+  if (!comparable) return GraphBuildInfo::PipnnSkip::kMetric;
   if (pipnn::BestKernels() == nullptr) return GraphBuildInfo::PipnnSkip::kCpu;
   if (build_storage_ == nullptr || static_cast<size_t>(common_params_.dim) > pipnn::kMaxDim) {
     return GraphBuildInfo::PipnnSkip::kStorage;
@@ -292,6 +294,7 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
     params.fanout = (fanout + 1) / 3 * 3;
     params.candidates =
         std::min(std::max(index_writer_options_.pipnn_candidates, 1), pipnn::kMaxCandidates);
+    params.inner_product = common_params_.metric_type == MetricType::kInnerProduct;
     params.threads = omp_get_max_threads();
     info.fanout = params.fanout;
     info.candidates = params.candidates;
@@ -314,6 +317,9 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
       case pipnn::HnswPipnnResult::kCoarseCodes:
         info.pipnn_skip = GraphBuildInfo::PipnnSkip::kCoarseCodes;
         break;
+      case pipnn::HnswPipnnResult::kUnevenLengths:
+        info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnevenLengths;
+        break;
       case pipnn::HnswPipnnResult::kTooManyUnreached:
         info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnreachedRows;
         break;
@@ -330,6 +336,7 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
   // What the batch build did, also where it gave up: the caller logs why and at what cost.
   info.pipnn_seconds = Seconds() - t0;
   info.median_pair_steps = stats.level0.pair_steps;
+  info.length_spread = stats.level0.length_spread;
   info.blocks_per_row = static_cast<double>(stats.level0.block_rows) / n;
   info.repeated_rows = stats.level0.copies;
   info.unreached_rows = stats.unreached_rows;

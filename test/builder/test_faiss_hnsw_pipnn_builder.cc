@@ -139,6 +139,27 @@ std::vector<float> UnevenLengthRows(size_t n, uint32_t dim, int seed) {
   return v;
 }
 
+// |data| with its rows scaled to lengths within 10% of 1, a spread PiPNN takes by inner product.
+std::vector<float> LengthsAround1(std::vector<float> data, uint32_t dim) {
+  std::mt19937 rng(77);
+  std::uniform_real_distribution<float> lengths(0.9f, 1.1f);
+  faiss::fvec_renorm_L2(dim, data.size() / dim, data.data());
+  for (size_t i = 0; i < data.size(); i += dim) {
+    const float length = lengths(rng);
+    for (uint32_t j = 0; j < dim; j++) data[i + j] *= length;
+  }
+  return data;
+}
+
+// Rows a third of which are half as long again as the others.
+std::vector<float> UnevenLengths(size_t n, uint32_t dim, int seed) {
+  auto data = LengthsAround1(ClusteredVectors(n, dim, seed), dim);
+  for (size_t i = 0; i < n; i += 3) {
+    for (uint32_t j = 0; j < dim; j++) data[i * dim + j] *= 1.5f;
+  }
+  return data;
+}
+
 // 20 clusters, each far tighter than the gaps between them: islands for a graph of nearest rows.
 std::vector<float> IslandVectors(size_t n, uint32_t dim, int seed) {
   std::mt19937 rng(seed);
@@ -279,9 +300,7 @@ class FaissHnswPipnnBuilderTest : public ::testing::Test {
 TEST_F(FaissHnswPipnnBuilderTest, BuildsEveryStorageAndMetricInOneBatch) {
   const uint32_t dim = 32;
   const size_t n = 12000, nq = 200, flush = 5000;
-  auto all = ClusteredVectors(n + nq, dim, 11);
-  const std::vector<float> queries(all.begin() + n * dim, all.end());
-  all.resize(n * dim);
+  const auto clustered = ClusteredVectors(n + nq, dim, 11);
   const PipnnOptions pipnn;
 
   struct Case {
@@ -290,7 +309,12 @@ TEST_F(FaissHnswPipnnBuilderTest, BuildsEveryStorageAndMetricInOneBatch) {
   };
   for (const Case& c :
        {Case{MetricType::kL2Distance, "l2"}, Case{MetricType::kCosineSimilarity, "l2"},
-        Case{MetricType::kCosineSimilarity, "inner_product"}}) {
+        Case{MetricType::kCosineSimilarity, "inner_product"},
+        Case{MetricType::kInnerProduct, "l2"}}) {
+    const bool inner_product = c.metric == MetricType::kInnerProduct;
+    auto all = inner_product ? LengthsAround1(clustered, dim) : clustered;
+    const std::vector<float> queries(all.begin() + n * dim, all.end());
+    all.resize(n * dim);
     const auto truth = ExactTopK(all, queries, dim, 10, c.metric);
     for (int quantizer : {kFlat, kSQ8, kSQ4, kPQ}) {
       SCOPED_TRACE("metric " + std::to_string(c.metric) + " backend " + c.cosine_backend +
@@ -307,6 +331,7 @@ TEST_F(FaissHnswPipnnBuilderTest, BuildsEveryStorageAndMetricInOneBatch) {
       EXPECT_EQ(info.fanout, 48);
       EXPECT_EQ(info.candidates, 48);
       EXPECT_STREQ(info.kernel, pipnn::BestKernels()->name);
+      EXPECT_NEAR(info.length_spread, inner_product ? 0.058 : 0, 0.003);
       EXPECT_GT(info.blocks_per_row, 24.0);
       EXPECT_LE(info.blocks_per_row, 48.0);
       EXPECT_GT(info.build_seconds, 0.0);
@@ -402,7 +427,11 @@ TEST_F(FaissHnswPipnnBuilderTest, SameFileWhateverTheThreadCount) {
   for (size_t i = 500; i < n; i += 211) std::copy_n(&data[(i - 300) * dim], dim, &data[i * dim]);
   std::fill(data.begin() + 7000 * dim, data.begin() + 7040 * dim, 0.f);
   const PipnnOptions pipnn{48, 30, -1};
-  for (MetricType metric : {MetricType::kL2Distance, MetricType::kCosineSimilarity}) {
+  auto even = LengthsAround1(data, dim);  // zero rows stay zero
+  for (size_t i = 500; i < n; i += 211) std::copy_n(&even[(i - 300) * dim], dim, &even[i * dim]);
+  for (MetricType metric :
+       {MetricType::kL2Distance, MetricType::kCosineSimilarity, MetricType::kInnerProduct}) {
+    const auto& rows = metric == MetricType::kInnerProduct ? even : data;
     for (int quantizer : {kFlat, kSQ8}) {
       SCOPED_TRACE("metric " + std::to_string(metric) + " quantizer " + std::to_string(quantizer));
       const auto meta = MakeMeta(dim, metric, quantizer, &pipnn, "inner_product");
@@ -411,7 +440,7 @@ TEST_F(FaissHnswPipnnBuilderTest, SameFileWhateverTheThreadCount) {
       for (int threads : {1, 8}) {
         OmpThreads omp(threads);
         const auto path = TempPath("threads");
-        const GraphBuildInfo info = Build(meta, data, dim, 4000, path);
+        const GraphBuildInfo info = Build(meta, rows, dim, 4000, path);
         ASSERT_EQ(info.method, Method::kPipnn) << info.ToString();
         EXPECT_GT(info.repeated_rows, 40);
         files[i++] = ReadFile(path);
@@ -467,7 +496,7 @@ TEST_F(FaissHnswPipnnBuilderTest, TooFewRowsBuildTheGraphInsertionBuilds) {
 
 // What rules PiPNN out when the builder is opened leaves the build exactly as it is without the
 // options: rows join the graph at every flush threshold, and the file is the same.
-TEST_F(FaissHnswPipnnBuilderTest, MetricCpuAndDimensionFallBackAtOpen) {
+TEST_F(FaissHnswPipnnBuilderTest, CpuAndDimensionFallBackAtOpen) {
   OmpThreads one(1);
   const PipnnOptions pipnn;
   struct Case {
@@ -479,7 +508,7 @@ TEST_F(FaissHnswPipnnBuilderTest, MetricCpuAndDimensionFallBackAtOpen) {
     Skip skip;
   };
   for (const Case& c :
-       {Case{"inner product", MetricType::kInnerProduct, 24, 6000, nullptr, Skip::kMetric},
+       {Case{"no AVX2, inner product", MetricType::kInnerProduct, 24, 6000, "none", Skip::kCpu},
         Case{"no AVX2", MetricType::kL2Distance, 24, 6000, "none", Skip::kCpu},
         Case{"no AVX2, cosine", MetricType::kCosineSimilarity, 24, 6000, "none", Skip::kCpu},
         Case{"too many dimensions", MetricType::kL2Distance, 32769, 40, nullptr, Skip::kStorage}}) {
@@ -517,9 +546,10 @@ TEST_F(FaissHnswPipnnBuilderTest, MetricCpuAndDimensionFallBackAtOpen) {
   }
 }
 
-// Two shapes of rows a batch build is no good for, found in the middle of Flush(): rows the codes
-// can't tell apart, found from the codes before a block is built, and rows whose batch graph leaves
-// most of them out of reach, found before the repair would link them one at a time. Either way the
+// Rows a batch build is no good for, found in the middle of Flush(): rows the codes can't tell
+// apart, found from the codes before a block is built; inner product rows of uneven lengths, found
+// before they are encoded; and rows whose batch graph leaves most of them out of reach, found
+// before the repair would link them one at a time. Either way the
 // graph is built by insertion, in the batches Add() would have built and with the storage's own
 // 8-bit distances: with one thread the file is byte for byte that of a build without the options,
 // and the time is that build's plus a part of it, not a multiple.
@@ -539,6 +569,8 @@ TEST_F(FaissHnswPipnnBuilderTest, RowsABatchBuildIsNoGoodForEndInInsertion) {
        MetricType::kCosineSimilarity, Skip::kCoarseCodes},
       {"rows of very uneven lengths, L2", 65, UnevenLengthRows(n, 65, 21), MetricType::kL2Distance,
        Skip::kCoarseCodes},
+      {"rows of very uneven lengths, inner product", 65, UnevenLengths(n, 65, 23),
+       MetricType::kInnerProduct, Skip::kUnevenLengths},
       {"islands", 24, IslandVectors(n, 24, 22), MetricType::kL2Distance, Skip::kUnreachedRows},
   };
   for (const Case& c : cases) {
@@ -557,8 +589,12 @@ TEST_F(FaissHnswPipnnBuilderTest, RowsABatchBuildIsNoGoodForEndInInsertion) {
       EXPECT_EQ(info.pipnn_skip, c.skip) << info.ToString();
       EXPECT_EQ(info.rows, static_cast<int64_t>(n));
       EXPECT_EQ(info.repaired_rows, 0) << "no row is linked one at a time";
-      EXPECT_GT(info.median_pair_steps, 0.0);
-      if (c.skip == Skip::kCoarseCodes) {
+      if (c.skip == Skip::kUnevenLengths) {
+        EXPECT_GT(info.length_spread, 0.1) << info.ToString();
+        EXPECT_EQ(info.median_pair_steps, 0.0) << "given up before the rows are encoded";
+        EXPECT_EQ(info.blocks_per_row, 0.0) << info.ToString();
+      } else if (c.skip == Skip::kCoarseCodes) {
+        EXPECT_GT(info.median_pair_steps, 0.0);
         EXPECT_LT(info.median_pair_steps, 32.0) << info.ToString();
         EXPECT_EQ(info.blocks_seconds, 0.0) << "given up before the first block";
         EXPECT_EQ(info.blocks_per_row, 0.0) << info.ToString();
