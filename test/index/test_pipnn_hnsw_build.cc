@@ -60,6 +60,21 @@ std::vector<float> ClusteredRows(size_t n, size_t d, int seed, size_t clusters =
   return x;
 }
 
+// Clustered rows scaled to lengths within |spread| of 1 either way, evenly drawn: a standard
+// deviation of spread / sqrt(3).
+std::vector<float> RowsOfLengthsAround1(size_t n, size_t d, int seed, float spread) {
+  std::vector<float> x = ClusteredRows(n, d, seed);
+  std::mt19937 rng(seed + 1);
+  std::uniform_real_distribution<float> lengths(1 - spread, 1 + spread);
+  for (size_t i = 0; i < n; i++) {
+    float norm = 0;
+    for (size_t j = 0; j < d; j++) norm += x[i * d + j] * x[i * d + j];
+    const float scale = lengths(rng) / std::sqrt(norm);
+    for (size_t j = 0; j < d; j++) x[i * d + j] *= scale;
+  }
+  return x;
+}
+
 // Unit rows of a reduction of inner product search to cosine, (y, sqrt(1 - |y|^2)), from items of
 // very uneven weight: |y| is 0.02, but for one row in a hundred, where it is 1. All but 0.04% of
 // the squared length of the others is the last coordinate. Coded around their center the rows
@@ -196,9 +211,10 @@ size_t CountUnreached(const faiss::HNSW& hnsw, size_t n) {
 
 // Recall@10 of the graph over the float rows, searched by faiss, against the exact results.
 double Recall(const std::vector<float>& x, size_t d, faiss::HNSW graph, int M,
-              const std::vector<float>& queries, int ef_search = 64) {
+              const std::vector<float>& queries, int ef_search = 64,
+              faiss::MetricType metric = faiss::METRIC_L2) {
   const size_t n = x.size() / d, nq = queries.size() / d;
-  faiss::IndexHNSWFlat index(int(d), M);
+  faiss::IndexHNSWFlat index(int(d), M, metric);
   index.storage->add(n, x.data());
   index.ntotal = n;
   index.hnsw = std::move(graph);
@@ -206,7 +222,7 @@ double Recall(const std::vector<float>& x, size_t d, faiss::HNSW graph, int M,
   std::vector<float> dist(nq * 10), exact_dist(nq * 10);
   std::vector<faiss::idx_t> ids(nq * 10), exact(nq * 10);
   index.search(nq, queries.data(), 10, dist.data(), ids.data());
-  faiss::IndexFlatL2 flat(d);
+  faiss::IndexFlat flat(d, metric);
   flat.add(n, x.data());
   flat.search(nq, queries.data(), 10, exact_dist.data(), exact.data());
   size_t hit = 0;
@@ -276,6 +292,105 @@ TEST_P(PipnnHnswBuildTest, BuildsAGraphThatSearchesAsWellAsInsertion) {
                          int32_t(nn[i * 2 + 1])) > 0;
   }
   EXPECT_GT(linked, sample * 9 / 10);
+}
+
+// Rows whose lengths spread 5.8%, compared by inner product: searches find what they find in the
+// inserted graph, and the graph does not depend on the thread count.
+TEST_P(PipnnHnswBuildTest, BuildsAnInnerProductGraphThatSearchesAsWellAsInsertion) {
+  const size_t n = 20000, d = 48;
+  const int M = 16;
+  const auto kIp = faiss::METRIC_INNER_PRODUCT;
+  std::vector<float> x = RowsOfLengthsAround1(n + 200, d, 1, 0.1f);
+  const std::vector<float> queries(x.begin() + n * d, x.end());
+  x.resize(n * d);
+  faiss::IndexHNSWFlat inserted(int(d), M, kIp);
+  inserted.hnsw.efConstruction = 40;
+  inserted.add(n, x.data());
+  const double inserted_recall = Recall(x, d, inserted.hnsw, M, queries, 64, kIp);
+
+  faiss::HNSW reference;
+  for (int threads : {1, 8}) {
+    faiss::HNSW graph(inserted.hnsw);
+    graph.reset();
+    ASSERT_TRUE(graph.is_similarity);
+    HnswPipnnStats stats;
+    ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, threads, true}, &graph, &stats), kBuilt);
+    EXPECT_TRUE(graph.is_similarity);
+    EXPECT_NEAR(stats.level0.length_spread, 0.1 / std::sqrt(3), 0.003);
+    EXPECT_EQ(CountUnreached(graph, n), 0u);
+    if (threads == 1) {
+      ExpectValidGraph(graph, n);
+      if (HasFatalFailure()) return;
+      const double recall = Recall(x, d, graph, M, queries, 64, kIp);
+      EXPECT_GT(recall, 0.95) << "insertion " << inserted_recall;
+      EXPECT_GT(recall, inserted_recall - 0.02) << "insertion " << inserted_recall;
+      reference = std::move(graph);
+    } else {
+      EXPECT_TRUE(std::equal(graph.neighbors.begin(), graph.neighbors.end(),
+                             reference.neighbors.begin(), reference.neighbors.end()));
+    }
+  }
+}
+
+// Rows that fit one block are compared all to all, so the first link of a row is the row nearest to
+// it: the one with the largest product, or the least distance by L2. Lengths spread 8.7%, enough
+// for the two to be different rows more often than not, and for a link to be worth less at one end
+// than at the other.
+TEST_P(PipnnHnswBuildTest, TheFirstLinkIsTheNearestRowByTheMetric) {
+  const size_t n = 1000, d = 24;
+  const std::vector<float> x = RowsOfLengthsAround1(n, d, 9, 0.15f);
+  std::vector<faiss::idx_t> nearest[2];
+  for (bool inner_product : {false, true}) {
+    faiss::IndexFlat flat(d, inner_product ? faiss::METRIC_INNER_PRODUCT : faiss::METRIC_L2);
+    flat.add(n, x.data());
+    std::vector<float> dist(n * 2);
+    std::vector<faiss::idx_t> ids(n * 2);
+    flat.search(n, x.data(), 2, dist.data(), ids.data());
+    for (size_t i = 0; i < n; i++) {
+      nearest[inner_product].push_back(ids[i * 2] == faiss::idx_t(i) ? ids[i * 2 + 1] : ids[i * 2]);
+    }
+    LayerParams params;
+    params.degree = 32;
+    params.top_fanout = 16;
+    params.candidates = 4;  // few, so that a candidate with a wrong key drives out the nearest
+    params.inner_product = inner_product;
+    params.seed = 5;
+    params.threads = 4;
+    LayerGraph graph;
+    LayerStats stats;
+    ASSERT_EQ(BuildLayer(*k_, x.data(), n, d, params, &graph, &stats), LayerResult::kBuilt);
+    size_t first = 0;
+    for (size_t i = 0; i < n; i++) first += graph.links[i * 32] == nearest[inner_product][i];
+    // Codes round, which can swap two rows about as near.
+    EXPECT_GE(first, n * 95 / 100) << (inner_product ? "inner product" : "L2");
+  }
+  size_t same = 0;
+  for (size_t i = 0; i < n; i++) same += nearest[0][i] == nearest[1][i];
+  EXPECT_LT(same, n / 2);
+}
+
+// Lengths that spread more than kMaxLengthSpread end an inner product build before it encodes a
+// row. By L2 they do not matter, and zero rows do not count.
+TEST_P(PipnnHnswBuildTest, LeavesInnerProductRowsOfUnevenLengthsToTheCaller) {
+  const size_t n = 6000, d = 24;
+  for (float spread : {0.15f, 0.2f}) {  // 8.7% and 11.5%
+    std::vector<float> x = RowsOfLengthsAround1(n, d, 4, spread);
+    std::fill_n(x.begin() + 100 * d, 300 * d, 0.f);
+    for (bool inner_product : {true, false}) {
+      SCOPED_TRACE("spread " + std::to_string(spread) + " ip " + std::to_string(inner_product));
+      const bool uneven = inner_product && spread / std::sqrt(3.f) > kMaxLengthSpread;
+      faiss::HNSW graph = EmptyGraph(16, 40);
+      graph.is_similarity = inner_product;
+      HnswPipnnStats stats;
+      EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8, inner_product}, &graph, &stats),
+                uneven ? HnswPipnnResult::kUnevenLengths : kBuilt);
+      if (uneven) {
+        EXPECT_EQ(stats.level0.pair_steps, 0.0);
+        EXPECT_EQ(stats.level0.blocks, 0u);
+      }
+      EXPECT_NEAR(stats.level0.length_spread, inner_product ? spread / std::sqrt(3.f) : 0, 0.005);
+    }
+  }
 }
 
 TEST_P(PipnnHnswBuildTest, BuildsTheSameGraphWhateverTheThreadCount) {
@@ -454,6 +569,53 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
     }
   }
   EXPECT_GE(in_island, island * 10);
+}
+
+// The same for rows compared by inner product: unit rows here, so that an island is what is closest
+// to its rows. The repair searches and links by inner product, and leaves the graph set up for it.
+TEST_F(PipnnHnswBuildBestKernelsTest, RepairLinksInnerProductRows) {
+  const size_t n = 8000, d = 24, island = 30;
+  const int M = 8;
+  std::vector<float> x = ClusteredRows(n, d, 5);
+  std::mt19937 rng(55);
+  std::normal_distribution<float> g(0.0f, 1.0f);
+  std::vector<float> center(d);
+  for (auto& c : center) c = g(rng);
+  for (size_t i = 0; i < island; i++) {
+    for (size_t j = 0; j < d; j++) x[(1000 + i * 7) * d + j] = center[j] + 1e-3f * g(rng);
+  }
+  faiss::fvec_renorm_L2(d, n, x.data());
+  faiss::HNSW graph = EmptyGraph(M, 40);
+  graph.is_similarity = true;
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8, true}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  if (HasFatalFailure()) return;
+  EXPECT_TRUE(graph.is_similarity);
+  EXPECT_GT(stats.unreached_rows, 0u);
+  EXPECT_GE(stats.repaired_rows, stats.unreached_rows);
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
+  // The rows that lead to the island are among its nearest outside: linked by the largest products.
+  faiss::IndexFlatIP flat(d);
+  flat.add(n, x.data());
+  std::vector<float> products(200);
+  std::vector<faiss::idx_t> nearest(200);
+  flat.search(1, &x[1000 * d], 200, products.data(), nearest.data());
+  auto in_island = [&](int64_t v) {
+    return v >= 1000 && v < int64_t(1000 + island * 7) && (v - 1000) % 7 == 0;
+  };
+  size_t near = 0, far = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (in_island(int64_t(i))) continue;
+    size_t begin, end;
+    graph.neighbor_range(i, 0, &begin, &end);
+    for (size_t j = begin; j < end && graph.neighbors[j] >= 0; j++) {
+      if (!in_island(graph.neighbors[j])) continue;
+      (std::count(nearest.begin(), nearest.end(), faiss::idx_t(i)) > 0 ? near : far)++;
+    }
+  }
+  EXPECT_GT(near, 0u);
+  EXPECT_LE(far, near / 4) << near << " links into the island from the rows nearest to it";
 }
 
 // The entry point, the first row of the top level, inside such an island: its walk covers the
@@ -702,7 +864,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RowsShiftedByOneVectorBuildTheSameGraph) {
     params.degree = 16;
     params.top_fanout = 8;
     params.candidates = 16;
-    params.check_code_steps = true;
+    params.check_rows = true;
     params.seed = 5;
     params.threads = 4;
     LayerGraph graph, shifted_graph;

@@ -42,6 +42,14 @@ int64_t L2(const Rows8& r, int a, int b) {
   return t;
 }
 
+// The distance the block k-NN and the prune compare: L2 above, or the one of inner product once
+// UseInnerProduct has set the terms.
+int64_t PairDistance(const Rows8& r, int a, int b) {
+  int64_t dot = 0;
+  for (size_t j = 0; j < r.d; j++) dot += int(r.row(a)[j]) * int(r.row(b)[j]);
+  return int64_t(r.pair_terms()[a]) + r.pair_terms()[b] - 2 * dot;
+}
+
 // Rows of uneven norms and code sums: a correction term that is wrong only shows where they differ.
 std::vector<float> UnevenRows(size_t n, size_t d, std::mt19937* rng) {
   std::vector<float> x(n * d);
@@ -99,6 +107,12 @@ class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
   Rows8 Encode(const std::vector<float>& x, size_t d) {
     Rows8 r;
     EXPECT_TRUE(EncodeRows(*k_, x.data(), x.size() / d, d, {}, 4, &r));
+    return r;
+  }
+
+  Rows8 EncodeForInnerProduct(const std::vector<float>& x, size_t d) {
+    Rows8 r = Encode(x, d);
+    EXPECT_TRUE(UseInnerProduct(x.data(), 4, &r));
     return r;
   }
 
@@ -242,39 +256,88 @@ TEST_P(PipnnInt8RowsTest, EncodeClipsOutliersToTheirOwnEndAndRejectsNonFiniteRow
   }
 }
 
+// By inner product the distance of two rows is -2 * scale^2 times their product, but for a
+// constant, though the codes are of the rows less their center: off by no more than rounding the
+// codes makes it. The rows have an offset in common, which the products are mostly made of.
+TEST_P(PipnnInt8RowsTest, InnerProductDistancesFollowTheProductsOfTheRows) {
+  for (size_t d : {1, 3, 64, 100, 960}) {
+    for (float offset : {0.f, 2.f}) {
+      const size_t n = 700;
+      std::normal_distribution<float> g(offset, 1.f);
+      std::vector<float> x(n * d);
+      for (auto& v : x) v = std::min(std::max(g(rng_), offset - 2), offset + 2);
+      const Rows8 r = EncodeForInnerProduct(x, d);
+      EXPECT_NE(r.pair_terms(), r.norm.get());
+      const double scale2 = double(r.scale) * r.scale;
+      double constant = 0;
+      for (size_t j = 0; j < d; j++) constant += std::pow(double(r.center[j]) + r.mid, 2);
+      for (int a = 0; a < int(n); a += 23) {
+        for (int b = 0; b < int(n); b += 17) {
+          double dot = 0, codes = 0;
+          for (size_t j = 0; j < d; j++) {
+            dot += double(x[a * d + j]) * x[b * d + j];
+            codes += std::abs(r.row(a)[j]) + std::abs(r.row(b)[j]);
+          }
+          // Each code is off by half a step at most, and each term by half.
+          const double bound = codes + 0.5 * d + 1 + 1e-3 * scale2 * std::abs(dot);
+          ASSERT_NEAR(double(PairDistance(r, a, b)), 2 * scale2 * (constant - dot), bound)
+              << "d=" << d << " offset " << offset << " rows " << a << ", " << b;
+        }
+      }
+    }
+  }
+}
+
+// Rows far from the origin and close together: their products, in code steps, are beyond 32 bits.
+TEST_P(PipnnInt8RowsTest, InnerProductsOutOfRangeAreRefused) {
+  const size_t n = 500, d = 64;
+  std::normal_distribution<float> g(0.f, 1.f);
+  std::vector<float> x(n * d);
+  for (float offset : {10.f, 1e5f}) {
+    for (auto& v : x) v = offset + g(rng_);
+    Rows8 r = Encode(x, d);
+    EXPECT_EQ(UseInnerProduct(x.data(), 4, &r), offset == 10.f) << offset;
+  }
+}
+
+// By L2 and by inner product.
 TEST_P(PipnnInt8RowsTest, BlockKnnMatchesPlainLoops) {
   for (size_t d : {1, 3, 4, 63, 64, 65, 96, 100, 128, 256, 960, 1536}) {
-    const size_t n = 1500;
-    const Rows8 r = Encode(UnevenRows(n, d, &rng_), d);
-    for (size_t s : {1, 2, 7, 15, 16, 17, 47, 48, 49, 55, 96, 100, 567, 1024}) {
-      for (int k : {1, 2, 4, 6, 64, 255}) {
-        if (k > 6 && s > 100 && d > 128) continue;  // enough of the large k
-        std::vector<int32_t> ids(n);
-        for (size_t i = 0; i < n; i++) ids[i] = int32_t(i);
-        std::shuffle(ids.begin(), ids.end(), rng_);
-        ids.resize(s);
-        std::sort(ids.begin(), ids.end());
-        std::vector<int32_t> I(s * k), D(s * k);
-        k_->block_knn(r, ids.data(), s, k, &sc_, I.data(), D.data());
-        for (size_t i = 0; i < s; i += s > 200 ? 13 : 1) {
-          std::vector<int64_t> all;
-          for (size_t j = 0; j < s; j++) {
-            if (j != i) all.push_back(L2(r, ids[i], ids[j]));
-          }
-          std::sort(all.begin(), all.end());
-          std::set<int32_t> seen;
-          for (int t = 0; t < k; t++) {
-            const int32_t nb = I[i * k + t];
-            if (size_t(t) >= all.size()) {
-              ASSERT_EQ(nb, -1) << "d=" << d << " s=" << s << " k=" << k;
-              continue;
+    for (bool inner_product : {false, true}) {
+      const size_t n = 1500;
+      const std::vector<float> x = UnevenRows(n, d, &rng_);
+      const Rows8 r = inner_product ? EncodeForInnerProduct(x, d) : Encode(x, d);
+      for (size_t s : {1, 2, 7, 15, 16, 17, 47, 48, 49, 55, 96, 100, 567, 1024}) {
+        for (int k : {1, 2, 4, 6, 64, 255}) {
+          if (k > 6 && s > 100 && d > 128) continue;  // enough of the large k
+          std::vector<int32_t> ids(n);
+          for (size_t i = 0; i < n; i++) ids[i] = int32_t(i);
+          std::shuffle(ids.begin(), ids.end(), rng_);
+          ids.resize(s);
+          std::sort(ids.begin(), ids.end());
+          std::vector<int32_t> I(s * k), D(s * k);
+          k_->block_knn(r, ids.data(), s, k, &sc_, I.data(), D.data());
+          for (size_t i = 0; i < s; i += s > 200 ? 13 : 1) {
+            std::vector<int64_t> all;
+            for (size_t j = 0; j < s; j++) {
+              if (j != i) all.push_back(PairDistance(r, ids[i], ids[j]));
             }
-            ASSERT_TRUE(nb >= 0 && size_t(nb) < s && size_t(nb) != i)
-                << "d=" << d << " s=" << s << " k=" << k;
-            ASSERT_TRUE(seen.insert(nb).second) << "a neighbor listed twice";
-            ASSERT_EQ(D[i * k + t], all[t])
-                << "d=" << d << " s=" << s << " k=" << k << " row " << i << " rank " << t;
-            ASSERT_EQ(L2(r, ids[i], ids[nb]), all[t]) << "d=" << d << " s=" << s << " k=" << k;
+            std::sort(all.begin(), all.end());
+            std::set<int32_t> seen;
+            for (int t = 0; t < k; t++) {
+              const int32_t nb = I[i * k + t];
+              if (size_t(t) >= all.size()) {
+                ASSERT_EQ(nb, -1) << "d=" << d << " s=" << s << " k=" << k;
+                continue;
+              }
+              ASSERT_TRUE(nb >= 0 && size_t(nb) < s && size_t(nb) != i)
+                  << "d=" << d << " s=" << s << " k=" << k;
+              ASSERT_TRUE(seen.insert(nb).second) << "a neighbor listed twice";
+              ASSERT_EQ(D[i * k + t], all[t])
+                  << "d=" << d << " s=" << s << " k=" << k << " row " << i << " rank " << t;
+              ASSERT_EQ(PairDistance(r, ids[i], ids[nb]), all[t])
+                  << "d=" << d << " s=" << s << " k=" << k;
+            }
           }
         }
       }
@@ -319,31 +382,34 @@ TEST_P(PipnnInt8RowsTest, AssignCentersMatchesPlainLoops) {
 
 TEST_P(PipnnInt8RowsTest, PruneMatchesPlainLoops) {
   for (size_t d : {1, 3, 4, 63, 64, 65, 96, 100, 128, 256, 960, 1536}) {
-    const size_t n = 1500;
-    const Rows8 r = Encode(UnevenRows(n, d, &rng_), d);
-    for (size_t l : {0, 1, 3, 4, 5, 30, 128, 255}) {
-      for (int R : {1, 16, 64, 300}) {
-        std::vector<int32_t> c(n);
-        for (size_t i = 0; i < n; i++) c[i] = int32_t(i);
-        std::shuffle(c.begin(), c.end(), rng_);
-        const int32_t q = c.back();
-        c.resize(l);
-        std::vector<int32_t> out(R, 12345);
-        k_->prune(r, q, c.data(), l, R, &sc_, out.data());
-        std::vector<std::pair<int64_t, int32_t>> by_distance;
-        for (int32_t v : c) by_distance.push_back({L2(r, q, v), v});
-        std::sort(by_distance.begin(), by_distance.end());
-        std::vector<int32_t> want;
-        for (const auto& p : by_distance) {
-          if (int(want.size()) == R) break;
-          bool keep = true;
-          for (int32_t y : want) {
-            if (float(L2(r, p.second, y)) < float(p.first)) keep = false;
+    for (bool inner_product : {false, true}) {
+      const size_t n = 1500;
+      const std::vector<float> x = UnevenRows(n, d, &rng_);
+      const Rows8 r = inner_product ? EncodeForInnerProduct(x, d) : Encode(x, d);
+      for (size_t l : {0, 1, 3, 4, 5, 30, 128, 255}) {
+        for (int R : {1, 16, 64, 300}) {
+          std::vector<int32_t> c(n);
+          for (size_t i = 0; i < n; i++) c[i] = int32_t(i);
+          std::shuffle(c.begin(), c.end(), rng_);
+          const int32_t q = c.back();
+          c.resize(l);
+          std::vector<int32_t> out(R, 12345);
+          k_->prune(r, q, c.data(), l, R, &sc_, out.data());
+          std::vector<std::pair<int64_t, int32_t>> by_distance;
+          for (int32_t v : c) by_distance.push_back({PairDistance(r, q, v), v});
+          std::sort(by_distance.begin(), by_distance.end());
+          std::vector<int32_t> want;
+          for (const auto& p : by_distance) {
+            if (int(want.size()) == R) break;
+            bool keep = true;
+            for (int32_t y : want) {
+              if (float(PairDistance(r, p.second, y)) < float(p.first)) keep = false;
+            }
+            if (keep) want.push_back(p.second);
           }
-          if (keep) want.push_back(p.second);
+          want.resize(R, -1);
+          ASSERT_EQ(want, out) << "d=" << d << " l=" << l << " R=" << R;
         }
-        want.resize(R, -1);
-        ASSERT_EQ(want, out) << "d=" << d << " l=" << l << " R=" << R;
       }
     }
   }
@@ -525,8 +591,13 @@ TEST_P(PipnnInt8RowsTest, OfferBlockMatchesPlainLoops) {
             k_->block_knn(r, ids.data(), s, k, &sc_, I.data(), D.data());
             std::vector<uint16_t> key(s * k);
             for (size_t t = 0; t < s * k; t++) key[t] = uint16_t(D[t] % 977);
-            k_->offer_block(ids.data(), s, k, I.data(), key.data(), sketch.data(), mask, table,
-                            &sc_);
+            // Inner product gives a link a key of its own at either end, L2 the same key twice.
+            std::vector<uint16_t> rev_key(key);
+            if (k == 4) {
+              for (size_t t = 0; t < s * k; t++) rev_key[t] = uint16_t(D[t] % 1009);
+            }
+            k_->offer_block(ids.data(), s, k, I.data(), key.data(), rev_key.data(), sketch.data(),
+                            mask, table, &sc_);
 
             auto bucket = [&](int32_t row, int32_t cand) {
               unsigned h = 0;
@@ -538,7 +609,7 @@ TEST_P(PipnnInt8RowsTest, OfferBlockMatchesPlainLoops) {
               for (int t = 0; t < k && I[i * k + t] >= 0; t++) {
                 const int32_t a = ids[i], b = ids[I[i * k + t]];
                 want[table.slot(a)].Offer(b, bucket(a, b), key[i * k + t]);
-                want[table.slot(b)].Offer(a, bucket(b, a), key[i * k + t]);
+                want[table.slot(b)].Offer(a, bucket(b, a), rev_key[i * k + t]);
               }
             }
           }

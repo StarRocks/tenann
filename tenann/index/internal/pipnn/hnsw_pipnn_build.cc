@@ -58,7 +58,8 @@ LayerParams LayerParamsFor(const HnswPipnnParams& params, const faiss::HNSW& hns
   lp.degree = hnsw.nb_neighbors(level);  // 2M at level 0, M above
   lp.top_fanout = params.fanout / 3;
   lp.candidates = params.candidates;
-  lp.check_code_steps = level == 0;
+  lp.inner_product = params.inner_product;
+  lp.check_rows = level == 0;
   lp.seed = kSeed + level;
   lp.threads =
       level == 0 ? params.threads : std::min<int>(params.threads, int(1 + rows / kRowsPerThread));
@@ -222,22 +223,24 @@ void RemoveRepeatedLinks(size_t n, int threads, faiss::HNSW* hnsw) {
 
 // Links every unreached row the way HNSW inserts one: a level-0 search for its neighbors from the
 // walk's start, which only sees reached rows, then links both ways. The search compares the float
-// rows, as an insertion does.
+// rows by L2 or inner product, as an insertion does.
 // `start.unreached` are the rows the first walk missed; a repaired row can be the way into others,
 // so the walk and the repair repeat.
-void RepairUnreached(const float* x, size_t n, size_t d, int threads, WalkStart start,
-                     faiss::HNSW* hnsw, HnswPipnnStats* stats) {
+void RepairUnreached(const float* x, size_t n, size_t d, const HnswPipnnParams& params,
+                     WalkStart start, faiss::HNSW* hnsw, HnswPipnnStats* stats) {
   std::vector<int32_t>& unreached = start.unreached;
-  faiss::IndexFlat rows(static_cast<faiss::idx_t>(d), faiss::METRIC_L2);  // a view of x
+  faiss::IndexFlat rows(
+      static_cast<faiss::idx_t>(d),
+      params.inner_product ? faiss::METRIC_INNER_PRODUCT : faiss::METRIC_L2);  // a view of x
   rows.codes = faiss::MaybeOwnedVector<uint8_t>::create_view(const_cast<float*>(x),
                                                              n * d * sizeof(float), nullptr);
   rows.ntotal = static_cast<faiss::idx_t>(n);
   std::unique_ptr<faiss::DistanceComputer> dis;
   std::unique_ptr<faiss::LockVector> locks;
   std::unique_ptr<faiss::VisitedTable> visited;
-  // L2 here, whatever the metric of the index the graph is for.
+  // A cosine index can be searched by inner product; its unit rows are compared by L2 here.
   const bool similarity = hnsw->is_similarity;
-  hnsw->is_similarity = false;
+  hnsw->is_similarity = params.inner_product;
   const faiss::HNSW::storage_idx_t entry = start.row;
   for (int round = 0; round < kRepairRounds; round++) {
     if (round > 0) unreached = UnreachedRows(*hnsw, n, entry);
@@ -269,7 +272,7 @@ void RepairUnreached(const float* x, size_t n, size_t d, int threads, WalkStart 
   hnsw->is_similarity = similarity;
   // The last round's repairs are not walked again above.
   if (!unreached.empty()) stats->unreached_after_repair = UnreachedRows(*hnsw, n, entry).size();
-  if (stats->repaired_rows > 0) RemoveRepeatedLinks(n, threads, hnsw);
+  if (stats->repaired_rows > 0) RemoveRepeatedLinks(n, params.threads, hnsw);
 }
 
 }  // namespace
@@ -286,6 +289,7 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
   const LayerResult built =
       BuildLayer(kernels, x, n, d, LayerParamsFor(params, *graph, 0, n), &level0, &stats->level0);
   if (built == LayerResult::kCoarseCodes) return HnswPipnnResult::kCoarseCodes;
+  if (built == LayerResult::kUnevenLengths) return HnswPipnnResult::kUnevenLengths;
   // Every row the same: no row links another.
   if (built != LayerResult::kBuilt || stats->level0.copies + 1 >= n) {
     return HnswPipnnResult::kUnencodableRows;
@@ -309,7 +313,7 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
   stats->upper_levels_s = Seconds() - t0;
 
   t0 = Seconds();
-  RepairUnreached(x, n, d, params.threads, std::move(start), graph, stats);
+  RepairUnreached(x, n, d, params, std::move(start), graph, stats);
   stats->repair_s += Seconds() - t0;
   return HnswPipnnResult::kBuilt;
 }

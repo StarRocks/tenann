@@ -222,7 +222,7 @@ PIPNN_AVX2 void BlockKnn(const Rows8& r, const int32_t* ids, size_t s, int k, Sc
     rows[i] = r.row(ids[i]);
     if (i + 4 < s) _mm_prefetch(reinterpret_cast<const char*>(r.row(ids[i + 4])), _MM_HINT_T0);
     Unsign(rows[i], r.stride, u + i * r.stride);
-    norm[i] = r.norm[ids[i]];
+    norm[i] = r.pair_terms()[ids[i]];
     corr[i] = norm[i] + 128 * r.sum[ids[i]];  // dot(row i + 64, panel j) = xi.xj + 64 sum(xj)
   }
   std::fill(nn_idx, nn_idx + s * k, -1);
@@ -364,7 +364,8 @@ PIPNN_AVX2 inline void DistM(const Rows8& r, int32_t a, const uint8_t* ua, const
           s[t], _mm256_madd_epi16(_mm256_maddubs_epi16(u0, Load(r.row(b[t]) + j)), ones));
     }
   }
-  for (int t = 0; t < M; t++) dis[t] = r.norm[a] + r.norm[b[t]] + 128 * r.sum[b[t]] - 2 * Sum(s[t]);
+  const int32_t* term = r.pair_terms();
+  for (int t = 0; t < M; t++) dis[t] = term[a] + term[b[t]] + 128 * r.sum[b[t]] - 2 * Sum(s[t]);
 }
 
 // The distances are compared as floats, as HNSW compares the float distances its storage returns.
@@ -498,8 +499,8 @@ PIPNN_AVX2 inline uint16_t Bucket(const float* sk, __m256 p0, __m256 p1, int32_t
 }
 
 PIPNN_AVX2 void OfferBlock(const int32_t* ids, size_t s, int k, const int32_t* nn_idx,
-                           const uint16_t* nn_key, const float* sketch, unsigned bucket_mask,
-                           const PoolTable& table, Scratch* sc) {
+                           const uint16_t* nn_key, const uint16_t* nn_rev_key, const float* sketch,
+                           unsigned bucket_mask, const PoolTable& table, Scratch* sc) {
   // Reverse links grouped by target.
   const size_t m = s * k;
   sc->rev_off.assign(s + 2, 0);
@@ -514,7 +515,7 @@ PIPNN_AVX2 void OfferBlock(const int32_t* ids, size_t s, int k, const int32_t* n
     for (size_t t = i * k; t < (i + 1) * k && nn_idx[t] >= 0; t++) {
       const int32_t o = off[nn_idx[t] + 1]++;
       sc->rev_src[o] = int32_t(i);
-      sc->rev_key[o] = nn_key[t];
+      sc->rev_key[o] = nn_rev_key[t];
     }
   }
   sc->sketch.resize(s * 16);  // the block's sketches together: each is read about 2k times

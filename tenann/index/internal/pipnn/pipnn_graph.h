@@ -42,6 +42,13 @@ constexpr int kMaxCandidates = 255;
 /// of the random pairs must be at least this many steps apart for the codes to rank neighbors: 2.5%
 /// off at 32 steps, 10% for neighbors 4 times closer.
 constexpr int kMinPairSteps = 32;
+/// Inner product: the most the lengths of the rows may spread (standard deviation over mean) for a
+/// batch build. The neighbors of a row by inner product are close to it while all rows are about as
+/// long; where lengths differ a lot they are the longest rows, wherever those lie, and no block of
+/// close rows holds them. On 7 datasets with spreads up to 4.4% recall is within 1.1 points of
+/// insertion's or above it. Of three others it is 2 to 3 points under at 17.5% and 20%, and at 28%
+/// most rows are out of reach.
+constexpr double kMaxLengthSpread = 0.1;
 
 struct LayerParams {
   /// Most links a row gets.
@@ -50,9 +57,12 @@ struct LayerParams {
   int top_fanout = 0;
   /// Pool size, 1..kMaxCandidates.
   int candidates = 0;
-  /// Give up when the codes are too coarse for the rows (kMinPairSteps). For the layer of all rows:
-  /// the few rows of an upper level can be close together by chance.
-  bool check_code_steps = false;
+  /// The rows are compared by inner product, the larger the closer, instead of L2.
+  bool inner_product = false;
+  /// Give up when the codes are too coarse for the rows (kMinPairSteps), or the rows too uneven in
+  /// length for inner product (kMaxLengthSpread). For the layer of all rows: the few rows of an
+  /// upper level can be close together by chance.
+  bool check_rows = false;
   int64_t seed = 0;
   int threads = 1;
 };
@@ -80,20 +90,24 @@ struct LayerStats {
   size_t copies = 0;
   /// The median distance of two rows in code steps, where it was checked.
   double pair_steps = 0;
+  /// Inner product: the spread of the rows' lengths, where it was checked.
+  double length_spread = 0;
 };
 
 enum class LayerResult {
   kBuilt,
-  kUnencodableRows,  // a value that is not finite, or a value range with no width
-  kCoarseCodes,      // half of the row pairs are under kMinPairSteps code steps apart
+  // A value that is not finite, a value range with no width, or inner products out of range.
+  kUnencodableRows,
+  kCoarseCodes,    // half of the row pairs are under kMinPairSteps code steps apart
+  kUnevenLengths,  // the lengths of the rows spread more than kMaxLengthSpread
 };
 
-/// Builds the links of one layer over n rows of d floats, compared by squared L2 on integer codes
-/// of the rows (taken around a row in their middle: a shift of all rows by one vector changes
-/// nothing): encode -> partition into overlapping blocks -> k-NN inside each block -> a
-/// candidate pool per row -> HNSW's neighbor selection over each pool -> backlinks into the free
-/// slots. The same rows and parameters give the same links whatever the thread count. Anything but
-/// kBuilt leaves `out` unusable.
+/// Builds the links of one layer over n rows of d floats, compared by squared L2 or by inner
+/// product on integer codes of the rows (taken around a row in their middle: a shift of all rows by
+/// one vector changes no L2 distance, and an inner product by a term per row): encode -> partition
+/// into overlapping blocks -> k-NN inside each block -> a candidate pool per row -> HNSW's neighbor
+/// selection over each pool -> backlinks into the free slots. The same rows and parameters give the
+/// same links whatever the thread count. Anything but kBuilt leaves `out` unusable.
 LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
                        const LayerParams& params, LayerGraph* out, LayerStats* stats);
 

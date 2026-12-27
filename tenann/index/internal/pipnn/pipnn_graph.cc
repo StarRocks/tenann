@@ -201,29 +201,70 @@ double MedianPairSteps(const Rows8& rows, const Duplicates& dup, size_t distinct
   return std::sqrt(double(squared[kPairs / 2]));
 }
 
+// The standard deviation of the lengths of the rows over their mean. Zero rows are left out: every
+// product with one is 0, whatever the other row. Not a number if a value is not finite.
+double LengthSpread(const float* x, size_t n, size_t d, int threads) {
+  double count = 0, sum = 0, squares = 0;
+#pragma omp parallel for schedule(static) num_threads(threads) reduction(+ : count, sum, squares)
+  for (int64_t i = 0; i < int64_t(n); i++) {
+    const float* row = x + size_t(i) * d;
+    double square = 0;
+#pragma omp simd reduction(+ : square)
+    for (size_t j = 0; j < d; j++) square += double(row[j]) * row[j];
+    if (square == 0) continue;
+    count += 1;
+    sum += std::sqrt(square);
+    squares += square;
+  }
+  if (count == 0) return 0;
+  const double mean = sum / count, variance = squares / count - mean * mean;
+  return std::sqrt(variance < 0 ? 0 : variance) / mean;
+}
+
 /// What a thread keeps between blocks.
 struct BlockScratch {
   Scratch kernel;
   std::vector<int32_t> nn_idx, nn_dist;
-  std::vector<uint16_t> nn_key;
+  std::vector<uint16_t> nn_key, nn_rev_key;  // nn_rev_key: inner product only
 };
 
 // The k nearest rows of every row of a block, with the keys their distances have in the pools.
+//
+// A key keeps 8 significant bits, so what it is taken from must be small for close rows. An inner
+// product distance is taken less the one of the pool's row to itself: the order within the pool
+// stays, and the two ends of a link get a key each.
 void BlockKnn(const Int8Kernels& kernels, const Rows8& rows, const int32_t* ids, size_t s, int k,
               BlockScratch* sc) {
   sc->nn_idx.resize(s * k);
   sc->nn_dist.resize(s * k);
   sc->nn_key.resize(s * k);
   kernels.block_knn(rows, ids, s, k, &sc->kernel, sc->nn_idx.data(), sc->nn_dist.data());
-  for (size_t t = 0; t < s * k; t++)
-    sc->nn_key[t] = DistanceKey(float(sc->nn_dist[t]) * rows.inv_scale2);
+  if (rows.ip_term == nullptr) {
+    for (size_t t = 0; t < s * k; t++)
+      sc->nn_key[t] = DistanceKey(float(sc->nn_dist[t]) * rows.inv_scale2);
+    return;
+  }
+  sc->nn_rev_key.resize(s * k);
+  const auto to_itself = [&](int32_t id) {
+    return 2 * (int64_t(rows.ip_term[id]) - rows.norm[id]);
+  };
+  for (size_t i = 0; i < s; i++) {
+    const int64_t self = to_itself(ids[i]);
+    for (size_t t = i * k; t < (i + 1) * k && sc->nn_idx[t] >= 0; t++) {
+      const int64_t dist = sc->nn_dist[t], other = to_itself(ids[sc->nn_idx[t]]);
+      sc->nn_key[t] = DistanceKey(float(dist - self) * rows.inv_scale2);
+      sc->nn_rev_key[t] = DistanceKey(float(dist - other) * rows.inv_scale2);
+    }
+  }
 }
 
 // Every row and each of its block neighbors enter each other's pool. What a pool ends up with does
 // not depend on the order of the offers, so neither on which thread visits which block.
 void OfferToPools(const Int8Kernels& kernels, const int32_t* ids, size_t s, int k,
                   const float* sketch, const PoolTable& pools, BlockScratch* sc) {
-  kernels.offer_block(ids, s, k, sc->nn_idx.data(), sc->nn_key.data(), sketch,
+  // By L2 a link has the same key at both ends.
+  const uint16_t* rev_key = sc->nn_rev_key.empty() ? sc->nn_key.data() : sc->nn_rev_key.data();
+  kernels.offer_block(ids, s, k, sc->nn_idx.data(), sc->nn_key.data(), rev_key, sketch,
                       (1u << kBucketBits) - 1, pools, &sc->kernel);
 }
 
@@ -305,6 +346,10 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
   // Rows are written by the prune and by LinkCopies.
   out->links.reset(new int32_t[n * size_t(degree)]);
   double t0 = Seconds();
+  if (params.inner_product && params.check_rows) {
+    stats->length_spread = LengthSpread(x, n, d, threads);
+    if (stats->length_spread > kMaxLengthSpread) return LayerResult::kUnevenLengths;
+  }
 
   // Repeated rows share a pool and are linked behind their first copy. A single distinct row has
   // nothing to link.
@@ -321,7 +366,10 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
   if (!EncodeRows(kernels, x, n, d, dup.ids(), threads, &rows)) {
     return LayerResult::kUnencodableRows;
   }
-  if (params.check_code_steps) {
+  if (params.inner_product && !UseInnerProduct(x, threads, &rows)) {
+    return LayerResult::kUnencodableRows;
+  }
+  if (params.check_rows) {
     stats->pair_steps = MedianPairSteps(rows, dup, distinct);
     if (stats->pair_steps < kMinPairSteps) return LayerResult::kCoarseCodes;
   }

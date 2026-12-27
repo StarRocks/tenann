@@ -202,7 +202,7 @@ PIPNN_VNNI void BlockKnn(const Rows8& r, const int32_t* ids, size_t s, int k, Sc
   for (size_t i = 0; i < s; i++) {
     rows[i] = r.row(ids[i]);
     // dot(row i, panel j + 128) = xi.xj + 128 sum(xi): the row side carries the correction.
-    corr[i] = r.norm[ids[i]];
+    corr[i] = r.pair_terms()[ids[i]];
     norm[i] = corr[i] + 256 * r.sum[ids[i]];
   }
   std::fill(nn_idx, nn_idx + s * k, -1);
@@ -373,7 +373,8 @@ PIPNN_VNNI inline void Dist4(const Rows8& r, int32_t a, const int32_t* b, int32_
   alignas(16) int32_t dot[4];
   _mm_store_si128(reinterpret_cast<__m128i*>(dot),
                   _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
-  for (int t = 0; t < 4; t++) dis[t] = r.norm[a] + r.norm[b[t]] + 256 * r.sum[b[t]] - 2 * dot[t];
+  const int32_t* term = r.pair_terms();
+  for (int t = 0; t < 4; t++) dis[t] = term[a] + term[b[t]] + 256 * r.sum[b[t]] - 2 * dot[t];
 }
 
 PIPNN_VNNI inline int32_t Dist1(const Rows8& r, int32_t a, int32_t b) {
@@ -384,7 +385,8 @@ PIPNN_VNNI inline int32_t Dist1(const Rows8& r, int32_t a, int32_t b) {
     s = _mm512_dpbusd_epi32(s, _mm512_xor_si512(_mm512_maskz_loadu_epi8(m, r.row(a) + j), flip),
                             _mm512_maskz_loadu_epi8(m, r.row(b) + j));
   }
-  return r.norm[a] + r.norm[b] + 256 * r.sum[b] - 2 * _mm512_reduce_add_epi32(s);
+  const int32_t* term = r.pair_terms();
+  return term[a] + term[b] + 256 * r.sum[b] - 2 * _mm512_reduce_add_epi32(s);
 }
 
 // The distances are compared as floats, as HNSW compares the float distances its storage returns.
@@ -500,8 +502,8 @@ PIPNN_VNNI inline uint16_t Bucket(const float* sk, __m512 pa, int32_t other, uns
 }
 
 PIPNN_VNNI void OfferBlock(const int32_t* ids, size_t s, int k, const int32_t* nn_idx,
-                           const uint16_t* nn_key, const float* sketch, unsigned bucket_mask,
-                           const PoolTable& table, Scratch* sc) {
+                           const uint16_t* nn_key, const uint16_t* nn_rev_key, const float* sketch,
+                           unsigned bucket_mask, const PoolTable& table, Scratch* sc) {
   // Reverse links grouped by target.
   const size_t m = s * k;
   sc->rev_off.assign(s + 2, 0);
@@ -516,7 +518,7 @@ PIPNN_VNNI void OfferBlock(const int32_t* ids, size_t s, int k, const int32_t* n
     for (size_t t = i * k; t < (i + 1) * k && nn_idx[t] >= 0; t++) {
       const int32_t o = off[nn_idx[t] + 1]++;
       sc->rev_src[o] = int32_t(i);
-      sc->rev_key[o] = nn_key[t];
+      sc->rev_key[o] = nn_rev_key[t];
     }
   }
   sc->sketch.resize(s * 16);  // the block's sketches together: each is read about 2k times

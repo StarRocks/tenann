@@ -187,7 +187,10 @@ bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
   out->n = n;
   out->d = d;
   out->stride = kernels.stride(d);
+  out->mid = mid;
+  out->scale = scale;
   out->inv_scale2 = 1 / (scale * scale);
+  out->ip_term.reset();
   out->codes.reset(new int8_t[n * out->stride]);
   out->norm.reset(new int32_t[n]);
   out->sum.reset(new int32_t[n]);
@@ -201,6 +204,32 @@ bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
                                norm + i, sum + i);
   }
   return bad == 0;
+}
+
+bool UseInnerProduct(const float* x, int threads, Rows8* rows) {
+  // With o = center + mid, the row the codes are taken from, and codes a', b' = (a - o) * scale:
+  //   -2 * scale^2 * a.b = -2 a'.b' - 2 scale^2 o.(a - o) - 2 scale^2 o.(b - o) - 2 scale^2 o.o
+  // Twice a code product is under 2^30 and two terms are at most 2^29.
+  constexpr double kMaxTerm = 1 << 28;
+  const size_t d = rows->d;
+  const std::unique_ptr<double[]> origin(new double[d]);
+  for (size_t j = 0; j < d; j++) origin[j] = double(rows->center[j]) + rows->mid;
+  const double to_term = -2.0 * rows->scale * rows->scale;
+  rows->ip_term.reset(new int32_t[rows->n]);
+  int32_t* terms = rows->ip_term.get();
+  int too_large = 0;
+#pragma omp parallel for schedule(static) num_threads(threads) reduction(| : too_large)
+  for (int64_t i = 0; i < int64_t(rows->n); i++) {
+    const float* row = x + size_t(i) * d;
+    double dot = 0;
+#pragma omp simd reduction(+ : dot)
+    for (size_t j = 0; j < d; j++) dot += origin[j] * (row[j] - origin[j]);
+    const double term = std::nearbyint(dot * to_term);
+    const bool fits = std::abs(term) <= kMaxTerm;
+    terms[i] = fits ? int32_t(term) : 0;
+    too_large |= !fits;
+  }
+  return too_large == 0;
 }
 
 }  // namespace pipnn

@@ -33,22 +33,31 @@
 namespace tenann {
 namespace pipnn {
 
-/// Rows as signed integer codes for the PiPNN graph build, where every distance is squared L2
-/// between two stored rows. One scale serves all dimensions, so an integer distance is the float
-/// one times scale^2 up to rounding. The codes are of the rows less one row, `center`, which stands
-/// in their middle: a row taken from all rows leaves every distance as it is, and the code range
-/// is not spent on what the rows have in common. A row also carries what every distance to it
-/// needs: the sum of its squared codes and the sum of its codes.
+/// Rows as signed integer codes for the PiPNN graph build, which compares stored rows with each
+/// other by squared L2 or by inner product. One scale serves all dimensions, so an integer distance
+/// is the float one times scale^2 up to rounding. The codes are of the rows less one row, `center`,
+/// which stands in their middle: a row taken from all rows leaves every L2 distance as it is, and
+/// the code range is not spent on what the rows have in common. A row also carries what every
+/// distance to it needs: the sum of its squared codes and the sum of its codes.
+///
+/// The distance of rows a and b is pair_term(a) + pair_term(b) - 2 * dot(codes of a, codes of b).
+/// With the sums of squared codes as terms that is squared L2. By inner product the smaller
+/// distance is the larger product: -2 * scale^2 * dot(a, b), where the parts of the product that
+/// the center adds are one term per row and a constant for all pairs, which is left out. Such a
+/// distance can be negative, and a row need not be the nearest to itself.
 struct Rows8 {
   size_t n = 0, d = 0;
   size_t stride = 0;  // bytes per row: d padded with zeros to what the kernels read at once
-  std::unique_ptr<float[]> center;  // d: the row the codes are taken around
-  std::unique_ptr<int8_t[]> codes;  // n * stride
-  std::unique_ptr<int32_t[]> norm;  // sum of q^2
-  std::unique_ptr<int32_t[]> sum;   // sum of q
-  float inv_scale2 = 1;             // integer distance to the float one
+  std::unique_ptr<float[]> center;     // d: the row the codes are taken around
+  std::unique_ptr<int8_t[]> codes;     // n * stride
+  std::unique_ptr<int32_t[]> norm;     // sum of q^2
+  std::unique_ptr<int32_t[]> sum;      // sum of q
+  std::unique_ptr<int32_t[]> ip_term;  // inner product: the pair terms; null for L2
+  float mid = 0, scale = 1;            // a code is round((x - center - mid) * scale)
+  float inv_scale2 = 1;                // integer distance to the float one
 
   const int8_t* row(size_t i) const { return codes.get() + i * stride; }
+  const int32_t* pair_terms() const { return ip_term != nullptr ? ip_term.get() : norm.get(); }
 };
 
 /// A 64-byte aligned buffer that grows and never shrinks; growing drops its contents.
@@ -174,14 +183,14 @@ struct Int8Kernels {
   bool (*encode_row)(const float* x, const float* center, size_t d, size_t stride, float mid,
                      float scale, int8_t* code, int32_t* norm, int32_t* sum);
 
-  /// The k nearest rows of each row of a block (s rows, k each): positions in the block by
+  /// The k nearest other rows of each row of a block (s rows, k each): positions in the block by
   /// (distance, position), -1 past the block's size, and their integer distances.
   void (*block_knn)(const Rows8& r, const int32_t* ids, size_t s, int k, Scratch* sc,
                     int32_t* nn_idx, int32_t* nn_dist);
 
   void (*pack_centers)(const Rows8& r, const int32_t* centers, size_t count, Centers8* out);
   /// The f nearest centers of each of S rows, nearest first, as positions in the packed centers (S
-  /// * f).
+  /// * f). By L2 whatever the pair terms are.
   void (*assign_centers)(const Rows8& r, const int32_t* ids, size_t S, const Centers8& c, int f,
                          Scratch* sc, uint16_t* out);
 
@@ -194,11 +203,12 @@ struct Int8Kernels {
   /// its largest.
   void (*offer)(const Pool8& pool, int32_t cand, uint16_t bucket, uint16_t key);
   /// Offers every link of a block's k-NN lists to the pools of both its ends; each pool is locked
-  /// once per block. A candidate's bucket is the sign pattern of its sketch minus the pool row's
-  /// (16 floats per row, by row id).
+  /// once per block. `nn_key` is the link's key in the pool of the row whose list it is in,
+  /// `nn_rev_key` in the pool of the row it leads to; by L2 they are the same. A candidate's bucket
+  /// is the sign pattern of its sketch minus the pool row's (16 floats per row, by row id).
   void (*offer_block)(const int32_t* ids, size_t s, int k, const int32_t* nn_idx,
-                      const uint16_t* nn_key, const float* sketch, unsigned bucket_mask,
-                      const PoolTable& table, Scratch* sc);
+                      const uint16_t* nn_key, const uint16_t* nn_rev_key, const float* sketch,
+                      unsigned bucket_mask, const PoolTable& table, Scratch* sc);
 
   /// out[i] = sum over j of x[j] * planes[j * 16 + i]. The same code at every level, so that the
   /// buckets of a row do not depend on the CPU.
@@ -229,6 +239,11 @@ constexpr size_t kClippedRowShare = 256;
 /// finite or has no width.
 bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
                 const std::vector<int32_t>& ids, int threads, Rows8* out);
+
+/// Makes the distances of `rows`, the codes EncodeRows made of x, those of inner product. Returns
+/// false when a term is too large for 32-bit distances: the rows are then so far from the origin
+/// for their distances from each other that the products say little about which are close.
+bool UseInnerProduct(const float* x, int threads, Rows8* rows);
 
 namespace internal {
 const Int8Kernels* Avx512VnniKernels();
