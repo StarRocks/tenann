@@ -151,11 +151,11 @@ std::vector<float> LengthsAround1(std::vector<float> data, uint32_t dim) {
   return data;
 }
 
-// Rows a third of which are half as long again as the others.
+// Rows a third of which are twice as long as the others.
 std::vector<float> UnevenLengths(size_t n, uint32_t dim, int seed) {
   auto data = LengthsAround1(ClusteredVectors(n, dim, seed), dim);
   for (size_t i = 0; i < n; i += 3) {
-    for (uint32_t j = 0; j < dim; j++) data[i * dim + j] *= 1.5f;
+    for (uint32_t j = 0; j < dim; j++) data[i * dim + j] *= 2.0f;
   }
   return data;
 }
@@ -590,7 +590,7 @@ TEST_F(FaissHnswPipnnBuilderTest, RowsABatchBuildIsNoGoodForEndInInsertion) {
       EXPECT_EQ(info.rows, static_cast<int64_t>(n));
       EXPECT_EQ(info.repaired_rows, 0) << "no row is linked one at a time";
       if (c.skip == Skip::kUnevenLengths) {
-        EXPECT_GT(info.length_spread, 0.1) << info.ToString();
+        EXPECT_GT(info.length_spread, 0.2) << info.ToString();
         EXPECT_EQ(info.median_pair_steps, 0.0) << "given up before the rows are encoded";
         EXPECT_EQ(info.blocks_per_row, 0.0) << info.ToString();
       } else if (c.skip == Skip::kCoarseCodes) {

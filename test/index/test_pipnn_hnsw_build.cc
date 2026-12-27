@@ -408,7 +408,7 @@ TEST_P(PipnnHnswBuildTest, TheFirstLinkIsTheNearestRowAtAnyScale) {
 // row. By L2 they do not matter, and zero rows do not count.
 TEST_P(PipnnHnswBuildTest, LeavesInnerProductRowsOfUnevenLengthsToTheCaller) {
   const size_t n = 6000, d = 24;
-  for (float spread : {0.15f, 0.2f}) {  // 8.7% and 11.5%
+  for (float spread : {0.3f, 0.4f}) {  // 17.3% and 23.1%
     std::vector<float> x = RowsOfLengthsAround1(n, d, 4, spread);
     std::fill_n(x.begin() + 100 * d, 300 * d, 0.f);
     for (bool inner_product : {true, false}) {

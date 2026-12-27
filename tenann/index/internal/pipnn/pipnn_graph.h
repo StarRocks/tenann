@@ -46,9 +46,10 @@ constexpr int kMinPairSteps = 32;
 /// batch build. The neighbors of a row by inner product are close to it while all rows are about as
 /// long; where lengths differ a lot they are the longest rows, wherever those lie, and no block of
 /// close rows holds them. On 7 datasets with spreads up to 4.4% recall is within 1.1 points of
-/// insertion's or above it. Of three others it is 2 to 3 points under at 17.5% and 20%, and at 28%
-/// most rows are out of reach.
-constexpr double kMaxLengthSpread = 0.1;
+/// insertion's or above it. At 17.5% (GloVe, 200 dimensions) it is up to 1.3 points under at M 16
+/// and 2.8 at M 32, for 47% to 74% less build CPU with SQ8. At 20.1% (GloVe, 100 dimensions) it is
+/// up to 2.9 points under, or too many rows are out of reach; at 28% (GIST) most are.
+constexpr double kMaxLengthSpread = 0.2;
 
 struct LayerParams {
   /// Most links a row gets.

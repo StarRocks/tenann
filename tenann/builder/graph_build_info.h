@@ -59,9 +59,8 @@ struct GraphBuildInfo {
     /// After the batch build more than 1 row in 64 could not be reached from the entry point
     /// (unreached_rows); linking them one at a time would cost more than insertion.
     kUnreachedRows,
-    /// Inner product: the lengths of the rows spread more than 10% (length_spread). The nearest
-    /// rows
-    /// are then the longest ones rather than close ones, and the batch build looks for close ones.
+    /// Inner product: the lengths of the rows spread more than 20% (length_spread). The nearest
+    /// rows are then the longest ones, not close ones, which is what the batch build looks for.
     kUnevenLengths,
   };
 
