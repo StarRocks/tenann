@@ -44,7 +44,7 @@ namespace tenann {
 class HnswBuildStorage : public faiss::IndexFlat {
  public:
   /// |normalized|: every value lies in [-1, 1], so the 8-bit range spans the rows' exact extremes;
-  /// other rows take it from quantiles, ignoring an outlier tail.
+  /// other rows take what all but a few outlying rows need.
   HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric, MemoryAccountantPtr accountant,
                    bool int8_build, bool normalized);
   ~HnswBuildStorage() override;
@@ -81,8 +81,11 @@ class HnswBuildStorage : public faiss::IndexFlat {
   void Reserve(size_t rows);
   void SyncView();
   // 8-bit codes for rows [from, to); widens the range (re-encoding earlier rows) when the rows'
-  // bulk falls outside it. A non-finite value turns the 8-bit build off.
+  // bulk falls outside it. A non-finite value, or codes too coarse to tell the rows apart, turn the
+  // 8-bit build off.
   void Encode(size_t from, size_t to);
+  // Whether the codes of the first |rows| rows leave most pairs of them only a few steps apart.
+  bool CodesTooCoarse(size_t rows) const;
   // Returns false if a value in the rows is not finite.
   bool EncodeRows(size_t from, size_t to);
   // Frees the 8-bit copy; distances are float from then on.

@@ -224,32 +224,48 @@ inline uint8_t EncodeValue(float v, float lo, float scale) {
   return static_cast<uint8_t>(std::nearbyint(c));
 }
 
-// The 8-bit range of a batch: its values' 0.1% and 99.9% quantiles, the usual percentile
-// calibration, not their extremes. A few outlying values would otherwise stretch the range until
-// every other value has only a few codes left, and the build distances between them collapse;
-// clipped, they only blur the edges of the rows that hold them. Estimated from a fixed-size sample,
-// so the cost does not grow with the batch. Returns false if the values hold no finite one.
-constexpr size_t kRangeSamples = 1 << 16;
-constexpr double kRangeTail = 1e-3;
-
-bool BatchRange(const float* x, size_t count, float* lo, float* hi) {
-  std::vector<float> s;
-  if (count <= kRangeSamples) {
-    s.assign(x, x + count);
-  } else {
-    std::mt19937_64 rng(count);  // fixed per batch size: the same rows encode the same way
-    std::uniform_int_distribution<size_t> pick(0, count - 1);
-    s.resize(kRangeSamples);
-    for (auto& v : s) v = x[pick(rng)];
+// The least and the largest value of a row, NaN aside. In lanes: a minimum over floats does not
+// vectorize by itself.
+void RowExtremes(const float* x, size_t d, float* low, float* high) {
+  constexpr size_t kLanes = 8;
+  float lo[kLanes], hi[kLanes];
+  std::fill(lo, lo + kLanes, std::numeric_limits<float>::infinity());
+  std::fill(hi, hi + kLanes, -std::numeric_limits<float>::infinity());
+  size_t i = 0;
+  for (; i + kLanes <= d; i += kLanes) {
+    for (size_t t = 0; t < kLanes; t++) {
+      const float v = x[i + t];
+      lo[t] = v < lo[t] ? v : lo[t];
+      hi[t] = v > hi[t] ? v : hi[t];
+    }
   }
-  s.erase(std::remove_if(s.begin(), s.end(), [](float v) { return !std::isfinite(v); }), s.end());
-  if (s.empty()) return false;
-  const size_t k = static_cast<size_t>(kRangeTail * s.size());
-  std::nth_element(s.begin(), s.begin() + k, s.end());
-  *lo = s[k];
-  std::nth_element(s.begin(), s.end() - 1 - k, s.end());
-  *hi = s[s.size() - 1 - k];
-  return true;
+  for (; i < d; i++) {
+    lo[0] = x[i] < lo[0] ? x[i] : lo[0];
+    hi[0] = x[i] > hi[0] ? x[i] : hi[0];
+  }
+  *low = *std::min_element(lo, lo + kLanes);
+  *high = *std::max_element(hi, hi + kLanes);
+}
+
+// The 8-bit range of a batch: what its rows need, but for about one row in this many. A few
+// outlying rows would otherwise stretch the range until every other value has only a few codes
+// left, and the build distances between them collapse; clipped, they only blur the edges of the
+// rows that hold them. The share is one of rows, not of values: one large value in every row is a
+// tiny share of the values of wide rows, and can be all that tells the rows apart. Returns false if
+// the rows hold no finite value.
+constexpr size_t kClippedRowShare = 256;
+
+bool BatchRange(const float* x, size_t rows, size_t d, float* lo, float* hi) {
+  std::vector<float> low(rows), high(rows);
+#pragma omp parallel for
+  for (size_t r = 0; r < rows; r++) RowExtremes(x + r * d, d, &low[r], &high[r]);
+  // Half of them at either end, one at least; none of fewer than 5 rows.
+  const size_t out = std::min(rows / (2 * kClippedRowShare) + 1, (rows - 1) / 4);
+  std::nth_element(low.begin(), low.begin() + out, low.end());
+  std::nth_element(high.begin(), high.end() - 1 - out, high.end());
+  *lo = low[out];
+  *hi = high[rows - 1 - out];
+  return *lo <= *hi;
 }
 
 // Normalized rows: every value is in [-1, 1], so their exact extremes bound the range at no more
@@ -553,7 +569,7 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
   float mn, mx;
   const float* x = xb() + from * d;
   const size_t count = (to - from) * d;
-  if (!(normalized_ ? ExactRange(x, count, &mn, &mx) : BatchRange(x, count, &mn, &mx))) {
+  if (!(normalized_ ? ExactRange(x, count, &mn, &mx) : BatchRange(x, to - from, d, &mn, &mx))) {
     T_LOG(WARNING) << "HNSW build: rows hold no finite value, building with float distances";
     DropInt8();
     return;
@@ -584,7 +600,31 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
   if (!EncodeRows(from, to)) {
     T_LOG(WARNING) << "HNSW build: a row holds a non-finite value, building with float distances";
     DropInt8();
+  } else if (!normalized_ && CodesTooCoarse(to)) {
+    T_LOG(INFO) << "HNSW build: 8-bit codes can't tell the rows apart, building with float "
+                   "distances";
+    DropInt8();
   }
+}
+
+bool HnswBuildStorage::CodesTooCoarse(size_t rows) const {
+  // Few rows can be close together by chance; a later batch asks again.
+  constexpr size_t kMinRows = 1000, kPairs = 1024;
+  // Rounding leaves the squared distance of two rows D code steps apart off by about 0.8 / D of
+  // itself. Near neighbors are several times closer than rows drawn at random, so half of the
+  // random pairs must be at least this many steps apart: 2.5% off, 10% for rows 4 times closer.
+  constexpr int64_t kMinSteps = 32;
+  if (rows < kMinRows) return false;
+  const Kernels& kernels = GetKernels();
+  std::mt19937_64 rng(rows);  // the same rows get the same answer
+  size_t pairs = 0, close = 0;
+  for (size_t i = 0; i < kPairs; i++) {
+    const size_t a = rng() % rows, b = rng() % rows;
+    if (memcmp(xb() + a * d, xb() + b * d, code_size) == 0) continue;  // repeated rows say nothing
+    pairs++;
+    close += kernels.one(int8_ + a * d, int8_ + b * d, d) < kMinSteps * kMinSteps;
+  }
+  return close * 2 > pairs;
 }
 
 bool HnswBuildStorage::EncodeRows(size_t from, size_t to) {
