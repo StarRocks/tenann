@@ -486,6 +486,37 @@ TEST_F(HnswBuildStorageTest, Int8BuildGivesWayWhenItsCodesAreTooCoarse) {
   }
 }
 
+// Values so small that the square of a code step is no normal float: the build distances must
+// still tell near rows from far ones.
+TEST_F(HnswBuildStorageTest, Int8BuildWorksOnTinyValues) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 32;
+  const size_t n = 6000, k = 10;
+  for (float scale : {1e-15f, 1e-18f, 1e-19f}) {
+    SCOPED_TRACE(scale);
+    auto data = ManifoldVectors(n, dim, 5, 81);
+    auto queries = ManifoldVectors(200, dim, 5, 82);
+    for (auto* v : {&data, &queries}) {
+      for (auto& x : *v) x *= scale;
+    }
+    auto truth = ExactTopK(data, queries, dim, k, false);
+    float recall[2];
+    for (int int8 = 0; int8 < 2; int8++) {
+      auto meta = MakeMeta(dim, MetricType::kL2Distance, int8 == 1);
+      auto path = TempPath("tiny");
+      EXPECT_EQ(Build(meta, data, dim, 3000, path), int8 == 1);
+      recall[int8] = Recall(meta, path, queries, dim, k, truth, /*ef_search=*/10);
+      std::remove(path.c_str());
+    }
+    EXPECT_GE(recall[0], 0.8f) << "float build";
+    EXPECT_GE(recall[1], recall[0] - 0.02f) << "float " << recall[0] << " int8 " << recall[1];
+    printf("values x %g: recall@10 float build %.4f, int8 build %.4f\n", scale, recall[0],
+           recall[1]);
+  }
+}
+
 // A non-finite value turns the 8-bit build off for the rest of the build instead of reaching the
 // codes: what was built so far stays, later batches use float distances, the 8-bit copy is released
 // and every row is still found.

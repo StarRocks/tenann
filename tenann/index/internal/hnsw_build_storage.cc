@@ -299,7 +299,11 @@ class Int8L2DistanceComputer : public faiss::DistanceComputer {
         lo_(lo),
         scale_(scale),
         inv_(1.0f / (scale * scale)),
-        k_(GetKernels()) {}
+        k_(GetKernels()) {
+    // The build only compares distances of one scale, so where the square of a very small or very
+    // large step is no normal float the integer distances serve as they are.
+    if (!std::isnormal(inv_)) inv_ = 1.0f;
+  }
 
   void set_query(const float* x) override {
     // The build queries with rows of the storage itself; use their codes as they are.
