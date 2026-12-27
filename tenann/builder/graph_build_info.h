@@ -86,7 +86,8 @@ struct GraphBuildInfo {
   const char* kernel = "";
   /// The median distance of two rows in code steps.
   double median_pair_steps = 0;
-  /// Inner product: the standard deviation of the rows' lengths over their mean; 0 otherwise.
+  /// Inner product: the standard deviation of the rows' lengths over their mean, all-zero rows not
+  /// counted; 0 otherwise.
   double length_spread = 0;
   double blocks_per_row = 0;
   /// Rows with the content of an earlier row, linked behind it.

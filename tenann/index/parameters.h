@@ -166,7 +166,11 @@ struct IndexWriterOptions {
   //   groups that fit a block already are not split 3 ways again, so a row is in fewer blocks, by
   //   more the smaller the value: on 100,000 rows in 67 at 72, 41 at 48, 22 at 30, 6.1 at 12 and
   //   2.4 at 6.
-  // - pipnn_candidates: candidate pool per row, 1..255.
+  // - pipnn_candidates: candidate pool per row, 1..255. It has to grow with the fanout: a small
+  // pool
+  //   filled from many blocks holds the very nearest rows only, and the links chosen from them are
+  //   fewer. On 12,000 rows, M 16, recall at efSearch 16 is 99.3% with 48 and 48, 91.5% with a
+  //   fanout of 255 and 48, and 99.4% with 255 and 96.
   // - pipnn_min_rows: with fewer rows than this the graph is built by insertion.
   bool pipnn_requested = false;
   DEFINE_OPTIONAL_PARAM(int, pipnn_fanout, 0);
