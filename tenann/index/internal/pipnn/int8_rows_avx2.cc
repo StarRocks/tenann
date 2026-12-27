@@ -368,6 +368,23 @@ PIPNN_AVX2 inline void DistM(const Rows8& r, int32_t a, const uint8_t* ua, const
   for (int t = 0; t < M; t++) dis[t] = term[a] + term[b[t]] + 128 * r.sum[b[t]] - 2 * Sum(s[t]);
 }
 
+PIPNN_AVX2 void Distances(const Rows8& r, int32_t a, const int32_t* b, size_t count, Scratch* sc,
+                          int32_t* dis) {
+  uint8_t* u = sc->unsigned_rows.Get<uint8_t>(r.stride);
+  Unsign(r.row(a), r.stride, u);
+  for (size_t t = 4; t < std::min<size_t>(8, count); t++) {
+    _mm_prefetch(reinterpret_cast<const char*>(r.row(b[t])), _MM_HINT_T0);
+  }
+  size_t j = 0;
+  for (; j + 4 <= count; j += 4) {
+    for (size_t t = j + 8; t < std::min(j + 12, count); t++) {
+      _mm_prefetch(reinterpret_cast<const char*>(r.row(b[t])), _MM_HINT_T0);
+    }
+    DistM<4>(r, a, u, b + j, dis + j);
+  }
+  for (; j < count; j++) DistM<1>(r, a, u, b + j, dis + j);
+}
+
 // The distances are compared as floats, as HNSW compares the float distances its storage returns.
 PIPNN_AVX2 void Prune(const Rows8& r, int32_t x, const int32_t* cand, size_t l, int R, Scratch* sc,
                       int32_t* out) {
@@ -551,17 +568,9 @@ PIPNN_AVX2 void OfferBlock(const int32_t* ids, size_t s, int k, const int32_t* n
   }
 }
 
-const Int8Kernels kKernels = {"avx2",
-                              7,
-                              Stride,
-                              EncodeRow,
-                              BlockKnn,
-                              PackCenters,
-                              AssignCenters,
-                              Prune,
-                              Offer,
-                              OfferBlock,
-                              internal::SketchRowAvx2};
+const Int8Kernels kKernels = {"avx2",   7,           Stride,        EncodeRow,
+                              BlockKnn, PackCenters, AssignCenters, Distances,
+                              Prune,    Offer,       OfferBlock,    internal::SketchRowAvx2};
 
 }  // namespace
 

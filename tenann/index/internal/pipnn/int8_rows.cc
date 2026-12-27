@@ -190,9 +190,11 @@ bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
   out->mid = mid;
   out->scale = scale;
   // The pools only compare distances of one scale, so where the square of a very small or very
-  // large step is no normal float the integer distances serve as they are.
+  // large step leaves a distance, up to 2^31 of them, outside the normal floats the integer
+  // distances serve as they are.
   const float inv_scale2 = 1 / (scale * scale);
-  out->inv_scale2 = std::isnormal(inv_scale2) ? inv_scale2 : 1;
+  out->inv_scale2 =
+      std::isnormal(inv_scale2) && std::isfinite(inv_scale2 * 0x1p31f) ? inv_scale2 : 1;
   out->ip_term.reset();
   out->codes.reset(new int8_t[n * out->stride]);
   out->norm.reset(new int32_t[n]);

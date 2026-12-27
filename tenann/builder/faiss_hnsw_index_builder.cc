@@ -295,6 +295,7 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
     params.candidates =
         std::min(std::max(index_writer_options_.pipnn_candidates, 1), pipnn::kMaxCandidates);
     params.inner_product = common_params_.metric_type == MetricType::kInnerProduct;
+    params.unit_rows = common_params_.metric_type == MetricType::kCosineSimilarity;
     params.threads = omp_get_max_threads();
     info.fanout = params.fanout;
     info.candidates = params.candidates;
@@ -320,6 +321,9 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
       case pipnn::HnswPipnnResult::kUnevenLengths:
         info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnevenLengths;
         break;
+      case pipnn::HnswPipnnResult::kRepeatedRows:
+        info.pipnn_skip = GraphBuildInfo::PipnnSkip::kRepeatedRows;
+        break;
       case pipnn::HnswPipnnResult::kTooManyUnreached:
         info.pipnn_skip = GraphBuildInfo::PipnnSkip::kUnreachedRows;
         break;
@@ -339,6 +343,7 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
   info.length_spread = stats.level0.length_spread;
   info.blocks_per_row = static_cast<double>(stats.level0.block_rows) / n;
   info.repeated_rows = stats.level0.copies;
+  info.left_out_rows = stats.level0.left_out;
   info.unreached_rows = stats.unreached_rows;
   info.repaired_rows = stats.repaired_rows;
   info.unreached_after_repair = stats.unreached_after_repair;

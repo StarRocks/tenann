@@ -395,6 +395,12 @@ TEST_P(PipnnInt8RowsTest, PruneMatchesPlainLoops) {
           c.resize(l);
           std::vector<int32_t> out(R, 12345);
           k_->prune(r, q, c.data(), l, R, &sc_, out.data());
+          std::vector<int32_t> distances(l + 1, 12345);
+          k_->distances(r, q, c.data(), l, &sc_, distances.data());
+          for (size_t t = 0; t < l; t++) {
+            ASSERT_EQ(distances[t], PairDistance(r, q, c[t])) << "d=" << d << " t=" << t;
+          }
+          ASSERT_EQ(distances[l], 12345) << "wrote past the last distance";
           std::vector<std::pair<int64_t, int32_t>> by_distance;
           for (int32_t v : c) by_distance.push_back({PairDistance(r, q, v), v});
           std::sort(by_distance.begin(), by_distance.end());
@@ -488,6 +494,9 @@ TEST_P(PipnnInt8RowsTest, DistancesAreExactAtTheEndsOfTheCodeRange) {
       }
       std::vector<int32_t> got(n);
       k_->prune(r, q, c.data(), c.size(), int(n), &sc_, got.data());
+      std::vector<int32_t> distances(c.size());
+      k_->distances(r, q, c.data(), c.size(), &sc_, distances.data());
+      for (size_t t = 0; t < c.size(); t++) ASSERT_EQ(distances[t], L2(r, q, c[t])) << "d=" << d;
       std::vector<std::pair<int64_t, int32_t>> by_distance;
       for (int32_t v : c) by_distance.push_back({L2(r, q, v), v});
       std::sort(by_distance.begin(), by_distance.end());

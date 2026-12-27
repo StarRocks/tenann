@@ -389,6 +389,21 @@ PIPNN_VNNI inline int32_t Dist1(const Rows8& r, int32_t a, int32_t b) {
   return term[a] + term[b] + 256 * r.sum[b] - 2 * _mm512_reduce_add_epi32(s);
 }
 
+PIPNN_VNNI void Distances(const Rows8& r, int32_t a, const int32_t* b, size_t count, Scratch*,
+                          int32_t* dis) {
+  for (size_t t = 4; t < std::min<size_t>(8, count); t++) {
+    _mm_prefetch(reinterpret_cast<const char*>(r.row(b[t])), _MM_HINT_T0);
+  }
+  size_t j = 0;
+  for (; j + 4 <= count; j += 4) {
+    for (size_t t = j + 8; t < std::min(j + 12, count); t++) {
+      _mm_prefetch(reinterpret_cast<const char*>(r.row(b[t])), _MM_HINT_T0);
+    }
+    Dist4(r, a, b + j, dis + j);
+  }
+  for (; j < count; j++) dis[j] = Dist1(r, a, b[j]);
+}
+
 // The distances are compared as floats, as HNSW compares the float distances its storage returns.
 PIPNN_VNNI void Prune(const Rows8& r, int32_t x, const int32_t* cand, size_t l, int R, Scratch* sc,
                       int32_t* out) {
@@ -554,17 +569,9 @@ PIPNN_VNNI void OfferBlock(const int32_t* ids, size_t s, int k, const int32_t* n
   }
 }
 
-const Int8Kernels kKernels = {"avx512vnni",
-                              8,
-                              Stride,
-                              EncodeRow,
-                              BlockKnn,
-                              PackCenters,
-                              AssignCenters,
-                              Prune,
-                              Offer,
-                              OfferBlock,
-                              internal::SketchRowAvx2};
+const Int8Kernels kKernels = {"avx512vnni", 8,           Stride,        EncodeRow,
+                              BlockKnn,     PackCenters, AssignCenters, Distances,
+                              Prune,        Offer,       OfferBlock,    internal::SketchRowAvx2};
 
 }  // namespace
 

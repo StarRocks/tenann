@@ -51,6 +51,17 @@ constexpr int kMinPairSteps = 32;
 /// up to 2.9 points under, or too many rows are out of reach; at 28% (GIST) most are.
 constexpr double kMaxLengthSpread = 0.2;
 
+/// Rows with the content of an earlier row that are linked behind it: a search that reaches the row
+/// finds as many copies of it, enough for a top 10. Copies are all as far from a query as the row,
+/// so a search passing by takes in every copy it can reach before any row farther off, and ends
+/// once they fill its result list: with a few hundred zero rows in reach of one another, a sixth of
+/// all queries ended there. The number stays under the smallest list in use, HNSW's default of 16.
+constexpr int kLinkedCopies = 10;
+/// No search returns the copies beyond kLinkedCopies, which a search for more than 10 rows near
+/// them misses. For queries spread like the rows, as many of them are near such copies as there are
+/// such copies among the rows: with more than one row in this many, batch build is given up.
+constexpr size_t kMaxLeftOutShare = 200;
+
 struct LayerParams {
   /// Most links a row gets.
   int degree = 0;
@@ -60,9 +71,12 @@ struct LayerParams {
   int candidates = 0;
   /// The rows are compared by inner product, the larger the closer, instead of L2.
   bool inner_product = false;
-  /// Give up when the codes are too coarse for the rows (kMinPairSteps), or the rows too uneven in
-  /// length for inner product (kMaxLengthSpread). For the layer of all rows: the few rows of an
-  /// upper level can be close together by chance.
+  /// All-zero rows are no answer to a query, so their copies don't count for kMaxLeftOutShare: by
+  /// inner product they rank below any row that points the way the query does.
+  bool ignore_zeros = false;
+  /// Give up when the codes are too coarse for the rows (kMinPairSteps), the rows too uneven in
+  /// length for inner product (kMaxLengthSpread), or too many of them repeated too often
+  /// (kMaxLeftOutShare).
   bool check_rows = false;
   int64_t seed = 0;
   int threads = 1;
@@ -89,6 +103,9 @@ struct LayerStats {
   size_t block_rows = 0;
   /// Rows that repeat an earlier row.
   size_t copies = 0;
+  /// Copies beyond kLinkedCopies of the same row, where they were counted: without all-zero rows if
+  /// ignore_zeros.
+  size_t left_out = 0;
   /// The median distance of two rows in code steps, where it was checked.
   double pair_steps = 0;
   /// Inner product: the spread of the rows' lengths, where it was checked.
@@ -101,6 +118,7 @@ enum class LayerResult {
   kUnencodableRows,
   kCoarseCodes,    // half of the row pairs are under kMinPairSteps code steps apart
   kUnevenLengths,  // the lengths of the rows spread more than kMaxLengthSpread
+  kRepeatedRows,   // more than one row in kMaxLeftOutShare is a copy no search would return
 };
 
 /// Builds the links of one layer over n rows of d floats, compared by squared L2 or by inner

@@ -121,6 +121,21 @@ class Duplicates {
   size_t num_slots(size_t n) const { return slot_of_.empty() ? n : ids_.size(); }
   int32_t id(size_t slot) const { return slot_of_.empty() ? int32_t(slot) : ids_[slot]; }
 
+  /// The copies beyond kLinkedCopies of the same row.
+  size_t CountLeftOut(const float* x, size_t d, bool ignore_zeros) const {
+    std::vector<size_t> rows(ids_.size(), 0);
+    for (int32_t slot : slot_of_) rows[slot]++;
+    size_t left_out = 0;
+    for (size_t s = 0; s < ids_.size(); s++) {
+      if (rows[s] <= size_t(kLinkedCopies) + 1) continue;
+      const float* row = x + size_t(ids_[s]) * d;
+      if (!ignore_zeros || std::any_of(row, row + d, [](float v) { return v != 0; })) {
+        left_out += rows[s] - 1 - size_t(kLinkedCopies);
+      }
+    }
+    return left_out;
+  }
+
   /// Empties the links of the copies and returns next_copy; consumes ids().
   std::vector<int32_t> LinkCopies(int32_t* links, size_t degree) {
     std::vector<int32_t> next(slot_of_.size(), -1);
@@ -360,6 +375,11 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
     std::fill(out->links.get(), out->links.get() + size_t(degree) * std::min<size_t>(n, 1), -1);
     out->next_copy = dup.LinkCopies(out->links.get(), size_t(degree));
     return LayerResult::kBuilt;
+  }
+
+  if (params.check_rows) {
+    stats->left_out = dup.CountLeftOut(x, d, params.ignore_zeros);
+    if (stats->left_out > n / kMaxLeftOutShare) return LayerResult::kRepeatedRows;
   }
 
   Rows8 rows;

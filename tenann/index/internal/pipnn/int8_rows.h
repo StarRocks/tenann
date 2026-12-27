@@ -194,6 +194,10 @@ struct Int8Kernels {
   void (*assign_centers)(const Rows8& r, const int32_t* ids, size_t S, const Centers8& c, int f,
                          Scratch* sc, uint16_t* out);
 
+  /// The distances of row a to each of count rows.
+  void (*distances)(const Rows8& r, int32_t a, const int32_t* b, size_t count, Scratch* sc,
+                    int32_t* dis);
+
   /// HNSW's neighbor selection for row x over cand[0..l): candidates by (distance, id); one is kept
   /// unless it is closer to a kept one than to x. Writes at most R ids to out, -1 padded.
   void (*prune)(const Rows8& r, int32_t x, const int32_t* cand, size_t l, int R, Scratch* sc,

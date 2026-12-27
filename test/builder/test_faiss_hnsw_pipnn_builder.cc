@@ -160,6 +160,13 @@ std::vector<float> UnevenLengths(size_t n, uint32_t dim, int seed) {
   return data;
 }
 
+// n / times different rows, each that many times.
+std::vector<float> RepeatedVectors(size_t n, uint32_t dim, int seed, size_t times) {
+  std::vector<float> v = ClusteredVectors(n, dim, seed);
+  for (size_t i = n / times; i < n; i++) std::copy_n(&v[(i % (n / times)) * dim], dim, &v[i * dim]);
+  return v;
+}
+
 // 20 clusters, each far tighter than the gaps between them: islands for a graph of nearest rows.
 std::vector<float> IslandVectors(size_t n, uint32_t dim, int seed) {
   std::mt19937 rng(seed);
@@ -549,10 +556,11 @@ TEST_F(FaissHnswPipnnBuilderTest, CpuAndDimensionFallBackAtOpen) {
 // Rows a batch build is no good for, found in the middle of Flush(): rows the codes can't tell
 // apart, found from the codes before a block is built; inner product rows of uneven lengths, found
 // before they are encoded; and rows whose batch graph leaves most of them out of reach, found
-// before the repair would link them one at a time. Either way the
-// graph is built by insertion, in the batches Add() would have built and with the storage's own
-// 8-bit distances: with one thread the file is byte for byte that of a build without the options,
-// and the time is that build's plus a part of it, not a multiple.
+// before the repair would link them one at a time; and rows repeated more often than the batch
+// build links copies of one. Either way the graph is built by insertion, in the batches Add() would
+// have built and with the storage's own 8-bit distances: with one thread the file is byte for byte
+// that of a build without the options, and the time is that build's plus a part of it, not a
+// multiple.
 TEST_F(FaissHnswPipnnBuilderTest, RowsABatchBuildIsNoGoodForEndInInsertion) {
   OmpThreads one(1);
   const size_t n = 12000, flush = 5000;
@@ -572,6 +580,8 @@ TEST_F(FaissHnswPipnnBuilderTest, RowsABatchBuildIsNoGoodForEndInInsertion) {
       {"rows of very uneven lengths, inner product", 65, UnevenLengths(n, 65, 23),
        MetricType::kInnerProduct, Skip::kUnevenLengths},
       {"islands", 24, IslandVectors(n, 24, 22), MetricType::kL2Distance, Skip::kUnreachedRows},
+      {"every row 20 times", 24, RepeatedVectors(n, 24, 24, 20), MetricType::kL2Distance,
+       Skip::kRepeatedRows},
   };
   for (const Case& c : cases) {
     for (int quantizer : {kFlat, kSQ8}) {
@@ -592,6 +602,10 @@ TEST_F(FaissHnswPipnnBuilderTest, RowsABatchBuildIsNoGoodForEndInInsertion) {
       if (c.skip == Skip::kUnevenLengths) {
         EXPECT_GT(info.length_spread, 0.2) << info.ToString();
         EXPECT_EQ(info.median_pair_steps, 0.0) << "given up before the rows are encoded";
+        EXPECT_EQ(info.blocks_per_row, 0.0) << info.ToString();
+      } else if (c.skip == Skip::kRepeatedRows) {
+        EXPECT_EQ(info.repeated_rows, static_cast<int64_t>(n / 20 * 19)) << info.ToString();
+        EXPECT_EQ(info.left_out_rows, static_cast<int64_t>(n / 20 * 9)) << info.ToString();
         EXPECT_EQ(info.blocks_per_row, 0.0) << info.ToString();
       } else if (c.skip == Skip::kCoarseCodes) {
         EXPECT_GT(info.median_pair_steps, 0.0);
