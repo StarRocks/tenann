@@ -480,8 +480,8 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
     int fanout, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
-  for (const Case& c : {Case{12, 10, 0xf6eea5a52f81f4dcull, 0xd499045ce3c5523aull},
-                        Case{48, 40, 0x883190ba24ada823ull, 0xd20673e3e4efc31dull}}) {
+  for (const Case& c : {Case{12, 10, 0xf2b5a0bb5b5bd60dull, 0x91f23cd9bea0ece6ull},
+                        Case{48, 40, 0x032de344798b90bfull, 0x814a271714463061ull}}) {
     SCOPED_TRACE("fanout " + std::to_string(c.fanout));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -917,21 +917,23 @@ TEST_P(PipnnHnswBuildTest, SearchesPassManyCopiesOfARow) {
 
 // Every copy of a row is an answer of its own: rows get deleted, and filters pass some rows only.
 // The one copy a filter passes is found wherever it is in the order, and so are the copies left
-// when those before them are deleted. 100 rows with the content of row 7, and every other row
-// alone; then every row 20 times.
+// when those before them are deleted. Every row 20 times, and 100 or 700 rows with the content of
+// row 7 and every other row alone.
 TEST_P(PipnnHnswBuildTest, FindsAnyCopyThroughAFilter) {
   const size_t n = 10000, d = 24;
   const int M = 16;
-  for (bool all_repeated : {false, true}) {
-    SCOPED_TRACE(all_repeated ? "every row 20 times" : "one row 100 times");
+  for (const int times : {20, 100, 700}) {
+    const bool all_repeated = times == 20;
+    SCOPED_TRACE((all_repeated ? "every row " : "one row ") + std::to_string(times) + " times");
     std::vector<float> x = ClusteredRows(n, d, 6);
     std::vector<faiss::idx_t> same;
     if (all_repeated) {
       for (size_t i = n / 20; i < n; i++) std::copy_n(&x[(i % (n / 20)) * d], d, &x[i * d]);
       for (size_t i = 7; i < n; i += n / 20) same.push_back(faiss::idx_t(i));
     } else {
-      for (size_t i = 107; i < 10000; i += 100) std::copy_n(&x[7 * d], d, &x[i * d]);
-      for (size_t i = 7; i < 10000; i += 100) same.push_back(faiss::idx_t(i));
+      const size_t step = n / times;
+      for (int c = 1; c < times; c++) std::copy_n(&x[7 * d], d, &x[(7 + c * step) * d]);
+      for (int c = 0; c < times; c++) same.push_back(faiss::idx_t(7 + c * step));
     }
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -947,7 +949,7 @@ TEST_P(PipnnHnswBuildTest, FindsAnyCopyThroughAFilter) {
     index.ntotal = n;
     index.hnsw = std::move(graph);
     faiss::SearchParametersHNSW params;
-    params.efSearch = 32;
+    params.efSearch = times > 100 ? 64 : 32;
     size_t found = 0;
     for (faiss::idx_t id : same) {
       faiss::IDSelectorBatch only(1, &id);

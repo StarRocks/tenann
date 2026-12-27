@@ -82,11 +82,16 @@ void PutLevel(const LayerGraph& g, int level, const std::vector<int32_t>& ids, i
   }
 }
 
-// Level 0: hangs the copies of a row behind it in a tree. The row links the first copy, in a free
-// slot or else in its last one. A copy links the row, the row's nearest neighbors in a quarter of
-// its slots, the next copies in half of them, and what the layer lists for it. A search that takes
-// in the row, or comes to one of its copies, can reach them all, hundreds in a few steps: with the
-// row itself deleted, or a filter that only the last copy passes, that copy is still found.
+// Level 0: hangs the copies of a row behind it in a tree. The row links the root, in a free slot or
+// else in its last one. A copy links the row, the copy after it, what the layer lists for it, and
+// the next copies of the tree in all slots left, or else the row's nearest neighbors in a quarter
+// of its slots. A search that takes in the row, or comes to one of its copies, can reach them all:
+// with the row itself deleted, or a filter that only one copy passes, that copy is still found. It
+// reads the lists of as many copies as its result list is long, so the few copies with others below
+// them link as many as they can: two steps from the root are about (2M)^2 copies. The link to the
+// copy after it is for later insertions, of the repair or of rows added to the index. A link to a
+// full list drives out one of its farthest, and copies are all as far as one another: a copy, and
+// all below it, would hang on a single link.
 void LinkCopies(const LayerGraph& g, const std::vector<uint8_t>& is_copy, faiss::HNSW* hnsw) {
   const size_t R = size_t(g.degree);
   auto row = [&](size_t i) {
@@ -99,21 +104,27 @@ void LinkCopies(const LayerGraph& g, const std::vector<uint8_t>& is_copy, faiss:
     if (is_copy[i] || g.next_copy[i] < 0) continue;
     copies.clear();
     for (int32_t c = g.next_copy[i]; c >= 0; c = g.next_copy[c]) copies.push_back(c);
+    // The layer lists rows with the first copies: these are the leaves.
+    std::reverse(copies.begin(), copies.end());
     faiss::HNSW::storage_idx_t* first = row(i);
     const size_t degree = size_t(std::find(first, first + R, -1) - first);
-    const size_t shared = std::min(degree, (R - 1) / 4);
-    size_t next = 1;  // the next copy to link
-    for (int32_t copy : copies) {
-      faiss::HNSW::storage_idx_t* links = row(size_t(copy));
-      faiss::HNSW::storage_idx_t* to = links;
-      *to++ = int32_t(i);
-      to = std::copy(first, first + shared, to);
-      for (size_t k = 0; k < R / 2 && next < copies.size(); k++) *to++ = copies[next++];
-      const int32_t* listed = g.links.get() + size_t(copy) * R;
-      for (size_t k = 0; k < R / 4 && listed[k] >= 0; k++) {
-        if (std::find(links, to, listed[k]) == to) *to++ = listed[k];
+    size_t next = 2;  // the next copy of the tree: the root has the one after it already
+    for (size_t c = 0; c < copies.size(); c++) {
+      faiss::HNSW::storage_idx_t* links = row(size_t(copies[c]));
+      const int32_t* listed = g.links.get() + size_t(copies[c]) * R;
+      size_t len = 0;
+      links[len++] = int32_t(i);
+      if (c + 1 < copies.size()) links[len++] = copies[c + 1];
+      for (size_t k = 0; k < R / 4 && listed[k] >= 0 && len < R; k++) links[len++] = listed[k];
+      if (next < copies.size()) {
+        while (len < R && next < copies.size()) links[len++] = copies[next++];
+      } else {
+        const size_t taken = len;
+        for (size_t k = 0; k < std::min(degree, R / 4) && len < R; k++) {
+          if (std::find(links, links + taken, first[k]) == links + taken) links[len++] = first[k];
+        }
       }
-      std::fill(to, links + R, -1);
+      std::fill(links + len, links + R, -1);
     }
     first[std::min(degree, R - 1)] = copies[0];
   }
