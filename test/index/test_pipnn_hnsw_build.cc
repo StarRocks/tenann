@@ -166,6 +166,7 @@ void ExpectValidGraph(const faiss::HNSW& hnsw, size_t n) {
   ASSERT_EQ(hnsw.levels.size(), n);
   ASSERT_GE(hnsw.entry_point, 0);
   ASSERT_EQ(hnsw.levels[hnsw.entry_point] - 1, hnsw.max_level);
+  ASSERT_EQ(*std::max_element(hnsw.levels.begin(), hnsw.levels.end()) - 1, hnsw.max_level);
   for (int level = 0; level <= hnsw.max_level; level++) {
     for (size_t i = 0; i < n; i++) {
       if (hnsw.levels[i] <= level) continue;
@@ -418,7 +419,7 @@ TEST_P(PipnnHnswBuildTest, LeavesInnerProductRowsOfUnevenLengthsToTheCaller) {
   const size_t n = 6000, d = 24;
   for (float spread : {0.3f, 0.4f}) {  // 17.3% and 23.1%
     std::vector<float> x = RowsOfLengthsAround1(n, d, 4, spread);
-    std::fill_n(x.begin() + 100 * d, 40 * d, 0.f);
+    std::fill_n(x.begin() + 100 * d, 300 * d, 0.f);
     for (bool inner_product : {true, false}) {
       SCOPED_TRACE("spread " + std::to_string(spread) + " ip " + std::to_string(inner_product));
       const bool uneven = inner_product && spread / std::sqrt(3.f) > kMaxLengthSpread;
@@ -467,8 +468,8 @@ TEST_P(PipnnHnswBuildTest, BuildsTheSameGraphWhateverTheThreadCount) {
 
 // The graph of a build, pinned down link for link: rows with repeats, a pool under and a pool over
 // the level-0 degree, several levels. The hashes were recorded when the upper levels came to be
-// built by insertion and copies to be left off them. A change that means to alter the graph
-// replaces them.
+// built by insertion, copies to be left off them, and links to copies to form a tree. A change that
+// means to alter the graph replaces them.
 TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
   const size_t n = 12000, d = 24;
   const int M = 8;
@@ -479,8 +480,8 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
     int fanout, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
-  for (const Case& c : {Case{12, 10, 0x3b750ed27533bcbfull, 0x0b11bd561b3f52b3ull},
-                        Case{48, 40, 0xc52bf8c09382d24bull, 0x15ed69666885b421ull}}) {
+  for (const Case& c : {Case{12, 10, 0x7358877620904b0aull, 0x42df17a81f8f1cdeull},
+                        Case{48, 40, 0x458163390d07efaeull, 0x9710150d682ed348ull}}) {
     SCOPED_TRACE("fanout " + std::to_string(c.fanout));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -846,18 +847,17 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepeatedRowsAreFoundWithTheirFirstCopy) {
   const size_t n = 9000, d = 16;
   const int M = 8;
   std::vector<float> x = ClusteredRows(n, d, 6);
-  // Rows 3000..3049 are all zero, and every row from 6000 on repeats the row 6000 before it.
-  std::fill(x.begin() + 3000 * d, x.begin() + 3050 * d, 0.f);
+  // Rows 3000..3299 are all zero, and every row from 6000 on repeats the row 6000 before it.
+  std::fill(x.begin() + 3000 * d, x.begin() + 3300 * d, 0.f);
   for (size_t i = 6000; i < n; i++) std::copy_n(&x[(i - 6000) * d], d, &x[i * d]);
   faiss::HNSW graph = EmptyGraph(M, 40);
   HnswPipnnStats stats;
   ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
   ExpectValidGraph(graph, n);
   if (HasFatalFailure()) return;
-  // 49 more zero rows, 10 of them linked, and 3000 repeats.
-  EXPECT_EQ(stats.level0.copies, 49u + 3000u);
-  EXPECT_EQ(stats.level0.left_out, 39u);
-  EXPECT_EQ(CountUnreached(graph, n), 39u);
+  // 299 more zero rows, and 3000 repeats.
+  EXPECT_EQ(stats.level0.copies, 299u + 3000u);
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
 
   faiss::IndexHNSWFlat index(int(d), M);
   index.storage->add(n, x.data());
@@ -875,18 +875,18 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepeatedRowsAreFoundWithTheirFirstCopy) {
              std::count(ids, ids + 10, faiss::idx_t(row + 6000));
   }
   EXPECT_GT(found, probes * 90 / 100);
-  // A zero row and the ten copies linked behind it.
+  // All of the 100 nearest to a zero row are zero rows.
   index.hnsw.efSearch = 200;
   const std::vector<float> zero(d, 0.f);
   std::vector<float> dist(100);
   std::vector<faiss::idx_t> ids(100);
   index.search(1, zero.data(), 100, dist.data(), ids.data());
-  EXPECT_EQ(std::count(dist.begin(), dist.end(), 0.f), 1 + kLinkedCopies);
+  EXPECT_EQ(std::count(dist.begin(), dist.end(), 0.f), 100);
 }
 
 // One zero row in ten, as embeddings that failed leave them in a cosine column. All zero rows are
-// as far from a query as one another: a search that comes by one and can reach the others fills its
-// result list with them and ends. With all copies linked, on every level, a third to a half of the
+// as far from a query as one another: a search that comes by one can fill its result list with them
+// and end. With zero rows on the upper levels, where searches start, a third to a half of the
 // neighbors were lost here at any list under a few thousand.
 TEST_P(PipnnHnswBuildTest, SearchesPassManyCopiesOfARow) {
   const size_t n = 12000, d = 24, nq = 200;
@@ -898,20 +898,12 @@ TEST_P(PipnnHnswBuildTest, SearchesPassManyCopiesOfARow) {
   for (size_t i = 0; i < n; i += 10) std::fill_n(&x[i * d], d, 0.f);
   faiss::HNSW graph = EmptyGraph(M, 40);
   HnswPipnnStats stats;
-  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8, false, true}, &graph, &stats), kBuilt);
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8}, &graph, &stats), kBuilt);
   ExpectValidGraph(graph, n);
   if (HasFatalFailure()) return;
   EXPECT_EQ(stats.level0.copies, n / 10 - 1);
-  EXPECT_EQ(stats.level0.left_out, 0u) << "zero rows of a cosine index are no answers";
-  EXPECT_EQ(CountUnreached(graph, n), n / 10 - 1 - kLinkedCopies);
-  // No copy starts a search or leads one down.
-  EXPECT_TRUE(graph.entry_point == 0 || graph.entry_point % 10 != 0);
-  for (size_t i = 10; i < n; i += 10) {
-    if (graph.levels[i] < 2) continue;
-    size_t begin, end;
-    graph.neighbor_range(i, 1, &begin, &end);
-    EXPECT_LT(graph.neighbors[begin], 0) << "copy " << i << " has links on level 1";
-  }
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
+  for (size_t i = 0; i < n; i += 10) EXPECT_EQ(graph.levels[i], 1) << "zero row " << i;
   for (int ef : {16, 64}) {
     faiss::IndexHNSWFlat inserted(int(d), M);
     inserted.hnsw.efConstruction = 40;
@@ -923,36 +915,57 @@ TEST_P(PipnnHnswBuildTest, SearchesPassManyCopiesOfARow) {
   }
 }
 
-// Every row 20 times: 9 copies of each would be in no search's reach, and a search for the 20
-// rows nearest to one would miss them.
-TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpRowsRepeatedTooOften) {
-  const size_t n = 8000, d = 24;
-  std::vector<float> x = ClusteredRows(n, d, 6);
-  for (size_t i = n / 20; i < n; i++) std::copy_n(&x[(i % (n / 20)) * d], d, &x[i * d]);
-  faiss::HNSW graph = EmptyGraph(8, 40);
-  HnswPipnnStats stats;
-  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats),
-            HnswPipnnResult::kRepeatedRows);
-  EXPECT_EQ(stats.level0.left_out, n / 20 * (19 - kLinkedCopies));
-  EXPECT_EQ(stats.level0.blocks, 0u) << "found before the first block";
-  // 11 times each, all are linked.
-  for (size_t i = n / 20 * 11; i < n; i++) x[i * d] += 1 + float(i) / n;
-  graph = EmptyGraph(8, 40);
-  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
-  EXPECT_EQ(stats.level0.left_out, 0u);
-  EXPECT_EQ(CountUnreached(graph, n), 0u);
-
-  // Zero rows by L2, by inner product, and of a cosine index: an answer to a query near the origin
-  // in the first case only.
-  x = RowsOfLengthsAround1(n, d, 6, 0.01f);
-  for (size_t i = 0; i < n; i += 100) std::fill_n(&x[i * d], d, 0.f);
-  for (int metric = 0; metric < 3; metric++) {
-    graph = EmptyGraph(8, 40);
-    graph.is_similarity = metric == 1;
-    EXPECT_EQ(
-        BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8, metric == 1, metric == 2}, &graph, &stats),
-        metric == 0 ? HnswPipnnResult::kRepeatedRows : kBuilt);
-    EXPECT_EQ(stats.level0.left_out, metric == 0 ? n / 100 - 1 - kLinkedCopies : 0);
+// Every copy of a row is an answer of its own: rows get deleted, and filters pass some rows only.
+// The one copy a filter passes is found wherever it is in the order, and so are the copies left
+// when those before them are deleted. 100 rows with the content of row 7, and every other row
+// alone; then every row 20 times.
+TEST_P(PipnnHnswBuildTest, FindsAnyCopyThroughAFilter) {
+  const size_t n = 10000, d = 24;
+  const int M = 16;
+  for (bool all_repeated : {false, true}) {
+    SCOPED_TRACE(all_repeated ? "every row 20 times" : "one row 100 times");
+    std::vector<float> x = ClusteredRows(n, d, 6);
+    std::vector<faiss::idx_t> same;
+    if (all_repeated) {
+      for (size_t i = n / 20; i < n; i++) std::copy_n(&x[(i % (n / 20)) * d], d, &x[i * d]);
+      for (size_t i = 7; i < n; i += n / 20) same.push_back(faiss::idx_t(i));
+    } else {
+      for (size_t i = 107; i < 10000; i += 100) std::copy_n(&x[7 * d], d, &x[i * d]);
+      for (size_t i = 7; i < 10000; i += 100) same.push_back(faiss::idx_t(i));
+    }
+    faiss::HNSW graph = EmptyGraph(M, 40);
+    HnswPipnnStats stats;
+    ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8}, &graph, &stats), kBuilt);
+    ExpectValidGraph(graph, n);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(CountUnreached(graph, n), 0u);
+    // One row of the content is above level 0 at most.
+    EXPECT_LE(std::count_if(same.begin(), same.end(), [&](auto i) { return graph.levels[i] > 1; }),
+              1);
+    faiss::IndexHNSWFlat index(int(d), M);
+    index.storage->add(n, x.data());
+    index.ntotal = n;
+    index.hnsw = std::move(graph);
+    faiss::SearchParametersHNSW params;
+    params.efSearch = 32;
+    size_t found = 0;
+    for (faiss::idx_t id : same) {
+      faiss::IDSelectorBatch only(1, &id);
+      params.sel = &only;
+      float dist;
+      faiss::idx_t got;
+      index.search(1, &x[size_t(id) * d], 1, &dist, &got, &params);
+      found += got == id;
+    }
+    EXPECT_EQ(found, same.size());
+    // The first half deleted.
+    faiss::IDSelectorBatch deleted(same.size() / 2, same.data());
+    faiss::IDSelectorNot rest(&deleted);
+    params.sel = &rest;
+    std::vector<float> dist(10);
+    std::vector<faiss::idx_t> ids(10);
+    index.search(1, &x[7 * d], 10, dist.data(), ids.data(), &params);
+    EXPECT_EQ(std::count(dist.begin(), dist.end(), 0.f), 10);
   }
 }
 
@@ -1211,11 +1224,12 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepeatedRowsDoNotSetTheCodeRange) {
   for (size_t i = 0; i < n; i += 100) x[i * d + (i / 100) % d] = float(1 + i / 100);
   faiss::HNSW graph = EmptyGraph(8, 40);
   HnswPipnnStats stats;
-  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 24, 4, false, true}, &graph, &stats), kBuilt);
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 24, 4}, &graph, &stats), kBuilt);
   ExpectValidGraph(graph, n);
   EXPECT_EQ(stats.level0.copies, n - 61);
-  EXPECT_EQ(CountUnreached(graph, n), n - 61 - kLinkedCopies);
-  // The 60 are found, for all the 5940 rows at one place.
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
+  // Most of the 60 are found from among the 5940 rows at one place, but for those whose search ends
+  // there.
   // (Insertion loses all of them: the zero rows link each other and nothing else.)
   faiss::IndexHNSWFlat index(int(d), 8);
   index.storage->add(n, x.data());
@@ -1229,7 +1243,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepeatedRowsDoNotSetTheCodeRange) {
     index.search(1, &x[i * d], 1, &distance, &id);
     found += id == faiss::idx_t(i);
   }
-  EXPECT_EQ(found, 60u);
+  EXPECT_GE(found, 45u);
 }
 
 }  // namespace

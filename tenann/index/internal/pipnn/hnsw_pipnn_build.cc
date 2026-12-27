@@ -54,18 +54,13 @@ double Seconds() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// The level of every row as HNSW insertion draws them, every link empty, and the first row of the
-// top level as the entry point. Copies have a place on the levels they drew, but nothing links them
-// there: on an upper level they would lead searches to one spot.
-void AssignLevels(size_t n, const std::vector<uint8_t>& is_copy, faiss::HNSW* hnsw) {
-  hnsw->prepare_level_tab(n);
-  int top = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (is_copy[i] || hnsw->levels[i] <= top) continue;
-    top = hnsw->levels[i];
-    hnsw->entry_point = static_cast<faiss::HNSW::storage_idx_t>(i);
-  }
-  hnsw->max_level = top - 1;
+// Sets up an empty graph on these levels (above 0): every link empty, and the first row of the top
+// level as the entry point.
+void SetLevels(std::vector<int> levels, faiss::HNSW* hnsw) {
+  hnsw->levels = std::move(levels);
+  hnsw->max_level = hnsw->prepare_level_tab(hnsw->levels.size(), /*preset_levels=*/true);
+  hnsw->entry_point = static_cast<faiss::HNSW::storage_idx_t>(
+      std::max_element(hnsw->levels.begin(), hnsw->levels.end()) - hnsw->levels.begin());
 }
 
 // Writes a layer's links into one level of the HNSW; `ids` are the index rows of the layer's rows
@@ -87,46 +82,47 @@ void PutLevel(const LayerGraph& g, int level, const std::vector<int32_t>& ids, i
   }
 }
 
-// Level 0: every copy takes the links of its first row, and the first kLinkedCopies of them hang
-// behind that row in a chain, each linking the next. Returns the copies left out (1), one value per
-// row.
-std::vector<uint8_t> LinkCopies(const LayerGraph& g, faiss::HNSW* hnsw) {
-  std::vector<uint8_t> left_out(g.n, 0);
+// Level 0: hangs the copies of a row behind it in a tree. The row links the first copy, in a free
+// slot or else in its last one, and every copy links the row's nearest neighbors and, in the other
+// half of its slots, the next copies. Rows elsewhere link none of them. A search that takes in the
+// row can reach all its copies, hundreds of them in a few steps: with the row itself deleted, or a
+// filter that only the last copy passes, that copy is still found.
+void LinkCopies(const LayerGraph& g, faiss::HNSW* hnsw) {
   const size_t R = size_t(g.degree);
   auto row = [&](size_t i) {
     size_t begin, end;
     hnsw->neighbor_range(i, 0, &begin, &end);
     return &hnsw->neighbors[begin];
   };
+  std::vector<int32_t> copies;
   for (size_t i = 0; i < g.next_copy.size(); i++) {
-    if (g.links[i * R] < 0) continue;  // a copy, or a row without links
-    const std::vector<faiss::HNSW::storage_idx_t> links(row(i), row(i) + R);
-    const auto free = std::find(links.begin(), links.end(), -1);
-    const size_t slot = free == links.end() ? R - 1 : size_t(free - links.begin());
-    faiss::HNSW::storage_idx_t* last = row(i);
-    int linked = 0;
-    for (int32_t c = g.next_copy[i]; c >= 0; c = g.next_copy[c]) {
-      faiss::HNSW::storage_idx_t* copy = std::copy(links.begin(), links.end(), row(size_t(c))) - R;
-      if (linked++ >= kLinkedCopies) {
-        left_out[c] = 1;
-        continue;
-      }
-      last[slot] = c;
-      last = copy;
+    if (g.links[i * R] < 0 || g.next_copy[i] < 0) continue;  // a copy, or a row without any
+    copies.clear();
+    for (int32_t c = g.next_copy[i]; c >= 0; c = g.next_copy[c]) copies.push_back(c);
+    faiss::HNSW::storage_idx_t* first = row(i);
+    const size_t degree = size_t(std::find(first, first + R, -1) - first);
+    const size_t shared = std::min(degree, (R + 1) / 2);
+    size_t next = 1;  // the next copy to link
+    for (size_t k = 0; k < copies.size(); k++) {
+      faiss::HNSW::storage_idx_t* to = row(size_t(copies[k]));
+      std::copy(first, first + shared, to);
+      size_t len = shared;
+      while (len < R && next < copies.size()) to[len++] = copies[next++];
+      // No more copies to link: the rest of the row's links.
+      for (size_t j = shared; len < R && j < degree; j++) to[len++] = first[j];
     }
+    first[std::min(degree, R - 1)] = copies[0];
   }
-  return left_out;
 }
 
 // Every level above 0 is a layer of its own over the rows on it, built by insertion: there are few
 // of them.
 LayerResult BuildUpperLevels(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                             const HnswPipnnParams& params, const std::vector<uint8_t>& is_copy,
-                             faiss::HNSW* hnsw) {
+                             const HnswPipnnParams& params, faiss::HNSW* hnsw) {
   for (int level = 1; level <= hnsw->max_level; level++) {
     std::vector<int32_t> ids;
     for (size_t i = 0; i < n; i++) {
-      if (hnsw->levels[i] > level && !is_copy[i]) ids.push_back(int32_t(i));
+      if (hnsw->levels[i] > level) ids.push_back(int32_t(i));
     }
     if (ids.size() < 2) continue;
     // As insertion does: rows of a higher level first, those of one level in random order. The
@@ -156,14 +152,12 @@ LayerResult BuildUpperLevels(const Int8Kernels& kernels, const float* x, size_t 
   return LayerResult::kBuilt;
 }
 
-// The rows a walk over level 0 from |start| does not reach, ascending, but for those left out on
-// purpose.
-std::vector<int32_t> UnreachedRows(const faiss::HNSW& hnsw, size_t n, int32_t start,
-                                   const std::vector<uint8_t>& left_out) {
-  std::vector<uint8_t> seen(left_out);
-  size_t reached = size_t(std::count(seen.begin(), seen.end(), 1)) + 1;
+// The rows a walk over level 0 from |start| does not reach, ascending.
+std::vector<int32_t> UnreachedRows(const faiss::HNSW& hnsw, size_t n, int32_t start) {
+  std::vector<uint8_t> seen(n, 0);
   std::vector<int32_t> todo{start};
   seen[start] = 1;
+  size_t reached = 1;
   while (!todo.empty()) {
     const int32_t u = todo.back();
     todo.pop_back();
@@ -197,10 +191,9 @@ struct WalkStart {
 // sound graph, though: searches leave such a group through the upper levels. Then the next rows by
 // level are tried, and the first whose walk reaches the bulk is the start; the small group is what
 // the repair links. A start on the top level becomes the entry point as well.
-WalkStart ChooseWalkStart(size_t n, const std::vector<uint8_t>& is_copy,
-                          const std::vector<uint8_t>& left_out, faiss::HNSW* hnsw) {
+WalkStart ChooseWalkStart(size_t n, const std::vector<uint8_t>& is_copy, faiss::HNSW* hnsw) {
   const size_t most = n / kMaxUnreachedShare;
-  WalkStart start{hnsw->entry_point, UnreachedRows(*hnsw, n, hnsw->entry_point, left_out)};
+  WalkStart start{hnsw->entry_point, UnreachedRows(*hnsw, n, hnsw->entry_point)};
   if (start.unreached.size() <= most) return start;
 
   // The highest rows after the entry point, lowest id first among equals.
@@ -215,7 +208,7 @@ WalkStart ChooseWalkStart(size_t n, const std::vector<uint8_t>& is_copy,
     }
   }
   for (int32_t row : others) {
-    std::vector<int32_t> unreached = UnreachedRows(*hnsw, n, row, left_out);
+    std::vector<int32_t> unreached = UnreachedRows(*hnsw, n, row);
     if (unreached.size() > most) continue;
     if (hnsw->levels[row] - 1 == hnsw->max_level) hnsw->entry_point = row;
     return WalkStart{row, std::move(unreached)};
@@ -247,8 +240,7 @@ void RemoveRepeatedLinks(size_t n, int threads, faiss::HNSW* hnsw) {
 // `start.unreached` are the rows the first walk missed; a repaired row can be the way into others,
 // so the walk and the repair repeat.
 void RepairUnreached(const float* x, size_t n, size_t d, const HnswPipnnParams& params,
-                     WalkStart start, const std::vector<uint8_t>& left_out, faiss::HNSW* hnsw,
-                     HnswPipnnStats* stats) {
+                     WalkStart start, faiss::HNSW* hnsw, HnswPipnnStats* stats) {
   std::vector<int32_t>& unreached = start.unreached;
   faiss::IndexFlat rows(
       static_cast<faiss::idx_t>(d),
@@ -264,7 +256,7 @@ void RepairUnreached(const float* x, size_t n, size_t d, const HnswPipnnParams& 
   hnsw->is_similarity = params.inner_product;
   const faiss::HNSW::storage_idx_t entry = start.row;
   for (int round = 0; round < kRepairRounds; round++) {
-    if (round > 0) unreached = UnreachedRows(*hnsw, n, entry, left_out);
+    if (round > 0) unreached = UnreachedRows(*hnsw, n, entry);
     if (unreached.empty()) break;
     if (dis == nullptr) {
       dis.reset(rows.get_distance_computer());
@@ -293,7 +285,7 @@ void RepairUnreached(const float* x, size_t n, size_t d, const HnswPipnnParams& 
   hnsw->is_similarity = similarity;
   // The last round's repairs are not walked again above.
   if (!unreached.empty()) {
-    stats->unreached_after_repair = UnreachedRows(*hnsw, n, entry, left_out).size();
+    stats->unreached_after_repair = UnreachedRows(*hnsw, n, entry).size();
   }
   if (stats->repaired_rows > 0) RemoveRepeatedLinks(n, params.threads, hnsw);
 }
@@ -308,49 +300,54 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
   T_CHECK(params.fanout >= 3 && params.fanout <= kMaxFanout && params.fanout % 3 == 0);
   T_CHECK(params.candidates >= 1 && params.candidates <= kMaxCandidates);
 
+  // The levels insertion draws, except that copies are on level 0 only.
+  std::vector<int> levels(n);
+  for (int& level : levels) level = graph->random_level() + 1;
+
   LayerParams lp;
   lp.degree = graph->nb_neighbors(0);  // 2M
   lp.top_fanout = params.fanout / 3;
   lp.candidates = params.candidates;
   lp.inner_product = params.inner_product;
-  lp.ignore_zeros = params.inner_product || params.unit_rows;
   lp.check_rows = true;
   lp.seed = kSeed;
   lp.threads = params.threads;
+  lp.levels = &levels;
   LayerGraph level0;
   const LayerResult built = BuildLayer(kernels, x, n, d, lp, &level0, &stats->level0);
   if (built == LayerResult::kCoarseCodes) return HnswPipnnResult::kCoarseCodes;
   if (built == LayerResult::kUnevenLengths) return HnswPipnnResult::kUnevenLengths;
-  if (built == LayerResult::kRepeatedRows) return HnswPipnnResult::kRepeatedRows;
   // Every row the same: no row links another.
   if (built != LayerResult::kBuilt || stats->level0.copies + 1 >= n) {
     return HnswPipnnResult::kUnencodableRows;
   }
   std::vector<uint8_t> is_copy(n, 0);
   for (int32_t c : level0.next_copy) {
-    if (c >= 0) is_copy[c] = 1;
+    if (c < 0) continue;
+    is_copy[c] = 1;
+    levels[c] = 1;
   }
-  AssignLevels(n, is_copy, graph);
+  SetLevels(std::move(levels), graph);
   PutLevel(level0, 0, {}, params.threads, graph);
-  const std::vector<uint8_t> left_out = LinkCopies(level0, graph);
+  LinkCopies(level0, graph);
   level0 = LayerGraph();
 
   // A sound batch graph leaves a few rows out of reach, for the repair. A graph that leaves many
   // is not worth repairing one row at a time.
   double t0 = Seconds();
-  WalkStart start = ChooseWalkStart(n, is_copy, left_out, graph);
+  WalkStart start = ChooseWalkStart(n, is_copy, graph);
   stats->unreached_rows = start.unreached.size();
   stats->repair_s = Seconds() - t0;
   if (start.unreached.size() > n / kMaxUnreachedShare) return HnswPipnnResult::kTooManyUnreached;
 
   t0 = Seconds();
-  if (BuildUpperLevels(kernels, x, n, d, params, is_copy, graph) != LayerResult::kBuilt) {
+  if (BuildUpperLevels(kernels, x, n, d, params, graph) != LayerResult::kBuilt) {
     return HnswPipnnResult::kUnencodableRows;
   }
   stats->upper_levels_s = Seconds() - t0;
 
   t0 = Seconds();
-  RepairUnreached(x, n, d, params, std::move(start), left_out, graph, stats);
+  RepairUnreached(x, n, d, params, std::move(start), graph, stats);
   stats->repair_s += Seconds() - t0;
   return HnswPipnnResult::kBuilt;
 }

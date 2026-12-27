@@ -96,22 +96,22 @@ uint64_t HashRow(const float* row, size_t d) {
   return h ^ (h >> 31);
 }
 
-/// Rows with the same bytes as an earlier row (copies): the graph is built over the first of each,
-/// and the others are chained behind it. Normalized zero vectors are the common case.
+/// Rows with the same bytes: the graph is built over one of each, and the others (copies) are hung
+/// behind it. Normalized zero vectors are the common case.
 class Duplicates {
  public:
-  Duplicates(const float* x, size_t n, size_t d, int threads) {
+  Duplicates(const float* x, size_t n, size_t d, const std::vector<int>* levels, int threads) {
     std::vector<int32_t> first(n);
-    if (FindFirstCopies(x, n, d, threads, first.data()) == n) return;
+    const size_t distinct = FindFirstCopies(x, n, d, threads, first.data());
+    if (distinct == n) return;
+    const std::vector<int32_t> head = ChooseHeads(first, distinct, levels);
     slot_of_.resize(n);
     for (size_t i = 0; i < n; i++) {
-      if (first[i] == int32_t(i)) {
-        slot_of_[i] = int32_t(ids_.size());
-        ids_.push_back(int32_t(i));
-      } else {
-        slot_of_[i] = slot_of_[first[i]];
-      }
+      if (head[first[i]] != int32_t(i)) continue;
+      slot_of_[i] = int32_t(ids_.size());
+      ids_.push_back(int32_t(i));
     }
+    for (size_t i = 0; i < n; i++) slot_of_[i] = slot_of_[head[first[i]]];
   }
 
   /// The rows the graph is built over, ascending; empty if all rows differ.
@@ -121,27 +121,13 @@ class Duplicates {
   size_t num_slots(size_t n) const { return slot_of_.empty() ? n : ids_.size(); }
   int32_t id(size_t slot) const { return slot_of_.empty() ? int32_t(slot) : ids_[slot]; }
 
-  /// The copies beyond kLinkedCopies of the same row.
-  size_t CountLeftOut(const float* x, size_t d, bool ignore_zeros) const {
-    std::vector<size_t> rows(ids_.size(), 0);
-    for (int32_t slot : slot_of_) rows[slot]++;
-    size_t left_out = 0;
-    for (size_t s = 0; s < ids_.size(); s++) {
-      if (rows[s] <= size_t(kLinkedCopies) + 1) continue;
-      const float* row = x + size_t(ids_[s]) * d;
-      if (!ignore_zeros || std::any_of(row, row + d, [](float v) { return v != 0; })) {
-        left_out += rows[s] - 1 - size_t(kLinkedCopies);
-      }
-    }
-    return left_out;
-  }
-
   /// Empties the links of the copies and returns next_copy; consumes ids().
   std::vector<int32_t> LinkCopies(int32_t* links, size_t degree) {
     std::vector<int32_t> next(slot_of_.size(), -1);
+    const std::vector<int32_t> ids(ids_);
     for (size_t i = 0; i < next.size(); i++) {
       int32_t& tail = ids_[slot_of_[i]];
-      if (tail != int32_t(i)) {
+      if (ids[slot_of_[i]] != int32_t(i)) {
         std::fill(links + i * degree, links + (i + 1) * degree, -1);
         next[tail] = int32_t(i);
         tail = int32_t(i);
@@ -151,6 +137,24 @@ class Duplicates {
   }
 
  private:
+  // By the first row of a content: the row that stands for it (see LayerParams::levels), the first
+  // one where levels don't matter or are equal.
+  static std::vector<int32_t> ChooseHeads(const std::vector<int32_t>& first, size_t distinct,
+                                          const std::vector<int>* levels) {
+    std::vector<int32_t> head(first);
+    if (levels == nullptr) return head;
+    std::vector<int32_t> rows(first.size(), 0);
+    size_t with_many = 0;
+    for (int32_t f : first) with_many += ++rows[f] == kManyCopies + 2;
+    const int sign = with_many > distinct / 2 ? -1 : 1;
+    for (size_t i = 0; i < first.size(); i++) {
+      int32_t& h = head[first[i]];
+      if (rows[first[i]] <= kManyCopies + 1) continue;
+      if (sign * (*levels)[i] < sign * (*levels)[h]) h = int32_t(i);
+    }
+    return head;
+  }
+
   // first[i]: the lowest row with the bytes of row i. Returns the number of distinct rows. Rows are
   // bucketed by a hash and each bucket is sorted by (hash, id), so equal rows meet in id order.
   static size_t FindFirstCopies(const float* x, size_t n, size_t d, int threads, int32_t* first) {
@@ -243,20 +247,30 @@ struct BlockScratch {
   std::vector<uint16_t> nn_key, nn_rev_key;  // nn_rev_key: inner product only
 };
 
-// The k nearest rows of every row of a block, with the keys their distances have in the pools.
+// Orders the candidates of a pool: the first kBlockNeighbors rows of a block before the others,
+// whatever their distances. A key gives up a bit for that: the sign by L2, where no key has one,
+// and the lowest by inner product.
+uint16_t RankedKey(uint16_t key, bool past_first, bool has_sign) {
+  return uint16_t((has_sign ? key >> 1 : key & 0x7fff) | (past_first ? 0x8000 : 0));
+}
+
+// The k nearest rows of every row of a block, with the keys their distances have in the pools. The
+// ones past the first `first` only fill slots that would stay empty.
 //
 // A key keeps 8 significant bits, so what it is taken from must be small for close rows. An inner
 // product distance is taken less the one of the pool's row to itself: the order within the pool
 // stays, and the two ends of a link get a key each.
 void BlockKnn(const Int8Kernels& kernels, const Rows8& rows, const int32_t* ids, size_t s, int k,
-              BlockScratch* sc) {
+              int first, BlockScratch* sc) {
   sc->nn_idx.resize(s * k);
   sc->nn_dist.resize(s * k);
   sc->nn_key.resize(s * k);
   kernels.block_knn(rows, ids, s, k, &sc->kernel, sc->nn_idx.data(), sc->nn_dist.data());
   if (rows.ip_term == nullptr) {
-    for (size_t t = 0; t < s * k; t++)
-      sc->nn_key[t] = DistanceKey(float(sc->nn_dist[t]) * rows.inv_scale2);
+    for (size_t t = 0; t < s * k; t++) {
+      sc->nn_key[t] = RankedKey(DistanceKey(float(sc->nn_dist[t]) * rows.inv_scale2),
+                                int(t % k) >= first, false);
+    }
     return;
   }
   sc->nn_rev_key.resize(s * k);
@@ -267,8 +281,11 @@ void BlockKnn(const Int8Kernels& kernels, const Rows8& rows, const int32_t* ids,
     const int64_t self = to_itself(ids[i]);
     for (size_t t = i * k; t < (i + 1) * k && sc->nn_idx[t] >= 0; t++) {
       const int64_t dist = sc->nn_dist[t], other = to_itself(ids[sc->nn_idx[t]]);
-      sc->nn_key[t] = DistanceKey(float(dist - self) * rows.inv_scale2);
-      sc->nn_rev_key[t] = DistanceKey(float(dist - other) * rows.inv_scale2);
+      const bool past_first = t - i * k >= size_t(first);
+      sc->nn_key[t] =
+          RankedKey(DistanceKey(float(dist - self) * rows.inv_scale2), past_first, true);
+      sc->nn_rev_key[t] =
+          RankedKey(DistanceKey(float(dist - other) * rows.inv_scale2), past_first, true);
     }
   }
 }
@@ -368,18 +385,13 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
 
   // Repeated rows share a pool and are linked behind their first copy. A single distinct row has
   // nothing to link.
-  Duplicates dup(x, n, d, threads);
+  Duplicates dup(x, n, d, params.levels, threads);
   const size_t distinct = dup.num_slots(n);
   stats->copies = n - distinct;
   if (distinct < 2) {
     std::fill(out->links.get(), out->links.get() + size_t(degree) * std::min<size_t>(n, 1), -1);
     out->next_copy = dup.LinkCopies(out->links.get(), size_t(degree));
     return LayerResult::kBuilt;
-  }
-
-  if (params.check_rows) {
-    stats->left_out = dup.CountLeftOut(x, d, params.ignore_zeros);
-    if (stats->left_out > n / kMaxLeftOutShare) return LayerResult::kRepeatedRows;
   }
 
   Rows8 rows;
@@ -400,13 +412,19 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
 
   // Rows that fit one block are compared all to all, and each offers a pool's worth of neighbors.
   PoolTable pools(distinct, params.candidates, dup.slot_of(), threads);
-  const int k = distinct <= kMaxBlockRows ? params.candidates : kBlockNeighbors;
+  const bool one_block = distinct <= kMaxBlockRows;
+  const int k =
+      one_block
+          ? params.candidates
+          : std::clamp(kBlockNeighbors * params.candidates / (params.top_fanout * kSecondFanout),
+                       kBlockNeighbors, kMaxBlockNeighbors);
+  const int first = one_block ? k : kBlockNeighbors;
   std::vector<BlockScratch> scratch(threads);
   PartitionStats partition;
   PartitionIntoBlocks(
       rows, kernels, dup.ids(), params.top_fanout, MixSeed(uint64_t(params.seed), 0), threads,
       [&](const int32_t* ids, size_t s, int thread) {
-        BlockKnn(kernels, rows, ids, s, k, &scratch[thread]);
+        BlockKnn(kernels, rows, ids, s, k, first, &scratch[thread]);
         OfferToPools(kernels, ids, s, k, sketch.get(), pools, &scratch[thread]);
       },
       &partition);

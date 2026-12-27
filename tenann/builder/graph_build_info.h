@@ -61,9 +61,6 @@ struct GraphBuildInfo {
     /// Inner product: the lengths of the rows spread more than 20% (length_spread). The nearest
     /// rows are then the longest ones, not close ones, which is what the batch build looks for.
     kUnevenLengths,
-    /// More than 1 row in 200 has the content of 11 or more earlier rows (left_out_rows). The batch
-    /// build links 10 copies of a row, and a search never returns the others.
-    kRepeatedRows,
   };
 
   Method method = Method::kNone;
@@ -92,10 +89,6 @@ struct GraphBuildInfo {
   double blocks_per_row = 0;
   /// Rows with the content of an earlier row, linked behind it.
   int64_t repeated_rows = 0;
-  /// Of these, the ones a batch build leaves out of every search's reach: rows with the content of
-  /// 11 or more earlier rows. All-zero rows of a cosine or inner product index, no answer to a
-  /// query, are left out too but not counted.
-  int64_t left_out_rows = 0;
   /// Rows a walk over the bottom level missed after the batch build, before the repair. The walk
   /// starts at the entry point, or at a row of the bulk when the entry point sits in a small group
   /// of rows cut off from the rest.

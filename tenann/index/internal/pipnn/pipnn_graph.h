@@ -31,8 +31,14 @@
 namespace tenann {
 namespace pipnn {
 
-/// Each row offers its nearest this many rows of every block it is in to the candidate pools.
+/// Each row offers its nearest rows of every block it is in to the candidate pools: this many at
+/// least. More of them would replace candidates in other directions by nearer ones and make the
+/// graph sparser, where the pools are full. A pool larger than the number of blocks fills them only
+/// in part, by the less the more often the nearest rows of a row are the same from block to block.
+/// So the number grows with the pool per block, and the rows past the first kBlockNeighbors only
+/// take slots that would stay empty.
 constexpr int kBlockNeighbors = 4;
+constexpr int kMaxBlockNeighbors = 8;
 /// A pool keeps one candidate per bucket; a bucket is the sign pattern of this many random
 /// projections of the candidate minus the pool's row.
 constexpr int kBucketBits = 12;
@@ -51,16 +57,12 @@ constexpr int kMinPairSteps = 32;
 /// up to 2.9 points under, or too many rows are out of reach; at 28% (GIST) most are.
 constexpr double kMaxLengthSpread = 0.2;
 
-/// Rows with the content of an earlier row that are linked behind it: a search that reaches the row
-/// finds as many copies of it, enough for a top 10. Copies are all as far from a query as the row,
-/// so a search passing by takes in every copy it can reach before any row farther off, and ends
-/// once they fill its result list: with a few hundred zero rows in reach of one another, a sixth of
-/// all queries ended there. The number stays under the smallest list in use, HNSW's default of 16.
-constexpr int kLinkedCopies = 10;
-/// No search returns the copies beyond kLinkedCopies, which a search for more than 10 rows near
-/// them misses. For queries spread like the rows, as many of them are near such copies as there are
-/// such copies among the rows: with more than one row in this many, batch build is given up.
-constexpr size_t kMaxLeftOutShare = 200;
+/// Rows with the same content are all as far from a query as one another: a search that comes by
+/// one takes in every copy it can reach before any row farther off, and ends once they fill its
+/// result list. On an upper level a content with more copies than this draws in searches that only
+/// pass by: with 220 zero rows among 110,000 a sixth of all queries ended there. The number is
+/// under HNSW's default list of 16.
+constexpr int kManyCopies = 10;
 
 struct LayerParams {
   /// Most links a row gets.
@@ -71,20 +73,20 @@ struct LayerParams {
   int candidates = 0;
   /// The rows are compared by inner product, the larger the closer, instead of L2.
   bool inner_product = false;
-  /// All-zero rows are no answer to a query, so their copies don't count for kMaxLeftOutShare: by
-  /// inner product they rank below any row that points the way the query does.
-  bool ignore_zeros = false;
-  /// Give up when the codes are too coarse for the rows (kMinPairSteps), the rows too uneven in
-  /// length for inner product (kMaxLengthSpread), or too many of them repeated too often
-  /// (kMaxLeftOutShare).
+  /// Give up when the codes are too coarse for the rows (kMinPairSteps), or the rows too uneven in
+  /// length for inner product (kMaxLengthSpread).
   bool check_rows = false;
   int64_t seed = 0;
   int threads = 1;
+  /// The levels of the rows in the HNSW, if one row of a content is to stand for all on the upper
+  /// levels too. Of a content with more than kManyCopies copies it is one on the lowest level or,
+  /// where most contents are such and the upper levels need them, one on the highest.
+  const std::vector<int>* levels = nullptr;
 };
 
 /// The links of one layer: `degree` slots per row, -1 padded. A row's pruned links come first, then
-/// the rows that link it. Rows with the content of an earlier row (copies) have no links; next_copy
-/// chains them behind the first.
+/// the rows that link it. Of rows with the same content one has links; next_copy chains the others,
+/// its copies, behind it.
 struct LayerGraph {
   size_t n = 0;
   int degree = 0;
@@ -101,11 +103,8 @@ struct LayerStats {
   size_t blocks = 0;
   /// Rows over all blocks: divided by the rows, the blocks a row is in.
   size_t block_rows = 0;
-  /// Rows that repeat an earlier row.
+  /// Rows with the content of another row that stands for them.
   size_t copies = 0;
-  /// Copies beyond kLinkedCopies of the same row, where they were counted: without all-zero rows if
-  /// ignore_zeros.
-  size_t left_out = 0;
   /// The median distance of two rows in code steps, where it was checked.
   double pair_steps = 0;
   /// Inner product: the spread of the rows' lengths, where it was checked.
@@ -118,7 +117,6 @@ enum class LayerResult {
   kUnencodableRows,
   kCoarseCodes,    // half of the row pairs are under kMinPairSteps code steps apart
   kUnevenLengths,  // the lengths of the rows spread more than kMaxLengthSpread
-  kRepeatedRows,   // more than one row in kMaxLeftOutShare is a copy no search would return
 };
 
 /// Builds the links of one layer over n rows of d floats, compared by squared L2 or by inner

@@ -52,8 +52,6 @@ struct HnswPipnnParams {
   int threads = 1;
   /// The index compares rows by inner product instead of L2.
   bool inner_product = false;
-  /// The rows are those of a cosine index: unit rows, or all zeros.
-  bool unit_rows = false;
 };
 
 struct HnswPipnnStats {
@@ -79,8 +77,6 @@ enum class HnswPipnnResult {
   kCoarseCodes,
   /// Inner product, and the lengths of the rows spread more than kMaxLengthSpread.
   kUnevenLengths,
-  /// More than one row in kMaxLeftOutShare is a copy beyond kLinkedCopies of the same row.
-  kRepeatedRows,
   /// More than one row in kMaxUnreachedShare was unreachable after the batch build.
   kTooManyUnreached,
 };
@@ -88,8 +84,7 @@ enum class HnswPipnnResult {
 /// Builds a whole HNSW graph over n rows of d floats in one batch. `graph` comes in empty, with the
 /// index's degrees, efConstruction (the repair's search width) and level generator, and goes out as
 /// HNSW insertion would leave it: the levels insertion would draw, the links of every level, the
-/// entry point. Rows that repeat an earlier row are on level 0 only, and only kLinkedCopies of each
-/// can be reached.
+/// entry point. Of rows with the same content only one is above level 0.
 ///
 /// Rows are compared by squared L2, right for L2 rows and for unit rows of a cosine index, or by
 /// inner product. Steps: level 0 by BuildLayer (degree 2M) -> levels -> each upper level by
