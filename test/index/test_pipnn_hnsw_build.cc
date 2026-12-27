@@ -480,8 +480,8 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
     int fanout, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
-  for (const Case& c : {Case{12, 10, 0x7358877620904b0aull, 0x42df17a81f8f1cdeull},
-                        Case{48, 40, 0x458163390d07efaeull, 0x9710150d682ed348ull}}) {
+  for (const Case& c : {Case{12, 10, 0x3c9eac369e326f05ull, 0x98f83db31bf6ae4full},
+                        Case{48, 40, 0xbea9c3b48aaf0257ull, 0x77fdbb4cf3ec8d42ull}}) {
     SCOPED_TRACE("fanout " + std::to_string(c.fanout));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -1009,6 +1009,43 @@ TEST_P(PipnnHnswBuildTest, UpperLevelsLeadFromGroupToGroup) {
   const double recall = Recall(x, d, graph, M, queries, 128);
   EXPECT_GT(recall, 0.94) << "insertion " << inserted_recall;
   EXPECT_GT(recall, inserted_recall - 0.02) << "insertion " << inserted_recall;
+}
+
+// Groups of about 100 rows, a hundred times narrower than they are apart, and a search for each of
+// a sample of rows: in a graph of near rows only, one in six to nine ended in the wrong group, with
+// no link out of it. The rows of level 1 link their neighbors there on level 0 as well.
+TEST_P(PipnnHnswBuildTest, SearchesLeaveTheWrongGroup) {
+  const size_t n = 20000, d = 128;
+  const int M = 32;
+  const std::vector<float> x = ClusteredRows(n, d, 8, n / 100, 0.01f / std::sqrt(8.f));
+  faiss::HNSW graph = EmptyGraph(M, 40);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {72, 109, 8}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  if (HasFatalFailure()) return;
+  size_t with_long_links = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (graph.levels[i] < 2) continue;
+    size_t begin, end;
+    graph.neighbor_range(i, 0, &begin, &end);
+    with_long_links +=
+        std::any_of(&graph.neighbors[begin], &graph.neighbors[begin] + (end - begin),
+                    [&](int32_t v) { return v >= 0 && size_t(v) % (n / 100) != i % (n / 100); });
+  }
+  EXPECT_GT(with_long_links, 300u) << "of about 600 rows on level 1";
+  faiss::IndexHNSWFlat index(int(d), M);
+  index.storage->add(n, x.data());
+  index.ntotal = n;
+  index.hnsw = std::move(graph);
+  index.hnsw.efSearch = 128;
+  size_t found = 0, tried = 0;
+  for (size_t i = 0; i < n; i += 7, tried++) {
+    float dist;
+    faiss::idx_t id;
+    index.search(1, &x[i * d], 1, &dist, &id);
+    found += id == faiss::idx_t(i);
+  }
+  EXPECT_GE(found, tried * 95 / 100);
 }
 
 // The links InsertLayer gives, on one thread or several: whole graphs of the size of these tests

@@ -83,10 +83,10 @@ void PutLevel(const LayerGraph& g, int level, const std::vector<int32_t>& ids, i
 }
 
 // Level 0: hangs the copies of a row behind it in a tree. The row links the first copy, in a free
-// slot or else in its last one, and every copy links the row's nearest neighbors and, in the other
-// half of its slots, the next copies. Rows elsewhere link none of them. A search that takes in the
-// row can reach all its copies, hundreds of them in a few steps: with the row itself deleted, or a
-// filter that only the last copy passes, that copy is still found.
+// slot or else in its last one, and every copy links the row's nearest neighbors in a quarter of
+// its slots and the next copies in the others. A search that takes in the row can reach all its
+// copies, hundreds of them in a few steps: with the row itself deleted, or a filter that only the
+// last copy passes, that copy is still found.
 void LinkCopies(const LayerGraph& g, faiss::HNSW* hnsw) {
   const size_t R = size_t(g.degree);
   auto row = [&](size_t i) {
@@ -101,7 +101,7 @@ void LinkCopies(const LayerGraph& g, faiss::HNSW* hnsw) {
     for (int32_t c = g.next_copy[i]; c >= 0; c = g.next_copy[c]) copies.push_back(c);
     faiss::HNSW::storage_idx_t* first = row(i);
     const size_t degree = size_t(std::find(first, first + R, -1) - first);
-    const size_t shared = std::min(degree, (R + 1) / 2);
+    const size_t shared = std::min(degree, (R + 3) / 4);
     size_t next = 1;  // the next copy to link
     for (size_t k = 0; k < copies.size(); k++) {
       faiss::HNSW::storage_idx_t* to = row(size_t(copies[k]));
@@ -112,6 +112,25 @@ void LinkCopies(const LayerGraph& g, faiss::HNSW* hnsw) {
       for (size_t j = shared; len < R && j < degree; j++) to[len++] = first[j];
     }
     first[std::min(degree, R - 1)] = copies[0];
+  }
+}
+
+// Rows of level 1 link their neighbors there on level 0 too, in slots still free. The candidates of
+// a block are all near one another, and where the rows form tight groups the links chosen from them
+// lead to rows of the same group only. Insertion leaves long links with the rows it began with.
+void AddLongLinks(const LayerGraph& level1, const std::vector<int32_t>& ids, faiss::HNSW* hnsw) {
+  for (size_t i = 0; i < ids.size(); i++) {
+    size_t begin, end;
+    hnsw->neighbor_range(ids[i], 0, &begin, &end);
+    auto links = hnsw->neighbors.begin() + begin;
+    const size_t R = end - begin;
+    size_t len = size_t(std::find(links, links + R, -1) - links);
+    const size_t had = len;
+    for (int j = 0; j < level1.degree && len < R; j++) {
+      const int32_t v = level1.links[i * level1.degree + j];
+      if (v < 0) break;
+      if (std::find(links, links + had, ids[v]) == links + had) links[len++] = ids[v];
+    }
   }
 }
 
@@ -148,6 +167,7 @@ LayerResult BuildUpperLevels(const Int8Kernels& kernels, const float* x, size_t 
     const LayerResult built = InsertLayer(kernels, rows.get(), ids.size(), d, order, lp, &layer);
     if (built != LayerResult::kBuilt) return built;
     PutLevel(layer, level, ids, lp.threads, hnsw);
+    if (level == 1) AddLongLinks(layer, ids, hnsw);
   }
   return LayerResult::kBuilt;
 }
@@ -284,9 +304,7 @@ void RepairUnreached(const float* x, size_t n, size_t d, const HnswPipnnParams& 
   }
   hnsw->is_similarity = similarity;
   // The last round's repairs are not walked again above.
-  if (!unreached.empty()) {
-    stats->unreached_after_repair = UnreachedRows(*hnsw, n, entry).size();
-  }
+  if (!unreached.empty()) stats->unreached_after_repair = UnreachedRows(*hnsw, n, entry).size();
   if (stats->repaired_rows > 0) RemoveRepeatedLinks(n, params.threads, hnsw);
 }
 

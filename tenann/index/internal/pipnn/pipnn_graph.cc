@@ -247,7 +247,7 @@ struct BlockScratch {
   std::vector<uint16_t> nn_key, nn_rev_key;  // nn_rev_key: inner product only
 };
 
-// Orders the candidates of a pool: the first kBlockNeighbors rows of a block before the others,
+// Orders the candidates of a pool: the first kFirstNeighbors rows of a block before the others,
 // whatever their distances. A key gives up a bit for that: the sign by L2, where no key has one,
 // and the lowest by inner product.
 uint16_t RankedKey(uint16_t key, bool past_first, bool has_sign) {
@@ -327,8 +327,10 @@ void PrunePools(const Int8Kernels& kernels, const Rows8& rows, const Duplicates&
 }
 
 // Each row fills its free slots with the rows that link it, lowest id first, skipping rows it
-// already links: what HNSW's reverse links give when rows are inserted in id order. Copies are
-// skipped; they take their first row's links later.
+// already links: what HNSW's reverse links give when rows are inserted in id order. Slots still
+// free go to the copies of those rows, which would link it as well: one copy of each, then the
+// next, up to kManyCopies of the same row. A search that takes in the row meets them without a
+// detour over the row they are copies of. Copies get no links here.
 void AddBacklinks(int threads, LayerGraph* g) {
   const size_t n = g->n, R = size_t(g->degree);
   int32_t* links = g->links.get();
@@ -336,6 +338,7 @@ void AddBacklinks(int threads, LayerGraph* g) {
   for (int32_t c : g->next_copy) {
     if (c >= 0) is_copy[c] = 1;
   }
+  constexpr uint32_t kNone = 0xffffffffu;
   // The sources of every row, grouped by target.
   std::vector<uint64_t> off(n + 1, 0);
 #pragma omp parallel for schedule(static) num_threads(threads)
@@ -364,6 +367,19 @@ void AddBacklinks(int threads, LayerGraph* g) {
     for (uint64_t k = off[t]; k < off[t + 1] && len < R; k++) {
       const int32_t s = int32_t(src[k]);
       if (std::find(row, row + pruned, s) == row + pruned) row[len++] = s;
+    }
+    if (g->next_copy.empty() || len == R) continue;
+    // From here on src holds the last copy taken of each source, or the source.
+    for (int round = 0; round < kManyCopies && len < R; round++) {
+      const size_t before = len;
+      for (uint64_t k = off[t]; k < off[t + 1] && len < R; k++) {
+        if (src[k] == kNone) continue;
+        const int32_t copy = g->next_copy[src[k]];
+        src[k] = copy < 0 ? kNone : uint32_t(copy);
+        if (copy < 0) continue;
+        row[len++] = copy;
+      }
+      if (len == before) break;
     }
   }
 }
@@ -413,12 +429,10 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
   // Rows that fit one block are compared all to all, and each offers a pool's worth of neighbors.
   PoolTable pools(distinct, params.candidates, dup.slot_of(), threads);
   const bool one_block = distinct <= kMaxBlockRows;
-  const int k =
-      one_block
-          ? params.candidates
-          : std::clamp(kBlockNeighbors * params.candidates / (params.top_fanout * kSecondFanout),
-                       kBlockNeighbors, kMaxBlockNeighbors);
-  const int first = one_block ? k : kBlockNeighbors;
+  const int k = one_block ? params.candidates
+                          : std::clamp(5 * params.candidates / (params.top_fanout * kSecondFanout),
+                                       kMinBlockNeighbors, kMaxBlockNeighbors);
+  const int first = one_block ? k : kFirstNeighbors;
   std::vector<BlockScratch> scratch(threads);
   PartitionStats partition;
   PartitionIntoBlocks(

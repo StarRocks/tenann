@@ -31,13 +31,15 @@
 namespace tenann {
 namespace pipnn {
 
-/// Each row offers its nearest rows of every block it is in to the candidate pools: this many at
-/// least. More of them would replace candidates in other directions by nearer ones and make the
-/// graph sparser, where the pools are full. A pool larger than the number of blocks fills them only
-/// in part, by the less the more often the nearest rows of a row are the same from block to block.
-/// So the number grows with the pool per block, and the rows past the first kBlockNeighbors only
-/// take slots that would stay empty.
-constexpr int kBlockNeighbors = 4;
+/// Each row offers its nearest rows of every block it is in to the candidate pools. Of the first
+/// kFirstNeighbors the pools keep the nearest per direction. More of these would replace candidates
+/// in other directions by nearer ones and make the graph sparser. But where the nearest rows of a
+/// row are much the same from block to block, as in data of few inner dimensions, they leave slots
+/// empty, the more the larger the pool is for the number of blocks. The rows after the first ones
+/// take these slots and no others: between kMinBlockNeighbors and kMaxBlockNeighbors rows are
+/// offered in all, five for every slot a block has to fill.
+constexpr int kFirstNeighbors = 4;
+constexpr int kMinBlockNeighbors = 6;
 constexpr int kMaxBlockNeighbors = 8;
 /// A pool keeps one candidate per bucket; a bucket is the sign pattern of this many random
 /// projections of the candidate minus the pool's row.

@@ -88,13 +88,13 @@ enum class HnswPipnnResult {
 ///
 /// Rows are compared by squared L2, right for L2 rows and for unit rows of a cosine index, or by
 /// inner product. Steps: level 0 by BuildLayer (degree 2M) -> levels -> each upper level by
-/// InsertLayer over its rows (degree M) -> rows unreachable from the entry point linked by an HNSW
-/// search. An entry point inside a small group of rows cut off from the rest is no measure of the
-/// graph: the walk then starts from a row that reaches the bulk, which also becomes the entry point
-/// if it is on the top level, and the small group is repaired.
-/// Deterministic for any thread count. Anything but kBuilt leaves `graph` to be thrown away, for
-/// the caller to build by insertion; the checks that can end it cost a fraction of an insertion
-/// build. Throws std::bad_alloc when memory runs out.
+/// InsertLayer over its rows (degree M), whose level-1 links go on level 0 too where slots are free
+/// -> rows unreachable from the entry point linked by an HNSW search. An entry point inside a small
+/// group of rows cut off from the rest is no measure of the graph: the walk then starts from a row
+/// that reaches the bulk, which also becomes the entry point if it is on the top level, and the
+/// small group is repaired. Deterministic for any thread count. Anything but kBuilt leaves `graph`
+/// to be thrown away, for the caller to build by insertion; the checks that can end it cost a
+/// fraction of an insertion build. Throws std::bad_alloc when memory runs out.
 HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
                                const HnswPipnnParams& params, faiss::HNSW* graph,
                                HnswPipnnStats* stats);
