@@ -432,6 +432,91 @@ TEST_F(HnswBuildStorageTest, Int8RangeIgnoresOutliers) {
   printf("outliers: recall@10 float build %.4f, int8 build %.4f\n", recall[0], recall[1]);
 }
 
+// Rows of 1200 values told apart by one large value each: less than 0.1% of all values, but not
+// outliers, as every row has one. The 8-bit range has to hold them; without them all rows encode
+// alike.
+TEST_F(HnswBuildStorageTest, Int8RangeKeepsTheLargeValueEachRowHas) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 1200;
+  const size_t n = 4000, nq = 100, k = 10;
+  std::mt19937 rng(71);
+  std::normal_distribution<float> noise(0.0f, 0.01f);
+  std::vector<float> data((n + nq) * dim);
+  for (auto& x : data) x = noise(rng);
+  for (size_t i = 0; i < n + nq; i++) data[i * dim + rng() % 128] += 1.0f;
+  const std::vector<float> queries(data.begin() + n * dim, data.end());
+  data.resize(n * dim);
+  auto truth = ExactTopK(data, queries, dim, k, false);
+  float recall[2];
+  for (int int8 = 0; int8 < 2; int8++) {
+    auto meta = MakeMeta(dim, MetricType::kL2Distance, int8 == 1);
+    auto path = TempPath("rare");
+    EXPECT_EQ(Build(meta, data, dim, 2000, path), int8 == 1);
+    recall[int8] = Recall(meta, path, queries, dim, k, truth);
+    std::remove(path.c_str());
+  }
+  EXPECT_GE(recall[1], recall[0] - 0.05f) << "float " << recall[0] << " int8 " << recall[1];
+  printf("one large value per row: recall@10 float build %.4f, int8 build %.4f\n", recall[0],
+         recall[1]);
+}
+
+// Rows that differ by far less than the range they need, here for a coordinate they share: a code
+// step or two apart, the build would link them by rounding. It goes on with float distances.
+TEST_F(HnswBuildStorageTest, Int8BuildGivesWayWhenItsCodesAreTooCoarse) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 32;
+  const size_t n = 6000, k = 10;
+  auto data = ManifoldVectors(n, dim, 5, 91);
+  auto queries = ManifoldVectors(200, dim, 5, 92);
+  for (float shared : {10.0f, 5000.0f}) {
+    SCOPED_TRACE(shared);
+    for (auto* v : {&data, &queries}) {
+      for (size_t i = 0; i < v->size(); i += dim) (*v)[i] = shared;
+    }
+    auto truth = ExactTopK(data, queries, dim, k, false);
+    auto meta = MakeMeta(dim, MetricType::kL2Distance, /*int8_build=*/true);
+    auto path = TempPath("coarse");
+    EXPECT_EQ(Build(meta, data, dim, 2000, path), shared == 10.0f) << "8-bit distances used";
+    EXPECT_GE(Recall(meta, path, queries, dim, k, truth, /*ef_search=*/10), 0.9f);
+    std::remove(path.c_str());
+  }
+}
+
+// Values so small that the square of a code step is no normal float: the build distances must
+// still tell near rows from far ones.
+TEST_F(HnswBuildStorageTest, Int8BuildWorksOnTinyValues) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 32;
+  const size_t n = 6000, k = 10;
+  for (float scale : {1e-15f, 1e-18f, 1e-19f}) {
+    SCOPED_TRACE(scale);
+    auto data = ManifoldVectors(n, dim, 5, 81);
+    auto queries = ManifoldVectors(200, dim, 5, 82);
+    for (auto* v : {&data, &queries}) {
+      for (auto& x : *v) x *= scale;
+    }
+    auto truth = ExactTopK(data, queries, dim, k, false);
+    float recall[2];
+    for (int int8 = 0; int8 < 2; int8++) {
+      auto meta = MakeMeta(dim, MetricType::kL2Distance, int8 == 1);
+      auto path = TempPath("tiny");
+      EXPECT_EQ(Build(meta, data, dim, 3000, path), int8 == 1);
+      recall[int8] = Recall(meta, path, queries, dim, k, truth, /*ef_search=*/10);
+      std::remove(path.c_str());
+    }
+    EXPECT_GE(recall[0], 0.8f) << "float build";
+    EXPECT_GE(recall[1], recall[0] - 0.02f) << "float " << recall[0] << " int8 " << recall[1];
+    printf("values x %g: recall@10 float build %.4f, int8 build %.4f\n", scale, recall[0],
+           recall[1]);
+  }
+}
+
 // A non-finite value turns the 8-bit build off for the rest of the build instead of reaching the
 // codes: what was built so far stays, later batches use float distances, the 8-bit copy is released
 // and every row is still found.
