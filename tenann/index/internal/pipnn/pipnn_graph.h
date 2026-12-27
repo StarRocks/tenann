@@ -87,8 +87,9 @@ struct LayerParams {
 };
 
 /// The links of one layer: `degree` slots per row, -1 padded. A row's pruned links come first, then
-/// the rows that link it. Of rows with the same content one has links; next_copy chains the others,
-/// its copies, behind it.
+/// the rows that link it. Of rows with the same content one has such a list; next_copy chains the
+/// others, its copies, behind it. The list of a copy holds rows that link the content and found no
+/// slot with that one: degree / 4 at most.
 struct LayerGraph {
   size_t n = 0;
   int degree = 0;
@@ -127,8 +128,10 @@ enum class LayerResult {
 /// into overlapping blocks -> k-NN inside each block -> a candidate pool per row -> HNSW's neighbor
 /// selection over each pool -> backlinks into the free slots. The same rows and parameters give the
 /// same links whatever the thread count. Anything but kBuilt leaves `out` unusable.
+/// `codes`, if given, receives the codes of all rows for the layers above.
 LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                       const LayerParams& params, LayerGraph* out, LayerStats* stats);
+                       const LayerParams& params, LayerGraph* out, LayerStats* stats,
+                       Rows8* codes = nullptr);
 
 }  // namespace pipnn
 }  // namespace tenann

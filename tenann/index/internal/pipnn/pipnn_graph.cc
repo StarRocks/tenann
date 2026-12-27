@@ -221,22 +221,37 @@ double MedianPairSteps(const Rows8& rows, const Duplicates& dup, size_t distinct
 }
 
 // The standard deviation of the lengths of the rows over their mean. Zero rows are left out: every
-// product with one is 0, whatever the other row. Not a number if a value is not finite.
+// product with one is 0, whatever the other row. Not a number if a value is not finite. Summed in
+// chunks, for the same result whatever the thread count.
 double LengthSpread(const float* x, size_t n, size_t d, int threads) {
-  double count = 0, sum = 0, squares = 0;
-#pragma omp parallel for schedule(static) num_threads(threads) reduction(+ : count, sum, squares)
-  for (int64_t i = 0; i < int64_t(n); i++) {
-    const float* row = x + size_t(i) * d;
-    double square = 0;
+  constexpr size_t kChunkRows = 4096;
+  struct Sums {
+    double count = 0, sum = 0, squares = 0;
+  };
+  std::vector<Sums> chunks((n + kChunkRows - 1) / kChunkRows);
+#pragma omp parallel for schedule(static) num_threads(threads)
+  for (int64_t c = 0; c < int64_t(chunks.size()); c++) {
+    Sums sums;
+    for (size_t i = size_t(c) * kChunkRows; i < std::min(n, (size_t(c) + 1) * kChunkRows); i++) {
+      const float* row = x + i * d;
+      double square = 0;
 #pragma omp simd reduction(+ : square)
-    for (size_t j = 0; j < d; j++) square += double(row[j]) * row[j];
-    if (square == 0) continue;
-    count += 1;
-    sum += std::sqrt(square);
-    squares += square;
+      for (size_t j = 0; j < d; j++) square += double(row[j]) * row[j];
+      if (square == 0) continue;
+      sums.count += 1;
+      sums.sum += std::sqrt(square);
+      sums.squares += square;
+    }
+    chunks[c] = sums;
   }
-  if (count == 0) return 0;
-  const double mean = sum / count, variance = squares / count - mean * mean;
+  Sums all;
+  for (const Sums& c : chunks) {
+    all.count += c.count;
+    all.sum += c.sum;
+    all.squares += c.squares;
+  }
+  if (all.count == 0) return 0;
+  const double mean = all.sum / all.count, variance = all.squares / all.count - mean * mean;
   return std::sqrt(variance < 0 ? 0 : variance) / mean;
 }
 
@@ -257,9 +272,9 @@ uint16_t RankedKey(uint16_t key, bool past_first, bool has_sign) {
 // The k nearest rows of every row of a block, with the keys their distances have in the pools. The
 // ones past the first `first` only fill slots that would stay empty.
 //
-// A key keeps 8 significant bits, so what it is taken from must be small for close rows. An inner
-// product distance is taken less the one of the pool's row to itself: the order within the pool
-// stays, and the two ends of a link get a key each.
+// A key keeps 8 significant bits, 7 by inner product, so what it is taken from must be small for
+// close rows. An inner product distance is taken less the one of the pool's row to itself: the
+// order within the pool stays, and the two ends of a link get a key each.
 void BlockKnn(const Int8Kernels& kernels, const Rows8& rows, const int32_t* ids, size_t s, int k,
               int first, BlockScratch* sc) {
   sc->nn_idx.resize(s * k);
@@ -330,7 +345,9 @@ void PrunePools(const Int8Kernels& kernels, const Rows8& rows, const Duplicates&
 // already links: what HNSW's reverse links give when rows are inserted in id order. Slots still
 // free go to the copies of those rows, which would link it as well: one copy of each, then the
 // next, up to kManyCopies of the same row. A search that takes in the row meets them without a
-// detour over the row they are copies of. Copies get no links here.
+// detour over the row they are copies of. A row with copies leaves its last slot to them. Rows that
+// link it and found no slot are listed with its copies, a quarter of the slots of each: a content
+// that many rows link has room for more of them than one row.
 void AddBacklinks(int threads, LayerGraph* g) {
   const size_t n = g->n, R = size_t(g->degree);
   int32_t* links = g->links.get();
@@ -339,6 +356,13 @@ void AddBacklinks(int threads, LayerGraph* g) {
     if (c >= 0) is_copy[c] = 1;
   }
   constexpr uint32_t kNone = 0xffffffffu;
+  constexpr int32_t kSpreadCopies = 64;
+  // The copies of each row that has any.
+  std::vector<int32_t> copies(g->next_copy.size(), 0);
+  for (size_t i = 0; i < copies.size(); i++) {
+    if (is_copy[i]) continue;
+    for (int32_t c = g->next_copy[i]; c >= 0; c = g->next_copy[c]) copies[i]++;
+  }
   // The sources of every row, grouped by target.
   std::vector<uint64_t> off(n + 1, 0);
 #pragma omp parallel for schedule(static) num_threads(threads)
@@ -363,21 +387,42 @@ void AddBacklinks(int threads, LayerGraph* g) {
     size_t pruned = 0;
     while (pruned < R && row[pruned] >= 0) pruned++;
     size_t len = pruned;
-    if (len < R) std::sort(&src[off[t]], &src[off[t]] + (off[t + 1] - off[t]));
-    for (uint64_t k = off[t]; k < off[t + 1] && len < R; k++) {
+    int32_t copy = g->next_copy.empty() ? -1 : g->next_copy[t];
+    const size_t room = copy >= 0 ? R - 1 : R;
+    if (len < room || copy >= 0) std::sort(&src[off[t]], &src[off[t]] + (off[t + 1] - off[t]));
+    size_t listed = 0;
+    for (uint64_t k = off[t]; k < off[t + 1] && (len < room || copy >= 0); k++) {
       const int32_t s = int32_t(src[k]);
-      if (std::find(row, row + pruned, s) == row + pruned) row[len++] = s;
+      if (std::find(row, row + pruned, s) != row + pruned) continue;
+      if (len < room) {
+        row[len++] = s;
+        continue;
+      }
+      if (R / 4 == 0) break;
+      links[size_t(copy) * R + listed++] = s;
+      if (listed == R / 4) {
+        copy = g->next_copy[copy];
+        listed = 0;
+      }
     }
-    if (g->next_copy.empty() || len == R) continue;
-    // From here on src holds the last copy taken of each source, or the source.
-    for (int round = 0; round < kManyCopies && len < R; round++) {
+    if (g->next_copy.empty() || len >= room) continue;
+    // From here on src holds the last copy taken of each source, or the source. Of many copies the
+    // rows take different ones, each starting elsewhere among the first kSpreadCopies.
+    for (uint64_t k = off[t]; k < off[t + 1]; k++) {
+      const int32_t many = copies[src[k]];
+      if (many <= kManyCopies) continue;
+      for (uint64_t skip = (uint64_t(t) + k - off[t]) % std::min(many, kSpreadCopies); skip > 0;
+           skip--) {
+        src[k] = uint32_t(g->next_copy[src[k]]);
+      }
+    }
+    for (int round = 0; round < kManyCopies && len < room; round++) {
       const size_t before = len;
-      for (uint64_t k = off[t]; k < off[t + 1] && len < R; k++) {
+      for (uint64_t k = off[t]; k < off[t + 1] && len < room; k++) {
         if (src[k] == kNone) continue;
-        const int32_t copy = g->next_copy[src[k]];
-        src[k] = copy < 0 ? kNone : uint32_t(copy);
-        if (copy < 0) continue;
-        row[len++] = copy;
+        const int32_t next = g->next_copy[src[k]];
+        src[k] = next < 0 ? kNone : uint32_t(next);
+        if (next >= 0) row[len++] = next;
       }
       if (len == before) break;
     }
@@ -387,7 +432,8 @@ void AddBacklinks(int threads, LayerGraph* g) {
 }  // namespace
 
 LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                       const LayerParams& params, LayerGraph* out, LayerStats* stats) {
+                       const LayerParams& params, LayerGraph* out, LayerStats* stats,
+                       Rows8* codes) {
   const int threads = params.threads, degree = params.degree;
   out->n = n;
   out->degree = degree;
@@ -399,13 +445,13 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
     if (stats->length_spread > kMaxLengthSpread) return LayerResult::kUnevenLengths;
   }
 
-  // Repeated rows share a pool and are linked behind their first copy. A single distinct row has
-  // nothing to link.
+  // Rows with the same content share a pool, and one of them stands for all. A single distinct row
+  // has nothing to link.
   Duplicates dup(x, n, d, params.levels, threads);
   const size_t distinct = dup.num_slots(n);
   stats->copies = n - distinct;
   if (distinct < 2) {
-    std::fill(out->links.get(), out->links.get() + size_t(degree) * std::min<size_t>(n, 1), -1);
+    std::fill_n(out->links.get(), n * size_t(degree), -1);
     out->next_copy = dup.LinkCopies(out->links.get(), size_t(degree));
     return LayerResult::kBuilt;
   }
@@ -456,6 +502,7 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
 
   AddBacklinks(threads, out);
   stats->backlinks_s = Seconds() - t0;
+  if (codes != nullptr) *codes = std::move(rows);
   return LayerResult::kBuilt;
 }
 

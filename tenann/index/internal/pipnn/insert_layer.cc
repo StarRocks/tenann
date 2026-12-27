@@ -85,9 +85,9 @@ void SearchLayer(const Int8Kernels& kernels, const Rows8& rows, const LayerGraph
 
 }  // namespace
 
-LayerResult InsertLayer(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                        const std::vector<int32_t>& order, const InsertParams& params,
-                        LayerGraph* out) {
+void InsertLayer(const Int8Kernels& kernels, const Rows8& rows, const std::vector<int32_t>& order,
+                 const InsertParams& params, LayerGraph* out) {
+  const size_t n = rows.n;
   const int threads = params.threads;
   const size_t R = size_t(params.degree);
   out->n = n;
@@ -96,13 +96,7 @@ LayerResult InsertLayer(const Int8Kernels& kernels, const float* x, size_t n, si
   out->links.reset(new int32_t[n * R]);
   std::fill_n(out->links.get(), n * R, -1);
   int32_t* links = out->links.get();
-  if (n < 2) return LayerResult::kBuilt;
-
-  Rows8 rows;
-  if (!EncodeRows(kernels, x, n, d, {}, threads, &rows) ||
-      (params.inner_product && !UseInnerProduct(x, threads, &rows))) {
-    return LayerResult::kUnencodableRows;
-  }
+  if (n < 2) return;
 
   const int32_t entry = order[0];
   std::vector<std::unique_ptr<SearchScratch>> scratch(threads);
@@ -159,7 +153,6 @@ LayerResult InsertLayer(const Int8Kernels& kernels, const float* x, size_t n, si
     guard.Rethrow();
     begin = end;
   }
-  return LayerResult::kBuilt;
 }
 
 }  // namespace pipnn

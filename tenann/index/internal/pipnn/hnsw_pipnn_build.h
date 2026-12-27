@@ -58,8 +58,9 @@ struct HnswPipnnStats {
   LayerStats level0;
   double upper_levels_s = 0;
   double repair_s = 0;
-  /// Rows a level-0 walk from its start missed before the repair. The start is the entry point,
-  /// or a row of the bulk when the entry point sits in a small group cut off from the rest.
+  /// Rows a level-0 walk from its start missed before the repair, without copies that hang behind
+  /// such a row. The start is the entry point, or a row of the bulk when the entry point sits in a
+  /// small group cut off from the rest.
   size_t unreached_rows = 0;
   /// Row repairs made, over all rounds: a row still out of reach after a round counts again.
   size_t repaired_rows = 0;
@@ -82,19 +83,21 @@ enum class HnswPipnnResult {
 };
 
 /// Builds a whole HNSW graph over n rows of d floats in one batch. `graph` comes in empty, with the
-/// index's degrees, efConstruction (the repair's search width) and level generator, and goes out as
-/// HNSW insertion would leave it: the levels insertion would draw, the links of every level, the
-/// entry point. Of rows with the same content only one is above level 0.
+/// index's degrees, efConstruction (how wide the insertions into the upper levels and the repair
+/// search) and level generator, and goes out as HNSW insertion would leave it: the levels insertion
+/// would draw, the links of every level, the entry point. Of rows with the same content only one is
+/// above level 0.
 ///
 /// Rows are compared by squared L2, right for L2 rows and for unit rows of a cosine index, or by
-/// inner product. Steps: level 0 by BuildLayer (degree 2M) -> levels -> each upper level by
+/// inner product. Steps: levels -> level 0 by BuildLayer (degree 2M) -> each upper level by
 /// InsertLayer over its rows (degree M), whose level-1 links go on level 0 too where slots are free
 /// -> rows unreachable from the entry point linked by an HNSW search. An entry point inside a small
 /// group of rows cut off from the rest is no measure of the graph: the walk then starts from a row
 /// that reaches the bulk, which also becomes the entry point if it is on the top level, and the
-/// small group is repaired. Deterministic for any thread count. Anything but kBuilt leaves `graph`
-/// to be thrown away, for the caller to build by insertion; the checks that can end it cost a
-/// fraction of an insertion build. Throws std::bad_alloc when memory runs out.
+/// small group is repaired.
+/// Deterministic for any thread count. Anything but kBuilt leaves `graph` to be thrown away, for
+/// the caller to build by insertion; the checks that can end it cost a fraction of an insertion
+/// build. Throws std::bad_alloc when memory runs out.
 HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
                                const HnswPipnnParams& params, faiss::HNSW* graph,
                                HnswPipnnStats* stats);

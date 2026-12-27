@@ -480,8 +480,8 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
     int fanout, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
-  for (const Case& c : {Case{12, 10, 0x3c9eac369e326f05ull, 0x98f83db31bf6ae4full},
-                        Case{48, 40, 0xbea9c3b48aaf0257ull, 0x77fdbb4cf3ec8d42ull}}) {
+  for (const Case& c : {Case{12, 10, 0xf6eea5a52f81f4dcull, 0xd499045ce3c5523aull},
+                        Case{48, 40, 0x883190ba24ada823ull, 0xd20673e3e4efc31dull}}) {
     SCOPED_TRACE("fanout " + std::to_string(c.fanout));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -969,6 +969,77 @@ TEST_P(PipnnHnswBuildTest, FindsAnyCopyThroughAFilter) {
   }
 }
 
+// 30 rows 100 times each, off to the side of the others: no near row has a slot left for some of
+// them, and a walk misses each such row with its 99 copies. The copies come back with it. Counted
+// one by one they were more than a graph may miss, and it was given up.
+TEST_P(PipnnHnswBuildTest, CopiesComeBackWithTheirRow) {
+  const size_t n = 12000, d = 64, contents = 30, times = 100;
+  std::mt19937 rng(1);
+  std::normal_distribution<float> g(0.0f, 1.0f);
+  std::vector<float> x(n * d);
+  for (auto& v : x) v = g(rng);
+  std::vector<size_t> rows(n);
+  for (size_t i = 0; i < n; i++) rows[i] = i;
+  std::shuffle(rows.begin(), rows.end(), rng);
+  for (size_t k = 0; k < contents; k++) {
+    float* first = &x[rows[k * times] * d];
+    for (size_t j = 0; j < d; j++) first[j] *= 5;
+    for (size_t c = 1; c < times; c++) std::copy_n(first, d, &x[rows[k * times + c] * d]);
+  }
+  faiss::HNSW graph = EmptyGraph(8, 40);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 32, 8}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  EXPECT_GT(stats.unreached_rows, 0u);
+  EXPECT_LE(stats.repaired_rows, 2 * stats.unreached_rows);
+  EXPECT_EQ(CountUnreached(graph, n), 0u);
+}
+
+// Rows that reach a hundred thousand times farther than the others, a few more of them on level 1
+// than a code range of that level by itself would leave out: with the range they need, every other
+// row of the level had the same codes and all links went to the lowest rows.
+TEST_P(PipnnHnswBuildTest, UpperLevelsKeepTheCodesOfAllRows) {
+  const size_t n = 12000, d = 32;
+  const int M = 8;
+  std::mt19937 rng(2);
+  std::normal_distribution<float> g(0.0f, 1.0f);
+  std::vector<float> x(n * d);
+  for (auto& v : x) v = g(rng);
+  faiss::HNSW probe(M);
+  probe.prepare_level_tab(n);
+  size_t far = 0;
+  for (size_t i = 0; i < n && far < 20; i++) {
+    if (probe.levels[i] < 2) continue;
+    for (size_t j = 0; j < d; j++) x[i * d + j] *= 1e5f;
+    far++;
+  }
+  faiss::HNSW graph = EmptyGraph(M, 40);
+  HnswPipnnStats stats;
+  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8}, &graph, &stats), kBuilt);
+  ExpectValidGraph(graph, n);
+  if (HasFatalFailure()) return;
+  // A walk over level 1.
+  std::vector<char> seen(n, 0);
+  std::vector<int32_t> todo{graph.entry_point};
+  seen[graph.entry_point] = 1;
+  size_t reached = 1;
+  while (!todo.empty()) {
+    size_t begin, end;
+    graph.neighbor_range(todo.back(), 1, &begin, &end);
+    todo.pop_back();
+    for (size_t j = begin; j < end && graph.neighbors[j] >= 0; j++) {
+      const int32_t v = graph.neighbors[j];
+      if (seen[v]) continue;
+      seen[v] = 1;
+      reached++;
+      todo.push_back(v);
+    }
+  }
+  const size_t on_level_1 = size_t(
+      std::count_if(graph.levels.begin(), graph.levels.end(), [](int level) { return level > 1; }));
+  EXPECT_GT(reached, on_level_1 * 9 / 10) << "of " << on_level_1;
+}
+
 // Rows in 50 groups far from one another, the largest 1000 times the smallest: with the rows of a
 // group closer to one another than to any other row, only the upper levels lead a search from group
 // to group.
@@ -1058,15 +1129,17 @@ TEST_P(PipnnHnswBuildTest, AnInsertedLayerIsTheSameWhateverTheThreadCount) {
     std::vector<int32_t> order(n);
     for (size_t i = 0; i < n; i++) order[i] = int32_t(i);
     std::shuffle(order.begin(), order.end(), rng);
+    Rows8 codes;
+    ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, {}, 4, &codes));
+    if (inner_product) ASSERT_TRUE(UseInnerProduct(x.data(), 4, &codes));
     InsertParams params;
     params.degree = 16;
     params.ef = 40;
-    params.inner_product = inner_product;
     LayerGraph reference;
     for (int threads : {1, 7}) {
       params.threads = threads;
       LayerGraph graph;
-      ASSERT_EQ(InsertLayer(*k_, x.data(), n, d, order, params, &graph), LayerResult::kBuilt);
+      InsertLayer(*k_, codes, order, params, &graph);
       if (threads > 1) {
         EXPECT_TRUE(SameLinks(graph, reference));
         continue;

@@ -110,9 +110,8 @@ struct Pool8 {
 };
 constexpr uint8_t kNoFarthest = 0xff;
 
-/// The pools of all rows of a build and one lock byte per pool. Rows whose content repeats an
-/// earlier row have no pool of their own: `slot_of` maps a row id to its pool, or is null when
-/// every row has one.
+/// The pools of all rows of a build and one lock byte per pool. Rows with the same content share
+/// one: `slot_of` maps a row id to its pool, or is null when every row has its own.
 class PoolTable {
  public:
   /// Rows are allocated, and freed after their prune, in chunks of this many pools.
@@ -248,6 +247,10 @@ bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
 /// false when a term is too large for 32-bit distances: the rows are then so far from the origin
 /// for their distances from each other that the products say little about which are close.
 bool UseInnerProduct(const float* x, int threads, Rows8* rows);
+
+/// The rows `ids` of `rows` by themselves, with the codes and terms they have there. Without a
+/// center: they are not encoded again.
+Rows8 SelectRows(const Rows8& rows, const std::vector<int32_t>& ids, int threads);
 
 namespace internal {
 const Int8Kernels* Avx512VnniKernels();

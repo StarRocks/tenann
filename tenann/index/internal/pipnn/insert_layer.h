@@ -29,12 +29,11 @@ struct InsertParams {
   int degree = 0;
   /// Rows a search for neighbors keeps: HNSW's efConstruction.
   int ef = 0;
-  bool inner_product = false;
   int threads = 1;
 };
 
-/// Builds the links of one layer over n distinct rows of d floats the way HNSW insertion builds a
-/// level: a row searches the graph so far for its nearest rows, keeps those HNSW's selection rule
+/// Builds the links of one layer over distinct rows, given as codes, the way HNSW insertion builds
+/// a level: a row searches the graph so far for its nearest rows, keeps those HNSW's selection rule
 /// keeps, and is linked back by them. For the upper levels, where a search takes one step at a time
 /// toward its query: rows inserted while there are few link rows far apart, and these links lead a
 /// search from one group of rows to another. The candidates of a block are all from one group.
@@ -45,9 +44,8 @@ struct InsertParams {
 /// before them at most: a batch searches the graph as it was before the batch, in parallel, and its
 /// links are added in a fixed order. The same rows and parameters give the same links whatever the
 /// thread count.
-LayerResult InsertLayer(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                        const std::vector<int32_t>& order, const InsertParams& params,
-                        LayerGraph* out);
+void InsertLayer(const Int8Kernels& kernels, const Rows8& rows, const std::vector<int32_t>& order,
+                 const InsertParams& params, LayerGraph* out);
 
 }  // namespace pipnn
 }  // namespace tenann

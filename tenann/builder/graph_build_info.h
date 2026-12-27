@@ -87,7 +87,7 @@ struct GraphBuildInfo {
   /// counted; 0 otherwise.
   double length_spread = 0;
   double blocks_per_row = 0;
-  /// Rows with the content of an earlier row, linked behind it.
+  /// Rows with the content of another row, linked behind that one.
   int64_t repeated_rows = 0;
   /// Rows a walk over the bottom level missed after the batch build, before the repair. The walk
   /// starts at the entry point, or at a row of the bulk when the entry point sits in a small group

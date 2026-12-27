@@ -237,5 +237,28 @@ bool UseInnerProduct(const float* x, int threads, Rows8* rows) {
   return too_large == 0;
 }
 
+Rows8 SelectRows(const Rows8& rows, const std::vector<int32_t>& ids, int threads) {
+  Rows8 out;
+  out.n = ids.size();
+  out.d = rows.d;
+  out.stride = rows.stride;
+  out.mid = rows.mid;
+  out.scale = rows.scale;
+  out.inv_scale2 = rows.inv_scale2;
+  out.codes.reset(new int8_t[out.n * out.stride]);
+  out.norm.reset(new int32_t[out.n]);
+  out.sum.reset(new int32_t[out.n]);
+  if (rows.ip_term != nullptr) out.ip_term.reset(new int32_t[out.n]);
+#pragma omp parallel for schedule(static) num_threads(threads)
+  for (int64_t i = 0; i < int64_t(ids.size()); i++) {
+    const size_t from = size_t(ids[i]);
+    memcpy(out.codes.get() + size_t(i) * out.stride, rows.row(from), out.stride);
+    out.norm[i] = rows.norm[from];
+    out.sum[i] = rows.sum[from];
+    if (rows.ip_term != nullptr) out.ip_term[i] = rows.ip_term[from];
+  }
+  return out;
+}
+
 }  // namespace pipnn
 }  // namespace tenann
