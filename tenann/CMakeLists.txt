@@ -65,6 +65,15 @@ set(TENANN_SRC
     util/threads.cc
 )
 
+# The coverage report leaves index/internal out (test/CMakeLists.txt). Counting there slows the
+# kernels down many times over, most of all where several threads count in one place.
+if(WITH_TESTS STREQUAL "ON")
+  set(TENANN_INTERNAL_SRC ${TENANN_SRC})
+  list(FILTER TENANN_INTERNAL_SRC INCLUDE REGEX "^index/internal/")
+  set_source_files_properties(${TENANN_INTERNAL_SRC} PROPERTIES
+    COMPILE_OPTIONS "-fno-profile-arcs;-fno-test-coverage")
+endif()
+
 # TenANN library target
 add_library(tenann STATIC ${TENANN_SRC})
 

@@ -57,6 +57,10 @@ set(TENANN_TEST_SRC
     util/test_distance_util.cc
 )
 
+# Nor does the coverage report show the tests themselves.
+set_source_files_properties(${TENANN_TEST_SRC} PROPERTIES
+  COMPILE_OPTIONS "-fno-profile-arcs;-fno-test-coverage")
+
 add_executable(tenann_test ${TENANN_TEST_SRC})
 
 add_executable(tenann_test_avx2 ${TENANN_TEST_SRC})
