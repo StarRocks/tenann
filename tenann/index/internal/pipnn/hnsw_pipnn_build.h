@@ -35,11 +35,16 @@ constexpr size_t kMinRows = 4096;
 constexpr size_t kMaxDim = 32768;
 /// The top level's fan-out is a third of this, and a split has 4 centers per fan-out, 1000 at most.
 constexpr int kMaxFanout = 255;
-/// The repair links one row at a time, each at the cost of an insertion, on one thread. With more
-/// than one row in this many unreachable after the batch build, the batch graph is given up:
-/// insertion on T threads takes the time of rows / T of them. On 12 datasets where the batch graph
-/// is sound the walk missed at most 0.42% of the rows (one in 240); where it is not, 5.6% to 99.7%.
+/// Rows are out of reach in groups that are cut off from the rest, or alone, as no row links them.
+/// Groups are a sign that the blocks don't connect the data, inside its bulk too: the batch graph
+/// is given up when more than one row in this many is in such a group. On 86 data sets with 1.6% to
+/// 3.1% of the rows out of reach, recall after the repair was more than 3 points under insertion's
+/// on 24 of the 31 where they were in groups, and on none of the 55 where they were alone.
 constexpr size_t kMaxUnreachedShare = 64;
+/// Rows that are alone only need a link. The repair makes one at a time, each at the cost of an
+/// insertion, on one thread: up to one row in this many, which is half the time of insertion on 16
+/// threads.
+constexpr size_t kMaxUnreachedAloneShare = 32;
 
 /// The least share of a sample of rows that a search of the finished graph has to find. On 12
 /// datasets it is 87% and more, in the sparsest graphs (M 12) too; insertion's finds under half on
@@ -91,8 +96,9 @@ enum class HnswPipnnResult {
   kCoarseCodes,
   /// Inner product, and the lengths of the rows spread more than kMaxLengthSpread.
   kUnevenLengths,
-  /// More than one row in kMaxUnreachedShare was unreachable after the batch build, or still after
-  /// the repair; or a sample of the rows showed beforehand that it would be so.
+  /// Too many rows were unreachable after the batch build (kMaxUnreachedShare,
+  /// kMaxUnreachedAloneShare), or still after the repair; or a sample of the rows showed beforehand
+  /// that it would be so.
   kTooManyUnreached,
   /// A search of the finished graph found less than kMinFoundShare of a sample of rows.
   kRowsNotFound,

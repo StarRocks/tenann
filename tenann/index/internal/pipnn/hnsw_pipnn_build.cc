@@ -51,7 +51,7 @@ constexpr int kFoundEf = 128;
 /// Upper levels are small: a thread per this many rows, so that idle ones don't spin.
 constexpr size_t kRowsPerThread = 4096;
 /// When the walk from the entry point misses too many rows, the walks from this many other rows
-/// are tried. A row drawn from a sound graph is in its bulk 63 times in 64.
+/// are tried. A row drawn from a sound graph is in its bulk 31 times in 32.
 constexpr size_t kOtherWalkStarts = 3;
 /// Where few rows are near neighbors of others, the same build of a sample leaves many out of reach
 /// too, and shows it before the time for all rows is spent. One row in kRowsPerSampled is drawn, if
@@ -310,13 +310,24 @@ std::vector<int32_t> RowsToRepair(const faiss::HNSW& hnsw, size_t n, int32_t sta
   return unreached;
 }
 
+// How many of these rows any row links on level 0.
+size_t LinkedRows(const faiss::HNSW& hnsw, const std::vector<int32_t>& rows) {
+  std::vector<uint8_t> linked(hnsw.levels.size(), 0);
+  const size_t R = size_t(hnsw.nb_neighbors(0));
+  for (size_t i = 0; i < hnsw.levels.size(); i++) {
+    const int32_t* links = &hnsw.neighbors[hnsw.offsets[i]];
+    for (size_t j = 0; j < R && links[j] >= 0; j++) linked[links[j]] = 1;
+  }
+  return size_t(std::count_if(rows.begin(), rows.end(), [&](int32_t r) { return linked[r]; }));
+}
+
 // The walk starts at the entry point: a search can't return a row that no walk from there reaches.
 // An entry point inside a small group of rows cut off from the rest misses nearly every row of a
 // sound graph, though: searches leave such a group through the upper levels. Then the next rows by
 // level are tried, and the first whose walk reaches the bulk is the start; the small group is what
 // the repair links. A start on the top level becomes the entry point as well.
 WalkStart ChooseWalkStart(size_t n, const std::vector<uint8_t>& is_copy, faiss::HNSW* hnsw) {
-  const size_t most = n / kMaxUnreachedShare;
+  const size_t most = n / kMaxUnreachedAloneShare;
   WalkStart start{hnsw->entry_point, RowsToRepair(*hnsw, n, hnsw->entry_point, is_copy)};
   if (start.unreached.size() <= most) return start;
 
@@ -582,7 +593,11 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
 
   // A sound batch graph leaves a few rows out of reach, for the repair. A graph that leaves many
   // is not worth repairing one row at a time.
-  if (start.unreached.size() > n / kMaxUnreachedShare) return HnswPipnnResult::kTooManyUnreached;
+  if (start.unreached.size() > n / kMaxUnreachedShare &&
+      (start.unreached.size() > n / kMaxUnreachedAloneShare ||
+       LinkedRows(*graph, start.unreached) > n / kMaxUnreachedShare)) {
+    return HnswPipnnResult::kTooManyUnreached;
+  }
 
   double t0 = Seconds();
   BuildUpperLevels(kernels, codes, params.threads, graph);

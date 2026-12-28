@@ -815,6 +815,32 @@ TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpAGraphWithTooManyRowsOutOfReach) {
   EXPECT_GT(stats.level0.pair_steps, kMinPairSteps);
 }
 
+// Between one row in 64 and one in 32 out of reach it matters how: short rows that no row links by
+// inner product get a link each, a group that is cut off from the rest is a sign of blocks that
+// don't connect the data.
+TEST_F(PipnnHnswBuildBestKernelsTest, LinksRowsThatAreAloneAndGivesUpGroupsCutOff) {
+  const size_t n = 12000, d = 24;
+  std::vector<float> x = RowsOfLengthsAround1(n, d, 4, 0.14f);
+  HnswPipnnParams params{48, 24, 8};
+  params.inner_product = true;
+  faiss::HNSW graph = EmptyGraph(8, 40);
+  HnswPipnnStats stats;
+  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, params, &graph, &stats), kBuilt);
+  EXPECT_GT(stats.unreached_rows, n / 64);
+  EXPECT_LT(stats.unreached_rows, n / 32);
+  EXPECT_LT(stats.unreached_after_repair, n / 200);
+
+  // 240 tight clusters of 50 rows, a few of which no other cluster links: as many rows, by L2.
+  x = ClusteredRows(n, d, 6, 240, 0.006f);
+  graph = EmptyGraph(8, 40);
+  stats = HnswPipnnStats();
+  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats),
+            HnswPipnnResult::kTooManyUnreached);
+  EXPECT_GT(stats.unreached_rows, n / 64);
+  EXPECT_LT(stats.unreached_rows, n / 32);
+  EXPECT_EQ(stats.repaired_rows, 0u);
+}
+
 // The same islands among so many rows that a sample is built first: it falls apart like the whole,
 // and the whole build does not start. With one row less there is no sample. Rows that are no
 // islands pass the sample and are built.

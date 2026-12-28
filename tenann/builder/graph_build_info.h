@@ -55,10 +55,12 @@ struct GraphBuildInfo {
     /// row pairs are under 32 code steps apart (median_pair_steps), where the rows of the datasets
     /// it was tested on are 90 to 1200 apart. Found before the batch build starts.
     kCoarseCodes,
-    /// After the batch build more than 1 row in 64 could not be reached from the entry point
-    /// (unreached_rows); linking them one at a time would cost more than insertion. Or more than 1
-    /// row in 8 of a sample could not when only the sample was built (sample_unreached): then the
-    /// batch build has not started.
+    /// After the batch build more than 1 row in 32 could not be reached from the entry point
+    /// (unreached_rows), or more than 1 in 64 in groups that are cut off from the rest; linking
+    /// them
+    /// one at a time would cost more than insertion, or not be enough. Or more than 1 row in 8 of a
+    /// sample could not when only the sample was built (sample_unreached): then the batch build has
+    /// not started.
     kUnreachedRows,
     /// Searches of the finished graph for a sample of its rows found fewer than half of them
     /// (found_share).
