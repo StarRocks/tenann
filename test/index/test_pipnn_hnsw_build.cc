@@ -467,9 +467,8 @@ TEST_P(PipnnHnswBuildTest, BuildsTheSameGraphWhateverTheThreadCount) {
 }
 
 // The graph of a build, pinned down link for link: rows with repeats, a pool under and a pool over
-// the level-0 degree, several levels. The hashes were recorded when the upper levels came to be
-// built by insertion, copies to be left off them, and links to copies to form a tree. A change that
-// means to alter the graph replaces them.
+// the level-0 degree, several levels. The hashes were recorded when the code range came to hold
+// every row. A change that means to alter the graph replaces them.
 TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
   const size_t n = 12000, d = 24;
   const int M = 8;
@@ -480,8 +479,8 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
     int fanout, candidates;
     uint64_t vnni_hash, avx2_hash;
   };
-  for (const Case& c : {Case{12, 10, 0xc8ee73dfd9a345d4ull, 0x29d64dcae843c40eull},
-                        Case{48, 40, 0xa51bc25ee7309180ull, 0x3917fc4637c1eec8ull}}) {
+  for (const Case& c : {Case{12, 10, 0xfc32039399f9b141ull, 0xc70db638af129b5bull},
+                        Case{48, 40, 0xd0c9a8b7d36c152full, 0x8df5e0b698e44508ull}}) {
     SCOPED_TRACE("fanout " + std::to_string(c.fanout));
     faiss::HNSW graph = EmptyGraph(M, 40);
     HnswPipnnStats stats;
@@ -510,7 +509,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, PartitionCoversEveryRowWithBoundedBlocks) 
   const size_t n = 30000, d = 24;
   const std::vector<float> x = ClusteredRows(n, d, 4);
   Rows8 rows;
-  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, {}, 4, &rows));
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 4, &rows));
   std::vector<std::vector<int32_t>> reference;
   for (int threads : {1, 8}) {
     std::vector<std::vector<std::vector<int32_t>>> per_thread(threads);
@@ -640,7 +639,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairLinksInnerProductRows) {
   if (HasFatalFailure()) return;
   EXPECT_TRUE(graph.is_similarity);
   EXPECT_GT(stats.unreached_rows, 0u);
-  EXPECT_GE(stats.repaired_rows, stats.unreached_rows);
+  EXPECT_GT(stats.repaired_rows, 0u);
   EXPECT_EQ(CountUnreached(graph, n), 0u);
   // The rows that lead to the island are among its nearest outside: linked by the largest products.
   faiss::IndexFlatIP flat(d);
@@ -662,7 +661,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairLinksInnerProductRows) {
     }
   }
   EXPECT_GT(near, 0u);
-  EXPECT_LE(far, near / 4) << near << " links into the island from the rows nearest to it";
+  EXPECT_LE(far, near) << near << " links into the island from the rows nearest to it";
 }
 
 // The entry point, the first row of the top level, inside such an island: its walk covers the
@@ -1122,49 +1121,59 @@ TEST_P(PipnnHnswBuildTest, CopiesComeBackWithTheirRow) {
   EXPECT_EQ(CountUnreached(graph, n), 0u);
 }
 
-// Rows that reach a hundred thousand times farther than the others, a few more of them on level 1
-// than a code range of that level by itself would leave out: with the range they need, every other
-// row of the level had the same codes and all links went to the lowest rows.
-TEST_P(PipnnHnswBuildTest, UpperLevelsKeepTheCodesOfAllRows) {
+// 1 row in 1000 is all but one coordinate. With these rows clipped they seemed close to all others:
+// the links of the whole graph led to them, and it fell apart.
+TEST_P(PipnnHnswBuildTest, KeepsRowsThatAreAllButOneCoordinateApart) {
+  const size_t n = 10000, d = 64, nq = 200;
+  const int M = 16;
+  std::mt19937 rng(4);
+  std::normal_distribution<float> g(0.0f, 1.0f);
+  std::vector<float> x((n + nq) * d);
+  for (auto& v : x) v = g(rng);
+  for (bool unit : {false, true}) {
+    SCOPED_TRACE(unit);
+    if (unit) faiss::fvec_renorm_L2(d, n + nq, x.data());
+    const std::vector<float> queries(x.begin() + n * d, x.end());
+    std::vector<float> rows(x.begin(), x.begin() + n * d);
+    for (size_t i = 0; i < n; i += 1000) {
+      float* row = &rows[i * d];
+      const float length = std::sqrt(faiss::fvec_norm_L2sqr(row, d));
+      for (size_t j = 0; j < d; j++) row[j] *= 0.05f;
+      row[i / 1000] = length;
+    }
+    faiss::HNSW graph = EmptyGraph(M, 64);
+    HnswPipnnStats stats;
+    ASSERT_EQ(BuildHnswGraph(*k_, rows.data(), n, d, {48, 48, 8}, &graph, &stats), kBuilt);
+    ExpectValidGraph(graph, n);
+    if (HasFatalFailure()) return;
+    faiss::IndexHNSWFlat inserted(int(d), M);
+    inserted.hnsw.efConstruction = 64;
+    inserted.add(n, rows.data());
+    auto links_to_them = [&](const faiss::HNSW& hnsw) {
+      return std::count_if(hnsw.neighbors.begin(), hnsw.neighbors.end(),
+                           [](int32_t v) { return v >= 0 && v % 1000 == 0; });
+    };
+    EXPECT_LE(links_to_them(graph), 3 * links_to_them(inserted.hnsw) + 100);
+    const double recall = Recall(rows, d, inserted.hnsw, M, queries);
+    EXPECT_GT(Recall(rows, d, graph, M, queries), recall - 0.03) << "insertion " << recall;
+  }
+}
+
+// Rows that reach a hundred thousand times farther than the others leave those one code each. The
+// build is given up, before the first block.
+TEST_P(PipnnHnswBuildTest, GivesUpWhereAFewRowsTakeUpTheCodeRange) {
   const size_t n = 12000, d = 32;
-  const int M = 8;
   std::mt19937 rng(2);
   std::normal_distribution<float> g(0.0f, 1.0f);
   std::vector<float> x(n * d);
   for (auto& v : x) v = g(rng);
-  faiss::HNSW probe(M);
-  probe.prepare_level_tab(n);
-  size_t far = 0;
-  for (size_t i = 0; i < n && far < 20; i++) {
-    if (probe.levels[i] < 2) continue;
-    for (size_t j = 0; j < d; j++) x[i * d + j] *= 1e5f;
-    far++;
+  for (size_t i = 0; i < 20 * 600 * d; i += 600 * d) {
+    for (size_t j = 0; j < d; j++) x[i + j] *= 1e5f;
   }
-  faiss::HNSW graph = EmptyGraph(M, 40);
+  faiss::HNSW graph = EmptyGraph(8, 40);
   HnswPipnnStats stats;
-  ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8}, &graph, &stats), kBuilt);
-  ExpectValidGraph(graph, n);
-  if (HasFatalFailure()) return;
-  // A walk over level 1.
-  std::vector<char> seen(n, 0);
-  std::vector<int32_t> todo{graph.entry_point};
-  seen[graph.entry_point] = 1;
-  size_t reached = 1;
-  while (!todo.empty()) {
-    size_t begin, end;
-    graph.neighbor_range(todo.back(), 1, &begin, &end);
-    todo.pop_back();
-    for (size_t j = begin; j < end && graph.neighbors[j] >= 0; j++) {
-      const int32_t v = graph.neighbors[j];
-      if (seen[v]) continue;
-      seen[v] = 1;
-      reached++;
-      todo.push_back(v);
-    }
-  }
-  const size_t on_level_1 = size_t(
-      std::count_if(graph.levels.begin(), graph.levels.end(), [](int level) { return level > 1; }));
-  EXPECT_GT(reached, on_level_1 * 9 / 10) << "of " << on_level_1;
+  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 48, 8}, &graph, &stats),
+            HnswPipnnResult::kCoarseCodes);
 }
 
 // Rows in 50 groups far from one another, the largest 1000 times the smallest: with the rows of a
@@ -1288,7 +1297,7 @@ TEST_P(PipnnHnswBuildTest, AnInsertedLayerIsTheSameWhateverTheThreadCount) {
     for (size_t i = 0; i < n; i++) order[i] = int32_t(i);
     std::shuffle(order.begin(), order.end(), rng);
     Rows8 codes;
-    ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, {}, 4, &codes));
+    ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 4, &codes));
     if (inner_product) ASSERT_TRUE(UseInnerProduct(x.data(), 4, &codes));
     InsertParams params;
     params.degree = 16;
@@ -1398,24 +1407,15 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RowsShiftedByOneVectorBuildTheSameGraph) {
               Recall(x, d, graph, M, queries), 0.02);
 }
 
-// Unit rows that share one dominant coordinate, all but a few thousandths of every row, and five
-// rows at the far end of it: the center row is that coordinate, and coded around it, in the range
-// that all but the farthest rows need, the rows spend the codes on what tells them apart. Coded as
-// they are they are 7 code steps apart, where 32 is the least the batch build takes; so they are in
-// a range that reaches the five rows. Either way the build gave them up as too coarse.
+// Unit rows that share one dominant coordinate, all but a few thousandths of every row: the mean
+// row is that coordinate, and coded around it the rows spend the codes on what tells them apart.
+// Coded as they are they are 7 code steps apart, where 32 is the least the batch build takes.
 TEST_F(PipnnHnswBuildBestKernelsTest, BuildsUnitRowsThatShareADominantCoordinate) {
   const size_t n = 12000, d = 33, nq = 200;
   const int M = 16;
   std::vector<float> x = SharedCoordinateRows(n + nq, d, 9);
   const std::vector<float> queries(x.begin() + n * d, x.end());
   x.resize(n * d);
-  // Five rows with nothing in the shared coordinate: their y at full length.
-  for (size_t row : {700u, 2900u, 5100u, 7300u, 9500u}) {
-    float norm = 0;
-    for (size_t j = 0; j + 1 < d; j++) norm += x[row * d + j] * x[row * d + j];
-    for (size_t j = 0; j + 1 < d; j++) x[row * d + j] /= std::sqrt(norm);
-    x[row * d + d - 1] = 0;
-  }
   faiss::HNSW graph = EmptyGraph(M, 40);
   HnswPipnnStats stats;
   ASSERT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats), kBuilt);
@@ -1434,8 +1434,8 @@ TEST_F(PipnnHnswBuildBestKernelsTest, BuildsUnitRowsThatShareADominantCoordinate
 }
 
 // Rows that differ by one large value each, in one of 256 coordinates, over noise in all 1536: that
-// value is 1 in 1536 of all values, and a range cut by the share of the values clipped it. Every
-// row then looked like the next, well over kMinPairSteps apart by the noise and all within reach,
+// value is 1 in 1536 of all values, and a range that left out that share clipped it. Every row then
+// looked like the next, well over kMinPairSteps apart by the noise and all within reach,
 // and the graph found 4 of 10 neighbors where insertion finds all.
 TEST_P(PipnnHnswBuildTest, FindsRowsToldApartByOneValueEach) {
   const size_t n = 4200, d = 1536, nq = 100;

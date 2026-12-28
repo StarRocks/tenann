@@ -58,40 +58,15 @@ std::vector<float> UnevenRows(size_t n, size_t d, std::mt19937* rng) {
   return x;
 }
 
-// The center of dimension j: the median (the lower of two) of the means of the chunks of
-// kCenterChunkRows rows, each summed in double in row order.
-float MedianOfChunkMeans(const std::vector<float>& x, size_t n, size_t d, size_t j) {
-  std::vector<double> means;
-  for (size_t begin = 0; begin < n; begin += kCenterChunkRows) {
-    const size_t end = std::min(n, begin + kCenterChunkRows);
+// The mean of dimension j, summed in double by chunks of 256 rows and then over the chunks.
+float MeanOfColumn(const std::vector<float>& x, size_t n, size_t d, size_t j) {
+  double total = 0;
+  for (size_t begin = 0; begin < n; begin += 256) {
     double sum = 0;
-    for (size_t i = begin; i < end; i++) sum += x[i * d + j];
-    means.push_back(sum / (end - begin));
+    for (size_t i = begin; i < std::min(n, begin + 256); i++) sum += x[i * d + j];
+    total += sum;
   }
-  std::sort(means.begin(), means.end());
-  return float(means[(means.size() - 1) / 2]);
-}
-
-// The range of the rows `ids` less their center, before its margin: without the rows that reach
-// farthest, half of one in kClippedRowShare and one at least at either end, none of fewer than 5.
-std::pair<float, float> RangeOfRows(const std::vector<float>& centered, size_t d,
-                                    const std::vector<int32_t>& ids) {
-  std::vector<float> low, high;
-  for (int32_t i : ids) {
-    const float* row = &centered[size_t(i) * d];
-    low.push_back(*std::min_element(row, row + d));
-    high.push_back(*std::max_element(row, row + d));
-  }
-  std::sort(low.begin(), low.end());
-  std::sort(high.begin(), high.end());
-  const size_t n = ids.size(), out = std::min(n / (2 * kClippedRowShare) + 1, (n - 1) / 4);
-  return {low[out], high[n - 1 - out]};
-}
-
-std::vector<int32_t> AllRows(size_t n) {
-  std::vector<int32_t> ids(n);
-  for (size_t i = 0; i < n; i++) ids[i] = int32_t(i);
-  return ids;
+  return float(total / double(n));
 }
 
 class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
@@ -106,7 +81,7 @@ class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
 
   Rows8 Encode(const std::vector<float>& x, size_t d) {
     Rows8 r;
-    EXPECT_TRUE(EncodeRows(*k_, x.data(), x.size() / d, d, {}, 4, &r));
+    EXPECT_TRUE(EncodeRows(*k_, x.data(), x.size() / d, d, 4, &r));
     return r;
   }
 
@@ -121,7 +96,7 @@ class PipnnInt8RowsTest : public ::testing::TestWithParam<const char*> {
   Scratch sc_;
 };
 
-TEST_P(PipnnInt8RowsTest, EncodeSpansWhatAllButTheFarthestRowsNeed) {
+TEST_P(PipnnInt8RowsTest, EncodeSpansAllRows) {
   const int top = k_->bits == 8 ? 127 : 63, bottom = k_->bits == 8 ? -128 : -63;
   for (size_t d : {1, 3, 4, 31, 32, 33, 100, 256, 960}) {
     for (bool bounded : {false, true}) {
@@ -134,30 +109,27 @@ TEST_P(PipnnInt8RowsTest, EncodeSpansWhatAllButTheFarthestRowsNeed) {
       ASSERT_EQ(r.stride % 4, 0u);
       ASSERT_GE(r.stride, d);
 
-      // The rows are coded less their center row, over the range of what is left.
+      // The rows are coded less their mean row, over the range of what is left.
       std::vector<float> centered(n * d);
       for (size_t j = 0; j < d; j++) {
-        ASSERT_EQ(r.center[j], MedianOfChunkMeans(x, n, d, j)) << "d=" << d << " dim " << j;
+        ASSERT_EQ(r.center[j], MeanOfColumn(x, n, d, j)) << "d=" << d << " dim " << j;
         for (size_t i = 0; i < n; i++) centered[i * d + j] = x[i * d + j] - r.center[j];
       }
-      auto [mn, mx] = RangeOfRows(centered, d, AllRows(n));
+      float mn = *std::min_element(centered.begin(), centered.end());
+      float mx = *std::max_element(centered.begin(), centered.end());
       const float margin = 0.05f * std::max(mx - mn, 1e-20f);
       mn -= margin;
       mx += margin;
       const float scale = (k_->bits == 8 ? 255.f : 126.f) / (mx - mn);
       const float mid = k_->bits == 8 ? mn + 128.f / scale : (mn + mx) / 2;
       EXPECT_FLOAT_EQ(r.inv_scale2, 1 / (scale * scale));
-      size_t clipped_rows = 0;
       for (size_t i = 0; i < n; i++) {
-        const float* row = &centered[i * d];
-        clipped_rows +=
-            *std::min_element(row, row + d) < mn || *std::max_element(row, row + d) > mx;
         int64_t sum = 0, norm = 0;
         for (size_t j = 0; j < r.stride; j++) {
           const int c = r.row(i)[j];
           if (j < d) {
-            const float f =
-                std::min(std::max((centered[i * d + j] - mid) * scale, float(bottom)), float(top));
+            const float f = (centered[i * d + j] - mid) * scale;
+            ASSERT_TRUE(f > bottom && f < top) << "clipped, d=" << d << " row " << i;
             ASSERT_EQ(c, int(std::nearbyint(f))) << "d=" << d << " row " << i << " dim " << j;
           } else {
             ASSERT_EQ(c, 0) << "padding";
@@ -168,14 +140,12 @@ TEST_P(PipnnInt8RowsTest, EncodeSpansWhatAllButTheFarthestRowsNeed) {
         ASSERT_EQ(r.sum[i], sum) << "d=" << d << " row " << i;
         ASSERT_EQ(r.norm[i], norm) << "d=" << d << " row " << i;
       }
-      EXPECT_LE(clipped_rows, 4u);  // 2 of the 700 rows at either end, those within the margin not
     }
   }
 }
 
 // What tells wide rows apart can be one value of each: 1 in 1536 of all values, and none of them
-// may be clipped. A row repeated many times counts once: 9 rows in 10 are copies of one row here,
-// and the range is still that of the others.
+// may be clipped.
 TEST_P(PipnnInt8RowsTest, EncodeKeepsTheRareValuesThatTellRowsApart) {
   const size_t n = 2000, d = 1536;
   std::normal_distribution<float> noise(0.f, 0.01f);
@@ -193,36 +163,21 @@ TEST_P(PipnnInt8RowsTest, EncodeKeepsTheRareValuesThatTellRowsApart) {
       exact += diff * diff;
     }
     const double coded = double(L2(r, int(i), int((i + 1) % n))) * step * step;
-    off += std::abs(std::sqrt(coded) - std::sqrt(exact)) > 0.05 * std::sqrt(exact);
+    off += std::abs(std::sqrt(coded) - std::sqrt(exact)) > 0.08 * std::sqrt(exact);
   }
-  EXPECT_LE(off, 2 * n / kClippedRowShare);
-
-  std::vector<int32_t> distinct;
-  for (size_t i = 0; i < n; i++) {
-    if (i % 10 == 0) {
-      distinct.push_back(int32_t(i));
-    } else {
-      std::fill_n(&x[i * d], d, 0.f);
-    }
-  }
-  Rows8 folded;
-  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, distinct, 4, &folded));
-  std::vector<float> centered(x);
-  for (size_t i = 0; i < n * d; i++) centered[i] -= folded.center[i % d];
-  const auto [mn, mx] = RangeOfRows(centered, d, distinct);
-  EXPECT_NEAR(std::sqrt(folded.inv_scale2), 1.1f * (mx - mn) / (k_->bits == 8 ? 255 : 126), 1e-6);
+  EXPECT_EQ(off, 0u);
 }
 
-// The center row comes from fixed chunks of rows: the same center, and so the same codes, for any
+// The mean row is summed over fixed chunks of rows: the same mean, and so the same codes, for any
 // thread count.
 TEST_P(PipnnInt8RowsTest, EncodeGivesTheSameCodesWhateverTheThreadCount) {
   const size_t n = 10000, d = 33;
   const std::vector<float> x = UnevenRows(n, d, &rng_);
   Rows8 one, many;
-  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, {}, 1, &one));
-  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, {}, 7, &many));
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 1, &one));
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, d, 7, &many));
   for (size_t j = 0; j < d; j++) {
-    ASSERT_EQ(one.center[j], MedianOfChunkMeans(x, n, d, j)) << "dim " << j;
+    ASSERT_EQ(one.center[j], MeanOfColumn(x, n, d, j)) << "dim " << j;
     ASSERT_EQ(many.center[j], one.center[j]) << "dim " << j;
   }
   EXPECT_EQ(many.inv_scale2, one.inv_scale2);
@@ -232,18 +187,33 @@ TEST_P(PipnnInt8RowsTest, EncodeGivesTheSameCodesWhateverTheThreadCount) {
   EXPECT_TRUE(std::equal(one.sum.get(), one.sum.get() + n, many.sum.get()));
 }
 
-TEST_P(PipnnInt8RowsTest, EncodeClipsOutliersToTheirOwnEndAndRejectsNonFiniteRows) {
+TEST_P(PipnnInt8RowsTest, EncodeKeepsFarRowsFarAndRejectsNonFiniteRows) {
   const int top = k_->bits == 8 ? 127 : 63, bottom = k_->bits == 8 ? -128 : -63;
   const size_t n = 2000, d = 40;
   std::vector<float> x = UnevenRows(n, d, &rng_);
-  // Far beyond what an int32 holds after scaling.
-  x[5 * d + 3] = 3e30f;
-  x[6 * d + 39] = -3e30f;
-  x[7 * d] = std::numeric_limits<float>::max();
-  Rows8 r = Encode(x, d);
-  EXPECT_EQ(r.row(5)[3], top);
-  EXPECT_EQ(r.row(6)[39], bottom);
-  EXPECT_EQ(r.row(7)[0], top);
+  // A row far off is as far from the others by its codes as it is.
+  std::fill_n(&x[5 * d], d, 0.f);
+  x[5 * d + 3] = 1000;
+  const Rows8 r = Encode(x, d);
+  const double step = std::sqrt(r.inv_scale2);
+  for (size_t i = 6; i < n; i++) {
+    double exact = 0;
+    for (size_t j = 0; j < d; j++) exact += std::pow(double(x[5 * d + j]) - x[i * d + j], 2);
+    ASSERT_NEAR(std::sqrt(double(L2(r, 5, int(i)))) * step, std::sqrt(exact), 0.02 * 1000);
+  }
+  // With a scale that does not fit the row a value goes to its own end of the codes, also one far
+  // beyond what an int32 holds.
+  std::vector<float> row(d, 0.f), zero(d, 0.f);
+  row[3] = 3e30f;
+  row[39] = -3e30f;
+  row[0] = std::numeric_limits<float>::max();
+  std::vector<int8_t> code(k_->stride(d));
+  int32_t norm, sum;
+  ASSERT_TRUE(
+      k_->encode_row(row.data(), zero.data(), d, code.size(), 0, 1, code.data(), &norm, &sum));
+  EXPECT_EQ(code[3], top);
+  EXPECT_EQ(code[39], bottom);
+  EXPECT_EQ(code[0], top);
 
   for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
                     -std::numeric_limits<float>::infinity()}) {
@@ -251,7 +221,7 @@ TEST_P(PipnnInt8RowsTest, EncodeClipsOutliersToTheirOwnEndAndRejectsNonFiniteRow
       std::vector<float> y = x;
       y[at] = bad;
       Rows8 out;
-      EXPECT_FALSE(EncodeRows(*k_, y.data(), n, d, {}, 4, &out)) << bad << " at " << at;
+      EXPECT_FALSE(EncodeRows(*k_, y.data(), n, d, 4, &out)) << bad << " at " << at;
     }
   }
 }
@@ -579,6 +549,9 @@ TEST_P(PipnnInt8RowsTest, OfferBlockMatchesPlainLoops) {
   std::normal_distribution<float> nd;
   for (auto& v : sketch)
     v = std::round(nd(rng_) * 2) / 2;  // equal components are common: >= must be exact
+  // As repeated rows have: with sketches of their own the rows of a pool would offer one candidate
+  // for two buckets with one key, and which of the two a full pool drops depends on the order.
+  for (size_t i = 3; i < n; i += 3) std::copy_n(&sketch[(i - 1) * 16], 16, &sketch[i * 16]);
   for (unsigned bits : {12u, 16u, 3u}) {
     for (int capacity : {5, 48, 109, 255}) {
       for (bool shared : {false, true}) {

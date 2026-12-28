@@ -457,7 +457,7 @@ LayerResult BuildLayer(const Int8Kernels& kernels, const float* x, size_t n, siz
   }
 
   Rows8 rows;
-  if (!EncodeRows(kernels, x, n, d, dup.ids(), threads, &rows)) {
+  if (!EncodeRows(kernels, x, n, d, threads, &rows)) {
     return LayerResult::kUnencodableRows;
   }
   if (params.inner_product && !UseInnerProduct(x, threads, &rows)) {

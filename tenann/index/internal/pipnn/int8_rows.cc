@@ -93,34 +93,27 @@ PoolTable::PoolTable(size_t pools, int capacity, const int32_t* slot_of, int thr
 
 namespace {
 
-// The row the codes are taken around: in every dimension the median, over chunks of
-// kCenterChunkRows rows, of the chunk's mean. On rows without outliers that is their mean row,
-// near enough. A mean row itself would follow a single value far off, which the code range clips:
-// one value of 1e30 among a million rows moves the mean of its dimension by 1e24, and the range
-// with it. The chunks are fixed and their means are summed in double in row order: the same bits
-// whatever the thread count.
-std::unique_ptr<float[]> CenterRow(const float* x, size_t n, size_t d, int threads) {
-  const size_t chunks = (n + kCenterChunkRows - 1) / kCenterChunkRows;
-  std::vector<double> means(chunks * d, 0.0);
+// The mean of the rows. Chunks of a fixed number of rows are summed in double, and their sums in
+// order: the same bits whatever the thread count.
+std::unique_ptr<float[]> MeanRow(const float* x, size_t n, size_t d, int threads) {
+  constexpr size_t kChunkRows = 256;
+  const size_t chunks = (n + kChunkRows - 1) / kChunkRows;
+  std::vector<double> sums(chunks * d, 0.0);
 #pragma omp parallel for schedule(static) num_threads(threads)
   for (int64_t c = 0; c < int64_t(chunks); c++) {
-    double* mean = means.data() + size_t(c) * d;
-    const size_t begin = size_t(c) * kCenterChunkRows, end = std::min(n, begin + kCenterChunkRows);
+    double* sum = sums.data() + size_t(c) * d;
+    const size_t begin = size_t(c) * kChunkRows, end = std::min(n, begin + kChunkRows);
     for (size_t i = begin; i < end; i++) {
-      for (size_t j = 0; j < d; j++) mean[j] += x[i * d + j];
+      for (size_t j = 0; j < d; j++) sum[j] += x[i * d + j];
     }
-    // A value that is not finite ends the encoding anyway; it must not unsettle the median.
-    for (size_t j = 0; j < d; j++) mean[j] = std::isfinite(mean[j]) ? mean[j] / (end - begin) : 0;
   }
-  std::unique_ptr<float[]> center(new float[d]);
-  std::vector<double> column(chunks);
-  const size_t middle = (chunks - 1) / 2;
+  std::unique_ptr<float[]> mean(new float[d]);
   for (size_t j = 0; j < d; j++) {
-    for (size_t c = 0; c < chunks; c++) column[c] = means[c * d + j];
-    std::nth_element(column.begin(), column.begin() + middle, column.end());
-    center[j] = static_cast<float>(column[middle]);
+    double sum = 0;
+    for (size_t c = 0; c < chunks; c++) sum += sums[c * d + j];
+    mean[j] = static_cast<float>(sum / double(n));
   }
-  return center;
+  return mean;
 }
 
 // The smallest and the largest value of a row less |center|. In lanes, which the compiler turns
@@ -147,33 +140,33 @@ void RowExtremes(const float* x, const float* center, size_t d, float* low, floa
   *high = *std::max_element(hi, hi + kLanes);
 }
 
-// The range of the rows less |center|, without those that reach farthest: half of one row in
-// kClippedRowShare is left out at either end, and one at least, so that a single row far off does
-// not set the range of a small layer. Of fewer than 5 rows none is.
-void CodeRange(const float* x, size_t n, size_t d, const std::vector<int32_t>& ids,
-               const float* center, int threads, float* lo, float* hi) {
-  const size_t rows = ids.empty() ? n : ids.size();
-  std::vector<float> low(rows), high(rows);
-#pragma omp parallel for schedule(static) num_threads(threads)
-  for (int64_t i = 0; i < int64_t(rows); i++) {
-    const size_t row = ids.empty() ? size_t(i) : size_t(ids[i]);
-    RowExtremes(x + row * d, center, d, &low[i], &high[i]);
+// The least and the largest value of the rows less |center|. No row is left out, however far off: a
+// clipped row seems close to rows it is far from, and draws the links of the whole graph. Where a
+// few rows stretch the range until the others have only a few codes left, the build is given up
+// (kMinPairSteps).
+void CodeRange(const float* x, size_t n, size_t d, const float* center, int threads, float* lo,
+               float* hi) {
+  float mn = std::numeric_limits<float>::infinity(), mx = -std::numeric_limits<float>::infinity();
+#pragma omp parallel for schedule(static) num_threads(threads) reduction(min : mn) \
+    reduction(max : mx)
+  for (int64_t i = 0; i < int64_t(n); i++) {
+    float low, high;
+    RowExtremes(x + size_t(i) * d, center, d, &low, &high);
+    mn = std::min(mn, low);
+    mx = std::max(mx, high);
   }
-  const size_t out = std::min(rows / (2 * kClippedRowShare) + 1, (rows - 1) / 4);
-  std::nth_element(low.begin(), low.begin() + out, low.end());
-  std::nth_element(high.begin(), high.end() - 1 - out, high.end());
-  *lo = low[out];
-  *hi = high[rows - 1 - out];
+  *lo = mn;
+  *hi = mx;
 }
 
 }  // namespace
 
-bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
-                const std::vector<int32_t>& ids, int threads, Rows8* out) {
-  out->center = CenterRow(x, n, d, threads);
+bool EncodeRows(const Int8Kernels& kernels, const float* x, size_t n, size_t d, int threads,
+                Rows8* out) {
+  out->center = MeanRow(x, n, d, threads);
   const float* center = out->center.get();
   float mn, mx;
-  CodeRange(x, n, d, ids, center, threads, &mn, &mx);
+  CodeRange(x, n, d, center, threads, &mn, &mx);
   if (!(mx > mn)) return false;
   const float margin = 0.05f * std::max(mx - mn, 1e-20f);
   mn -= margin;
