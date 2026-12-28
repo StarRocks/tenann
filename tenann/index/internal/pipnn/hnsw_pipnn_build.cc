@@ -29,7 +29,6 @@
 #include "faiss/impl/HNSW.h"
 #include "faiss/impl/ResultHandler.h"
 #include "faiss/impl/VisitedTable.h"
-#include "faiss/impl/hnsw/LockVector.h"
 #include "faiss/utils/random.h"
 #include "tenann/common/logging.h"
 #include "tenann/index/internal/pipnn/insert_layer.h"
@@ -354,77 +353,65 @@ WalkStart ChooseWalkStart(size_t n, const std::vector<uint8_t>& is_copy, faiss::
   return start;
 }
 
-// HNSW's insertion step appends a link into a free slot without looking at the links the row has. A
-// repaired row has links already, so it or a row it links back can come out listing a neighbor
-// twice. Keeps the first of each.
-void RemoveRepeatedLinks(size_t n, int threads, faiss::HNSW* hnsw) {
-#pragma omp parallel for schedule(static) num_threads(threads)
-  for (int64_t i = 0; i < int64_t(n); i++) {
+// Rows from which walks reach all of `unreached`: a row that no other of them links, and one of a
+// group that is cut off as a whole. The others of a group need no link of their own.
+std::vector<int32_t> WaysInto(const faiss::HNSW& hnsw, size_t n,
+                              const std::vector<int32_t>& unreached) {
+  enum : uint8_t { kReached, kUnlinked, kLinked, kDone };
+  std::vector<uint8_t> state(n, kReached);
+  for (int32_t i : unreached) state[i] = kUnlinked;
+  auto for_each_link = [&](int32_t i, auto&& call) {
     size_t begin, end;
-    hnsw->neighbor_range(i, 0, &begin, &end);
-    faiss::HNSW::storage_idx_t* links = &hnsw->neighbors[begin];
-    const size_t R = end - begin;
-    size_t kept = 0;
-    for (size_t j = 0; j < R && links[j] >= 0; j++) {
-      if (std::find(links, links + kept, links[j]) == links + kept) links[kept++] = links[j];
-    }
-    std::fill(links + kept, links + R, -1);
+    hnsw.neighbor_range(i, 0, &begin, &end);
+    for (size_t j = begin; j < end && hnsw.neighbors[j] >= 0; j++) call(hnsw.neighbors[j]);
+  };
+  for (int32_t i : unreached) {
+    for_each_link(i, [&](int32_t v) {
+      if (state[v] == kUnlinked && v != i) state[v] = kLinked;
+    });
   }
+  std::vector<int32_t> ways, todo;
+  for (uint8_t from : {uint8_t(kUnlinked), uint8_t(kLinked)}) {
+    for (int32_t i : unreached) {
+      if (state[i] != from) continue;
+      ways.push_back(i);
+      state[i] = kDone;
+      todo.assign(1, i);
+      while (!todo.empty()) {
+        const int32_t u = todo.back();
+        todo.pop_back();
+        for_each_link(u, [&](int32_t v) {
+          if (state[v] != kUnlinked && state[v] != kLinked) return;
+          state[v] = kDone;
+          todo.push_back(v);
+        });
+      }
+    }
+  }
+  std::sort(ways.begin(), ways.end());
+  return ways;
 }
 
-// Links every unreached row the way HNSW inserts one: a level-0 search for its neighbors from the
-// walk's start, which only sees reached rows, then links both ways. The search compares the float
-// rows by L2 or inner product, as an insertion does.
-// `start.unreached` are the rows the first walk missed; a repaired row can be the way into others,
-// so the walk and the repair repeat.
-void RepairUnreached(const float* x, size_t n, size_t d, const HnswPipnnParams& params,
+// Links the rows out of reach the way HNSW inserts a row: a level-0 search for its neighbors from
+// the walk's start, which only sees reached rows, then links both ways. The rows of a round search
+// the graph as it is, in parallel. Where every neighbor's list is full one gives up a link, and
+// that can cut off others, so the walk and the repair repeat. `start.unreached` are the rows the
+// first walk missed.
+void RepairUnreached(const Int8Kernels& kernels, const Rows8& codes, int threads,
                      const std::vector<uint8_t>& is_copy, WalkStart start, faiss::HNSW* hnsw,
                      HnswPipnnStats* stats) {
+  const LinkLists graph{hnsw->neighbors.data(), hnsw->offsets.data(), hnsw->nb_neighbors(0)};
   std::vector<int32_t>& unreached = start.unreached;
-  faiss::IndexFlat rows(
-      static_cast<faiss::idx_t>(d),
-      params.inner_product ? faiss::METRIC_INNER_PRODUCT : faiss::METRIC_L2);  // a view of x
-  rows.codes = faiss::MaybeOwnedVector<uint8_t>::create_view(const_cast<float*>(x),
-                                                             n * d * sizeof(float), nullptr);
-  rows.ntotal = static_cast<faiss::idx_t>(n);
-  std::unique_ptr<faiss::DistanceComputer> dis;
-  std::unique_ptr<faiss::LockVector> locks;
-  std::unique_ptr<faiss::VisitedTable> visited;
-  // A cosine index can be searched by inner product; its unit rows are compared by L2 here.
-  const bool similarity = hnsw->is_similarity;
-  hnsw->is_similarity = params.inner_product;
-  const faiss::HNSW::storage_idx_t entry = start.row;
   for (int round = 0; round < kRepairRounds; round++) {
-    if (round > 0) unreached = RowsToRepair(*hnsw, n, entry, is_copy);
-    if (unreached.empty()) break;
-    if (dis == nullptr) {
-      dis.reset(rows.get_distance_computer());
-      locks = std::make_unique<faiss::LockVector>(n);
-      visited = faiss::VisitedTable::create(n, hnsw->use_visited_hashset);
-    }
-    for (int32_t row : unreached) {
-      dis->set_query(x + size_t(row) * d);
-      // An insertion's search can't meet the row it inserts. This row has links already and may
-      // have become reachable through a row repaired before it: marked visited, the search passes
-      // it by instead of linking it to itself.
-      visited->set(size_t(row));
-      // add_links_starting_from expects the row's own lock held; rows are few, so they go one at a
-      // time.
-      locks->lock(size_t(row));
-      try {
-        hnsw->add_links_starting_from(*dis, row, entry, (*dis)(entry), 0, *locks, *visited);
-      } catch (...) {
-        locks->unlock(size_t(row));
-        throw;
-      }
-      locks->unlock(size_t(row));
-    }
-    stats->repaired_rows += unreached.size();
+    if (round > 0) unreached = RowsToRepair(*hnsw, codes.n, start.row, is_copy);
+    if (unreached.empty()) return;
+    const std::vector<int32_t> ways = WaysInto(*hnsw, codes.n, unreached);
+    LinkRows(kernels, codes, ways, unreached, start.row, std::max(hnsw->efConstruction, 1), threads,
+             graph);
+    stats->repaired_rows += ways.size();
   }
-  hnsw->is_similarity = similarity;
   // The last round's repairs are not walked again above.
-  if (!unreached.empty()) stats->unreached_after_repair = UnreachedRows(*hnsw, n, entry).size();
-  if (stats->repaired_rows > 0) RemoveRepeatedLinks(n, params.threads, hnsw);
+  stats->unreached_after_repair = UnreachedRows(*hnsw, codes.n, start.row).size();
 }
 
 bool IsZero(const float* row, size_t d) {
@@ -597,8 +584,7 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
       BuildLevel0(kernels, x, n, d, params, graph, &codes, &is_copy, &start, stats);
   if (level0 != HnswPipnnResult::kBuilt) return level0;
 
-  // A sound batch graph leaves a few rows out of reach, for the repair. A graph that leaves many
-  // is not worth repairing one row at a time.
+  // A sound batch graph leaves a few rows out of reach, for the repair.
   if (start.unreached.size() > n / kMaxUnreachedShare &&
       (start.unreached.size() > n / kMaxUnreachedAloneShare ||
        LinkedRows(*graph, start.unreached) > n / kMaxUnreachedShare)) {
@@ -607,11 +593,11 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
 
   double t0 = Seconds();
   BuildUpperLevels(kernels, codes, params.threads, graph);
-  codes = Rows8();
   stats->upper_levels_s = Seconds() - t0;
 
   t0 = Seconds();
-  RepairUnreached(x, n, d, params, is_copy, std::move(start), graph, stats);
+  RepairUnreached(kernels, codes, params.threads, is_copy, std::move(start), graph, stats);
+  codes = Rows8();
   if (stats->unreached_after_repair > n / kMaxUnreachedShare) {
     return HnswPipnnResult::kTooManyUnreached;
   }

@@ -41,9 +41,8 @@ constexpr int kMaxFanout = 255;
 /// 3.1% of the rows out of reach, recall after the repair was more than 3 points under insertion's
 /// on 24 of the 31 where they were in groups, and on none of the 55 where they were alone.
 constexpr size_t kMaxUnreachedShare = 64;
-/// Rows that are alone only need a link. The repair makes one at a time, each at the cost of an
-/// insertion, on one thread: up to one row in this many, which is half the time of insertion on 16
-/// threads.
+/// Rows that are alone only need a link, which costs as much as inserting them. With more than one
+/// row in this many, linking them has not been tried.
 constexpr size_t kMaxUnreachedAloneShare = 32;
 
 /// The least share of a sample of rows that a search of the finished graph has to find. On 12
@@ -79,7 +78,8 @@ struct HnswPipnnStats {
   /// such a row. The start is the entry point, or a row of the bulk when the entry point sits in a
   /// small group cut off from the rest.
   size_t unreached_rows = 0;
-  /// Row repairs made, over all rounds: a row still out of reach after a round counts again.
+  /// Rows linked by the repair, over all rounds: one of each group that is cut off, and a row still
+  /// out of reach after a round counts again.
   size_t repaired_rows = 0;
   /// Rows the walk still misses after the last round.
   size_t unreached_after_repair = 0;

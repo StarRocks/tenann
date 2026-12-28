@@ -47,5 +47,25 @@ struct InsertParams {
 void InsertLayer(const Int8Kernels& kernels, const Rows8& rows, const std::vector<int32_t>& order,
                  const InsertParams& params, LayerGraph* out);
 
+/// The link lists of a graph over all rows: `degree` slots per row, -1 padded, wherever they lie.
+struct LinkLists {
+  int32_t* links = nullptr;
+  /// Where the list of a row begins, or null if the lists follow one another.
+  const size_t* offsets = nullptr;
+  int degree = 0;
+
+  int32_t* of(size_t row) const {
+    return links + (offsets != nullptr ? offsets[row] : row * size_t(degree));
+  }
+};
+
+/// Links `ids`, rows of a graph that a walk from `entry` does not reach, to rows it does, the way
+/// InsertLayer links a batch: all of them search the graph as it is, in parallel, and their links
+/// are added in a fixed order. They keep the links they have; the new ones go into free slots.
+/// `unreached` are all rows out of reach.
+void LinkRows(const Int8Kernels& kernels, const Rows8& rows, const std::vector<int32_t>& ids,
+              const std::vector<int32_t>& unreached, int32_t entry, int ef, int threads,
+              const LinkLists& graph);
+
 }  // namespace pipnn
 }  // namespace tenann

@@ -103,8 +103,8 @@ struct GraphBuildInfo {
   /// starts at the entry point, or at a row of the bulk when the entry point sits in a small group
   /// of rows cut off from the rest.
   int64_t unreached_rows = 0;
-  /// Row repairs made, over the repair's rounds: a row still out of reach after a round is
-  /// repaired again and counts again.
+  /// Rows the repair linked, over its rounds: one row of each group that is cut off, and a row
+  /// still out of reach after a round is linked again and counts again.
   int64_t repaired_rows = 0;
   /// Rows the walk still misses after the repair.
   int64_t unreached_after_repair = 0;
