@@ -204,12 +204,12 @@ void FaissHnswIndexBuilder::EncodeIntoQuantizedStorage() {
       index_hnsw->train(n, rows->get_xb());
       index_hnsw->storage->add(n, rows->get_xb());
     }
+    TakeQuantizedStorage(n > 0);
   } catch (...) {
     // The index owns the float rows again; the quantized storage stays ours.
     index_hnsw->storage = rows;
     throw;
   }
-  TakeQuantizedStorage(n > 0);
   graph_broken_ = false;
 }
 
@@ -236,21 +236,23 @@ void FaissHnswIndexBuilder::BuildOnQuantizedStorage() {
       }
       index_hnsw->add(n, x);
     }
+    if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
+    if (id_map != nullptr) {
+      id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
+      id_map->ntotal = index_hnsw->ntotal;
+    }
+    TakeQuantizedStorage(n > 0);
   } catch (...) {
+    // As above: until TakeQuantizedStorage() is through, the quantized storage has its owner here.
     index_hnsw->storage = rows;
     throw;
   }
-  if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
-  if (id_map != nullptr) {
-    id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
-    id_map->ntotal = index_hnsw->ntotal;
-  }
   std::vector<idx_t>().swap(staged_ids_);
-  TakeQuantizedStorage(n > 0);
   graph_broken_ = false;
 }
 
 void FaissHnswIndexBuilder::TakeQuantizedStorage(bool trained) {
+  // The one step that can throw: from here on the storage changes hands.
   auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
   HnswBuildStorage* rows = build_storage_;
   index_hnsw->storage = quantized_storage_.release();

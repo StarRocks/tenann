@@ -138,8 +138,11 @@ class LogMessage {
             << level_strings_[level];
   }
   T_NO_INLINE ~LogMessage() {
-    if (level_ >= T_MIN_LOG_LEVEL) {
+    if (level_ < T_MIN_LOG_LEVEL) return;
+    try {
       WriteLogStderr(stream_.str().c_str(), true);
+    } catch (...) {
+      // No memory for the message: drop it. A throw out of a destructor would end the process.
     }
   }
   std::ostringstream& stream() { return stream_; }

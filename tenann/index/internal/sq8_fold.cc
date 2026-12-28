@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -665,7 +666,7 @@ faiss::IndexScalarQuantizer* MakeFoldedSq4(faiss::IndexScalarQuantizer* sq, bool
   // Moved, not copied: the copy below sees empty codes, then takes them.
   decltype(sq->codes) codes;
   std::swap(codes, sq->codes);
-  auto* folded = new FoldedSq4Storage(*sq, has_avx512 && sq->d % 64 == 0);
+  auto folded = std::make_unique<FoldedSq4Storage>(*sq, has_avx512 && sq->d % 64 == 0);
   std::swap(folded->codes, codes);
   folded->LazyNorms();
   static std::atomic<bool> logged{false};
@@ -673,7 +674,7 @@ faiss::IndexScalarQuantizer* MakeFoldedSq4(faiss::IndexScalarQuantizer* sq, bool
     T_LOG(INFO) << "tenann: HNSW over SQ4 codes compared with the query folded into the code ranges ("
                 << (folded->wide ? "AVX-512" : "AVX2") << ")";
   }
-  return folded;
+  return folded.release();
 }
 
 faiss::IndexHNSW* UnwrapHnsw(faiss::Index* index) {
@@ -716,14 +717,14 @@ faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq) {
   // Moved, not copied: the copy below sees empty codes, then takes them.
   decltype(sq->codes) codes;
   std::swap(codes, sq->codes);
-  auto* folded = new FoldedSq8Storage(*sq, has_avx512 && sq->d % 32 == 0);
+  auto folded = std::make_unique<FoldedSq8Storage>(*sq, has_avx512 && sq->d % 32 == 0);
   std::swap(folded->codes, codes);
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true)) {
     T_LOG(INFO) << "tenann: HNSW over SQ8 codes compared with the query folded into the code ranges ("
                 << (folded->wide ? "AVX-512" : "AVX2") << ")";
   }
-  return folded;
+  return folded.release();
 }
 
 void FoldSq8Storage(faiss::Index* index) {
