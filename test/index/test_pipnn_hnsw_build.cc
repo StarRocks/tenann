@@ -854,6 +854,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, ASampleShowsBeforehandThatRowsEndUpOutOfRe
     EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 16, threads}, &graph, &stats),
               HnswPipnnResult::kTooManyUnreached);
     EXPECT_GT(stats.sample_unreached, 0.5);
+    EXPECT_EQ(stats.sampled_rows, n / 16);
     EXPECT_EQ(stats.level0.blocks, 0u) << "the whole build has not started";
     if (threads == 1) sampled = stats.sample_unreached;
     EXPECT_EQ(stats.sample_unreached, sampled) << "the same whatever the thread count";
@@ -872,6 +873,14 @@ TEST_F(PipnnHnswBuildBestKernelsTest, ASampleShowsBeforehandThatRowsEndUpOutOfRe
   HnswPipnnStats stats;
   EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 16, 1}, &graph, &stats), kBuilt);
   EXPECT_LT(stats.sample_unreached, 1.0 / 8);
+
+  // A sample is no larger for more rows than it takes to tell.
+  const size_t many = 1200000;
+  x = ClusteredRows(many, 4, 5, 20, 1e-3f);
+  graph = EmptyGraph(8, 40);
+  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), many, 4, {12, 16, 3}, &graph, &stats),
+            HnswPipnnResult::kTooManyUnreached);
+  EXPECT_EQ(stats.sampled_rows, 65536u);
 }
 
 // Unit rows of very uneven lengths around one shared coordinate: the one code range has to reach

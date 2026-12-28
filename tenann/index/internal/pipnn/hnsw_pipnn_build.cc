@@ -62,6 +62,9 @@ constexpr size_t kOtherWalkStarts = 3;
 /// where it did not.
 constexpr size_t kRowsPerSampled = 16;
 constexpr size_t kMinSampledRows = 6144;
+/// What a sample shows depends on the data, not on how many rows it was drawn from: more than this
+/// many rows cost time and tell no more.
+constexpr size_t kMaxSampledRows = 65536;
 constexpr size_t kMaxUnreachedSampled = 8;
 /// The sample comes on top of the build, so it takes the threads it can use.
 constexpr size_t kSampledRowsPerThread = 512;
@@ -575,10 +578,12 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
     params.inner_product = HasZeroRow(x, n, d, params.threads);
   }
 
-  if (const size_t count = n / kRowsPerSampled; count >= kMinSampledRows) {
+  if (const size_t count = std::min(n / kRowsPerSampled, kMaxSampledRows);
+      count >= kMinSampledRows) {
     const double t0 = Seconds();
     stats->sample_unreached = UnreachedShareOfSample(kernels, x, n, d, count, params, *graph);
     stats->sample_s = Seconds() - t0;
+    stats->sampled_rows = count;
     if (stats->sample_unreached > 1.0 / kMaxUnreachedSampled) {
       return HnswPipnnResult::kTooManyUnreached;
     }

@@ -67,8 +67,9 @@ struct HnswPipnnParams {
 };
 
 struct HnswPipnnStats {
-  /// The share of a sample of rows that is out of reach when only the sample is built, and the
-  /// seconds that took; 0 where there were too few rows to sample.
+  /// The rows of the sample, the share of them that is out of reach when only the sample is built,
+  /// and the seconds that took; 0 where there were too few rows to sample.
+  size_t sampled_rows = 0;
   double sample_unreached = 0;
   double sample_s = 0;
   LayerStats level0;
