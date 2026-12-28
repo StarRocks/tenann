@@ -108,6 +108,7 @@ TEST(LoggingTest, ConcurrentLogErrorThrows) {
 // on.
 TEST(LoggingTest, NoMemoryForTheMessage) {
   const std::string text(1000, 'x');
+  T_LOG(INFO) << text;  // the first message of a process allocates more than the later ones
   AllocFailureInjector::Arm(0);
   T_LOG(INFO) << text;
   const long count = AllocFailureInjector::Disarm();
