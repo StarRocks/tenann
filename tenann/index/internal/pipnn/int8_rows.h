@@ -219,10 +219,11 @@ struct Int8Kernels {
   void (*sketch_row)(const float* x, size_t d, const float* planes, float* out);
 };
 
-/// The kernels of `level` ("avx512vnni", "avx512bw" or "avx2"), or null when this CPU lacks it. The
-/// last two have the same codes and results.
+/// The kernels of `level` ("avx512vnni", "avx512bw" or "avx2", "dotprod" on arm64), or null when
+/// this CPU lacks it. "avx512bw" and "avx2" have the same codes and results.
 const Int8Kernels* KernelsFor(const char* level);
-/// The best kernels this CPU has, or null: without AVX2 and FMA there is no PiPNN build.
+/// The best kernels this CPU has, or null: without AVX2 and FMA, or on arm64 without the byte dot
+/// products of Armv8.2, there is no PiPNN build.
 const Int8Kernels* BestKernels();
 /// Tests: makes BestKernels() return KernelsFor(level), or null for "none"; nullptr restores the
 /// choice by CPU.
@@ -248,7 +249,8 @@ namespace internal {
 const Int8Kernels* Avx512VnniKernels();
 const Int8Kernels* Avx512BwKernels();
 const Int8Kernels* Avx2Kernels();
-// Shared by all levels.
+const Int8Kernels* DotprodKernels();
+// Shared by all x86 levels.
 void SketchRowAvx2(const float* x, size_t d, const float* planes, float* out);
 }  // namespace internal
 

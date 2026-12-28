@@ -42,6 +42,7 @@ set(TENANN_SRC
     index/internal/pipnn/int8_rows_avx2.cc
     index/internal/pipnn/int8_rows_avx512.cc
     index/internal/pipnn/int8_rows_avx512bw.cc
+    index/internal/pipnn/int8_rows_dotprod.cc
     index/internal/pipnn/partition.cc
     index/internal/pipnn/pipnn_graph.cc
     index/internal/index_ivfpq.cc

@@ -508,9 +508,9 @@ TEST_F(FaissHnswPipnnBuilderTest, CpuAndDimensionFallBackAtOpen) {
     Skip skip;
   };
   for (const Case& c :
-       {Case{"no AVX2, inner product", MetricType::kInnerProduct, 24, 6000, "none", Skip::kCpu},
-        Case{"no AVX2", MetricType::kL2Distance, 24, 6000, "none", Skip::kCpu},
-        Case{"no AVX2, cosine", MetricType::kCosineSimilarity, 24, 6000, "none", Skip::kCpu},
+       {Case{"no kernels, inner product", MetricType::kInnerProduct, 24, 6000, "none", Skip::kCpu},
+        Case{"no kernels", MetricType::kL2Distance, 24, 6000, "none", Skip::kCpu},
+        Case{"no kernels, cosine", MetricType::kCosineSimilarity, 24, 6000, "none", Skip::kCpu},
         Case{"too many dimensions", MetricType::kL2Distance, 32769, 40, nullptr, Skip::kStorage}}) {
     SCOPED_TRACE(c.what);
     std::unique_ptr<ForcedKernels> forced;
