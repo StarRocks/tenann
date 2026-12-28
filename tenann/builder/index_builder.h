@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "tenann/builder/graph_build_info.h"
 #include "tenann/builder/memory_accountant.h"
 #include "tenann/common/seq_view.h"
 #include "tenann/index/index_reader.h"
@@ -112,6 +113,10 @@ class IndexBuilder {
   IndexRef index_ref() const;
 
   RuntimeProfile* profile();
+
+  /// How the last Flush() built the graph of the index: by insertion or in one batch, why a
+  /// requested batch build was skipped, and how long the steps took. Meant for the caller's log.
+  virtual GraphBuildInfo graph_build_info() const { return GraphBuildInfo(); }
 
  protected:
   virtual void PrepareProfile() = 0;
