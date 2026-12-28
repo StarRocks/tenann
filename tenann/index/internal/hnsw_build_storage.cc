@@ -252,11 +252,13 @@ void RowExtremes(const float* x, size_t d, float* low, float* high) {
 // left, and the build distances between them collapse; clipped, they only blur the edges of the
 // rows that hold them. The share is one of rows, not of values: one large value in every row is a
 // tiny share of the values of wide rows, and can be all that tells the rows apart. |factor| gives
-// what a row is multiplied by before it is encoded. Returns false if the rows hold no finite value.
+// what a row is multiplied by before it is encoded. Without |clip| it is what all rows need. Returns
+// false if the rows hold no finite value.
 constexpr size_t kClippedRowShare = 256;
 
 template <class Factor>
-bool BatchRange(const float* x, size_t rows, size_t d, Factor factor, float* lo, float* hi) {
+bool BatchRange(const float* x, size_t rows, size_t d, Factor factor, bool clip, float* lo,
+                float* hi) {
   std::vector<float> low(rows), high(rows);
 #pragma omp parallel for
   for (size_t r = 0; r < rows; r++) {
@@ -266,7 +268,7 @@ bool BatchRange(const float* x, size_t rows, size_t d, Factor factor, float* lo,
     high[r] = f == 0 ? 0 : high[r] * f;
   }
   // Half of them at either end, one at least; none of fewer than 5 rows.
-  const size_t out = std::min(rows / (2 * kClippedRowShare) + 1, (rows - 1) / 4);
+  const size_t out = clip ? std::min(rows / (2 * kClippedRowShare) + 1, (rows - 1) / 4) : 0;
   std::nth_element(low.begin(), low.begin() + out, low.end());
   std::nth_element(high.begin(), high.end() - 1 - out, high.end());
   *lo = low[out];
@@ -541,10 +543,11 @@ void HnswBuildStorage::Reserve(size_t rows) {
       int8_ = GrowBlock(int8_, int8_capacity_ * int8_stride_, capacity_ * int8_stride_,
                         accountant_.get());
       int8_capacity_ = capacity_;
-    } catch (const std::exception& e) {
+    } catch (...) {
       // The 8-bit copy only speeds the build up: without room for it the build goes on in float.
-      T_LOG(WARNING) << "HNSW build: no room for the 8-bit copy of the rows (" << e.what()
-                     << "), building with float distances";
+      // Whatever is thrown: a failed T_CHECK's error can't be caught as a std::exception.
+      T_LOG(WARNING) << "HNSW build: no room for the 8-bit copy of the rows, building with float "
+                        "distances";
       DropInt8();
     }
   }
@@ -641,9 +644,13 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
       memcpy(int8_ + r * int8_stride_ + d, &length, sizeof(length));
     }
   }
+  // Directions are not clipped. The distances take each for one of length 1; a clipped one is
+  // shorter, so it would seem close to every row and draw the links of the whole graph. They lie in
+  // [-1, 1], so a few of them can't stretch the range without end.
   const auto factor = [&](size_t r) { return EncodeFactor(from + r); };
-  if (!(normalized_ && !inner_product ? ExactRange(x, (to - from) * d, &mn, &mx)
-                                      : BatchRange(x, to - from, d, factor, &mn, &mx))) {
+  if (!(normalized_ && !inner_product
+            ? ExactRange(x, (to - from) * d, &mn, &mx)
+            : BatchRange(x, to - from, d, factor, /*clip=*/!inner_product, &mn, &mx))) {
     T_LOG(WARNING) << "HNSW build: rows hold no finite value, building with float distances";
     DropInt8();
     return;

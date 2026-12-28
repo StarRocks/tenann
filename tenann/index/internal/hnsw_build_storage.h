@@ -44,8 +44,9 @@ namespace tenann {
 /// (faiss::clone_index) must not outlive it. Read it back from its serialized form instead.
 class HnswBuildStorage : public faiss::IndexFlat {
  public:
-  /// |normalized|: every value lies in [-1, 1], so for L2 the 8-bit range spans the rows' exact
-  /// extremes; other rows take what all but a few outlying rows need.
+  /// |normalized|: every value lies in [-1, 1], as those of the directions coded for inner product
+  /// do, so the 8-bit range spans their exact extremes; other rows take what all but a few outlying
+  /// rows need.
   HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric, MemoryAccountantPtr accountant,
                    bool int8_build, bool normalized);
   ~HnswBuildStorage() override;

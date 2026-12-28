@@ -32,6 +32,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "faiss/IndexFlat.h"
@@ -47,6 +48,7 @@
 #include "faiss/index_io.h"
 #include "faiss/utils/distances.h"
 #include "gtest/gtest.h"
+#include "tenann/common/logging.h"
 #include "tenann/common/seq_view.h"
 #include "tenann/factory/ann_searcher_factory.h"
 #include "tenann/factory/index_factory.h"
@@ -429,6 +431,10 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductsKeepTheLengths) {
           ASSERT_NEAR(four[t], exact, 0.03f * length(q) * length(y)) << "row " << i + t;
           ASSERT_EQ((*dis)(i + t), four[t]) << "row " << i + t;
           ASSERT_EQ(dis->symmetric_dis(3, i + t), four[t]) << "row " << i + t;
+          const float* z = &data[(n - 1 - i - t) * dim];  // neither row is the query
+          ASSERT_NEAR(dis->symmetric_dis(i + t, n - 1 - i - t), faiss::fvec_inner_product(y, z, dim),
+                      0.03f * length(y) * length(z))
+              << "row " << i + t;
         }
       }
       EXPECT_EQ((*dis)(7), 0.0f) << "the zero row";
@@ -499,6 +505,95 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductBuildTakesRowsOfAnyLength) {
   }
   EXPECT_GE(recall[1], recall[0] - 0.03f) << "float " << recall[0] << " int8 " << recall[1];
   printf("uneven lengths: recall@10 float build %.4f, int8 build %.4f\n", recall[0], recall[1]);
+}
+
+// A later batch that points elsewhere widens the range of the directions: the rows already coded are
+// coded again, by the lengths kept with them, and the products over both batches stay right.
+TEST_F(HnswBuildStorageTest, Int8InnerProductRangeWidensForLaterBatches) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 32;
+  const size_t n = 3000;
+  std::mt19937 rng(35);
+  std::normal_distribution<float> normal;
+  std::uniform_real_distribution<float> exponent(-1, 1);
+  std::vector<float> data(2 * n * dim);
+  for (size_t i = 0; i < 2 * n; i++) {
+    float* x = &data[i * dim];
+    // The first rows point close to (1, 1, ...), the later ones anywhere.
+    for (uint32_t j = 0; j < dim; j++) x[j] = i < n ? 1 + 0.2f * normal(rng) : normal(rng);
+    const float length = std::pow(10.0f, exponent(rng));
+    const float norm = std::sqrt(faiss::fvec_norm_L2sqr(x, dim));
+    for (uint32_t j = 0; j < dim; j++) x[j] *= length / norm;
+  }
+  HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true,
+                           /*normalized=*/false);
+  const auto length = [&](size_t i) {
+    return std::sqrt(faiss::fvec_norm_L2sqr(&data[i * dim], dim));
+  };
+  for (size_t batch = 0; batch < 2; batch++) {
+    SCOPED_TRACE(batch);
+    storage.add(n, &data[batch * n * dim]);
+    std::unique_ptr<faiss::DistanceComputer> dis(storage.get_distance_computer());
+    ASSERT_TRUE(storage.int8_used());
+    const size_t rows = (batch + 1) * n;
+    for (size_t q : {size_t{0}, rows - 1}) {
+      dis->set_query(storage.get_xb() + q * dim);
+      for (size_t i = 0; i < rows; i++) {
+        const float exact = faiss::fvec_inner_product(&data[q * dim], &data[i * dim], dim);
+        ASSERT_NEAR((*dis)(i), exact, 0.03f * length(q) * length(i)) << "rows " << q << ", " << i;
+      }
+    }
+  }
+}
+
+// A few rows whose direction is all but one coordinate must fit the range too: clipped, they would
+// seem close to every row, and the graph would link to little else. Rows at random have no neighbors
+// closer than that, so they show it most.
+TEST_F(HnswBuildStorageTest, Int8InnerProductBuildKeepsSpikyRowsApart) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  const uint32_t dim = 128;
+  const size_t n = 9000, k = 10;
+  std::mt19937 rng(36);
+  std::normal_distribution<float> normal;
+  std::vector<float> data(n * dim), queries(200 * dim);
+  for (float& v : data) v = normal(rng);
+  for (float& v : queries) v = normal(rng);
+  for (size_t i = 500; i < n; i += 1000) {  // 3 of the 3000 rows of a batch
+    float* x = &data[i * dim];
+    const float norm = std::sqrt(faiss::fvec_norm_L2sqr(x, dim));
+    for (uint32_t j = 0; j < dim; j++) x[j] *= 0.05f;
+    x[i / 1000] = norm;
+  }
+  for (MetricType metric : {MetricType::kInnerProduct, MetricType::kCosineSimilarity}) {
+    SCOPED_TRACE(static_cast<int>(metric));
+    const bool cosine = metric == MetricType::kCosineSimilarity;
+    auto truth = ExactTopK(data, queries, dim, k, cosine, nullptr, /*inner_product=*/true);
+    float recall[2];
+    size_t links[2] = {0, 0};  // to the spiky rows
+    for (int int8 = 0; int8 < 2; int8++) {
+      auto meta = MakeMeta(dim, metric, int8 == 1);
+      meta.index_writer_options()["cosine_backend"] = "inner_product";
+      auto path = TempPath("spiky");
+      EXPECT_EQ(Build(meta, data, dim, 3000, path), int8 == 1);
+      recall[int8] = Recall(meta, path, queries, dim, k, truth, /*ef_search=*/100);
+      std::unique_ptr<faiss::Index> index(faiss::read_index(path.c_str()));
+      auto [id_map, transform, hnsw] = faiss_util::UnpackHnswMutable(index.get());
+      for (size_t i = 0; i < n; i++) {
+        size_t begin, end;
+        hnsw->hnsw.neighbor_range(i, 0, &begin, &end);
+        for (size_t j = begin; j < end; j++) links[int8] += hnsw->hnsw.neighbors[j] % 1000 == 500;
+      }
+      std::remove(path.c_str());
+    }
+    EXPECT_GE(recall[1], recall[0] - 0.03f) << "float " << recall[0] << " int8 " << recall[1];
+    EXPECT_LE(links[1], 2 * links[0] + 100) << "links to 9 rows, float build " << links[0];
+    printf("spiky rows: recall@10 float build %.4f, int8 build %.4f, links to them %zu / %zu\n",
+           recall[0], recall[1], links[0], links[1]);
+  }
 }
 
 // A couple of corrupt rows far outside the rest must not set the 8-bit range: stretched over them,
@@ -674,12 +769,16 @@ TEST_F(HnswBuildStorageTest, Int8BuildGoesOnInFloatWithoutRoomForItsCopy) {
     GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
   }
   struct FailingAccountant : CountingAccountant {
-    explicit FailingAccountant(int nth) : fail_at(nth) {}
+    FailingAccountant(int nth, bool check) : fail_at(nth), by_check(check) {}
     void Charge(int64_t bytes) override {
-      if (++charges == fail_at) throw std::runtime_error("no memory");
+      if (++charges == fail_at) {
+        T_CHECK(!by_check) << "no memory";  // as when the memory itself is refused
+        throw std::runtime_error("no memory");
+      }
       CountingAccountant::Charge(bytes);
     }
     int fail_at, charges = 0;
+    bool by_check;
   };
   const uint32_t dim = 16;
   const size_t n = 9000, k = 10;
@@ -694,11 +793,12 @@ TEST_F(HnswBuildStorageTest, Int8BuildGoesOnInFloatWithoutRoomForItsCopy) {
     const float recall = Recall(plain, plain_path, queries, dim, k, truth);
     std::remove(plain_path.c_str());
     // Charges alternate: the rows, then their 8-bit copy.
-    for (int nth : {2, 4}) {
-      SCOPED_TRACE(std::to_string(static_cast<int>(metric)) + " charge " + std::to_string(nth));
+    for (auto [nth, check] : {std::pair(2, false), std::pair(4, false), std::pair(4, true)}) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(metric)) + " charge " + std::to_string(nth) +
+                   (check ? " fails a check" : " throws"));
       const auto meta = MakeMeta(dim, metric, /*int8_build=*/true);
       const auto path = TempPath("no_room");
-      const auto accountant = std::make_shared<FailingAccountant>(nth);
+      const auto accountant = std::make_shared<FailingAccountant>(nth, check);
       EXPECT_EQ(Build(meta, data, dim, 3000, path, nullptr, accountant), nth > 2);
       EXPECT_GE(accountant->charges, nth);
       EXPECT_EQ(accountant->current.load(), 0);
