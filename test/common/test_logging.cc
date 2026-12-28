@@ -18,12 +18,14 @@
  */
 
 #include <atomic>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "tenann/common/logging.h"
+#include "test/alloc_failure_injector.h"
 
 namespace tenann {
 
@@ -100,6 +102,25 @@ TEST(LoggingTest, ConcurrentLogErrorThrows) {
   }
 
   EXPECT_EQ(caught.load(std::memory_order_relaxed), kNumThreads * kIterations);
+}
+
+// A message there is no memory for is dropped, or its caller gets the exception; the process goes
+// on.
+TEST(LoggingTest, NoMemoryForTheMessage) {
+  const std::string text(1000, 'x');
+  AllocFailureInjector::Arm(0);
+  T_LOG(INFO) << text;
+  const long count = AllocFailureInjector::Disarm();
+  ASSERT_GT(count, 0);
+  for (long k = 1; k <= count; ++k) {
+    AllocFailureInjector::Arm(k);
+    try {
+      T_LOG(INFO) << text;
+    } catch (const std::bad_alloc&) {
+    }
+    AllocFailureInjector::Disarm();
+    EXPECT_TRUE(AllocFailureInjector::fired());
+  }
 }
 
 }  // namespace tenann
