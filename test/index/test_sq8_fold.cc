@@ -298,7 +298,7 @@ TEST(Sq8FoldTest, FoldsThroughAnIdMap) {
 }
 
 // Only QT_8bit and QT_4bit codes under inner product or L2, in a width the kernels step through, with finite
-// ranges and (for SQ4, which has only the int16 kernels) dimension weights alike, are folded.
+// ranges, neither huge nor tiny, and (for SQ4, which has only the int16 kernels) dimension weights alike, are folded.
 TEST(Sq8FoldTest, LeavesOtherIndexesAlone) {
   const auto rows = RandomRows(kRows, 40, 5);
   const auto rows32 = RandomRows(kRows, 32, 5);
@@ -312,12 +312,43 @@ TEST(Sq8FoldTest, LeavesOtherIndexesAlone) {
   auto huge = RandomRows(kRows, 32, 5);
   for (auto& v : huge) v *= 1e30F;
   untouched.push_back(BuildSq8(32, faiss::METRIC_INNER_PRODUCT, faiss::ScalarQuantizer::QT_8bit, huge));
+  // Every range tiny: folded, the int16 scale would be 0.
+  auto tiny = RandomRows(kRows, 32, 5, 2);
+  for (auto& v : tiny) v *= 1e-20F;
+  for (auto qtype : {faiss::ScalarQuantizer::QT_8bit, faiss::ScalarQuantizer::QT_4bit}) {
+    for (auto metric : {faiss::METRIC_INNER_PRODUCT, faiss::METRIC_L2}) {
+      untouched.push_back(BuildSq8(32, metric, qtype, tiny));
+    }
+  }
   for (auto& index : untouched) {
     const faiss::Index* before = index->storage;
     FoldSq8Storage(index.get());
     EXPECT_EQ(before, index->storage);
   }
   FoldSq8Storage(nullptr);
+}
+
+// Rows around 1e-12, the smallest ranges that are folded: the same neighbours as from faiss.
+TEST(Sq8FoldTest, FoldedSmallValuesMatchStock) {
+  if (!CpuHasAvx2()) GTEST_SKIP() << "the fold needs AVX2 and FMA";
+  const int d = 64;
+  auto rows = RandomRows(kRows, d, 7, 2), queries = RandomRows(kQueries, d, 11, 2);
+  for (auto& v : rows) v *= 1e-12F;
+  for (auto& v : queries) v *= 1e-12F;
+  for (auto qtype : {faiss::ScalarQuantizer::QT_8bit, faiss::ScalarQuantizer::QT_4bit}) {
+    for (auto metric : {faiss::METRIC_INNER_PRODUCT, faiss::METRIC_L2}) {
+      auto index = BuildSq8(d, metric, qtype, rows);
+      std::vector<faiss::idx_t> stock_ids, folded_ids;
+      Search(*index, queries, &stock_ids);
+      const faiss::Index* before = index->storage;
+      FoldSq8Storage(index.get());
+      ASSERT_NE(before, index->storage) << "qtype=" << qtype << " metric=" << metric;
+      Search(*index, queries, &folded_ids);
+      int same = 0;
+      for (size_t i = 0; i < stock_ids.size(); i++) same += stock_ids[i] == folded_ids[i];
+      EXPECT_GE(same, static_cast<int>(stock_ids.size() * 0.98)) << "qtype=" << qtype << " metric=" << metric;
+    }
+  }
 }
 
 // A folded index is written as the plain SQ8 index it replaced: a reader without the fold reads it as before.

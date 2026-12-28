@@ -268,13 +268,15 @@ bool WeightsAlike(const std::vector<float>& s) {
   return wmed > 0 && wmax <= 16.0f * wmed;
 }
 
-// Ranges far beyond any embedding (1e30 rows) would overflow the folded multipliers and their int16 scale; faiss
-// keeps those.
-bool RangesFinite(const faiss::IndexScalarQuantizer& sq) {
-  for (float v : sq.sq.trained) {
+// Ranges far from any embedding would overflow the folded multipliers and their int16 scale (1e30 rows), or, with
+// every range tiny (1e-20 rows), take them below the smallest normal float: the scale becomes 0, and the multipliers
+// divided by it anything. faiss keeps those.
+bool RangesFoldable(const faiss::IndexScalarQuantizer& sq) {
+  const std::vector<float>& trained = sq.sq.trained;  // vmin of every dimension, then vdiff
+  for (float v : trained) {
     if (!std::isfinite(v) || std::fabs(v) > 1e12f) return false;
   }
-  return true;
+  return *std::max_element(trained.begin() + trained.size() / 2, trained.end()) >= 1e-12f;
 }
 
 struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
@@ -654,7 +656,7 @@ struct FoldedSq4Storage final : faiss::IndexScalarQuantizer {
 // SQ4 runs only the int16 kernels, so it folds only where the dimension weights are alike.
 faiss::IndexScalarQuantizer* MakeFoldedSq4(faiss::IndexScalarQuantizer* sq, bool has_avx512) {
   if ((sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
-      sq->d % 32 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFinite(*sq)) {
+      sq->d % 32 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFoldable(*sq)) {
     return nullptr;
   }
   std::vector<float> s(sq->d);
@@ -708,7 +710,7 @@ faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq) {
   if (sq->sq.qtype == faiss::ScalarQuantizer::QT_4bit) return MakeFoldedSq4(sq, has_avx512);
   if (sq->sq.qtype != faiss::ScalarQuantizer::QT_8bit ||
       (sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
-      sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFinite(*sq)) {
+      sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFoldable(*sq)) {
     return nullptr;
   }
   // Moved, not copied: the copy below sees empty codes, then takes them.
