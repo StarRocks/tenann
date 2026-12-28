@@ -632,17 +632,24 @@ TEST_P(PipnnHnswBuildTest, RepairReachesRowsThePoolsLeftOut) {
 }
 
 // The same for rows compared by inner product: unit rows here, so that an island is what is closest
-// to its rows. The repair searches and links by inner product, and leaves the graph set up for it.
-TEST_F(PipnnHnswBuildBestKernelsTest, RepairLinksInnerProductRows) {
-  const size_t n = 8000, d = 24, island = 30;
+// to its rows. The other rows all lean to one side, which leaves the islands far from them. The
+// repair searches and links by inner product, and leaves the graph set up for it.
+TEST_P(PipnnHnswBuildTest, RepairLinksInnerProductRows) {
+  const size_t n = 8000, d = 24, island = 8, islands = 10;
   const int M = 8;
   std::vector<float> x = ClusteredRows(n, d, 5);
+  for (auto& v : x) v += 1;
   std::mt19937 rng(55);
   std::normal_distribution<float> g(0.0f, 1.0f);
-  std::vector<float> center(d);
-  for (auto& c : center) c = g(rng);
-  for (size_t i = 0; i < island; i++) {
-    for (size_t j = 0; j < d; j++) x[(1000 + i * 7) * d + j] = center[j] + 1e-3f * g(rng);
+  std::vector<int> island_of(n, -1);
+  for (size_t k = 0; k < islands; k++) {
+    std::vector<float> center(d);
+    for (auto& c : center) c = g(rng);
+    for (size_t i = 0; i < island; i++) {
+      const size_t row = 500 + k * 700 + i * 7;
+      island_of[row] = int(k);
+      for (size_t j = 0; j < d; j++) x[row * d + j] = center[j] + 1e-3f * g(rng);
+    }
   }
   faiss::fvec_renorm_L2(d, n, x.data());
   faiss::HNSW graph = EmptyGraph(M, 40);
@@ -655,27 +662,26 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairLinksInnerProductRows) {
   EXPECT_GT(stats.unreached_rows, 0u);
   EXPECT_GT(stats.repaired_rows, 0u);
   EXPECT_EQ(CountUnreached(graph, n), 0u);
-  // The rows that lead to the island are among its nearest outside: linked by the largest products.
+  // The rows that lead to an island are among its nearest outside: linked by the largest products.
   faiss::IndexFlatIP flat(d);
   flat.add(n, x.data());
+  std::vector<std::vector<faiss::idx_t>> nearest(islands, std::vector<faiss::idx_t>(200));
   std::vector<float> products(200);
-  std::vector<faiss::idx_t> nearest(200);
-  flat.search(1, &x[1000 * d], 200, products.data(), nearest.data());
-  auto in_island = [&](int64_t v) {
-    return v >= 1000 && v < int64_t(1000 + island * 7) && (v - 1000) % 7 == 0;
-  };
+  for (size_t k = 0; k < islands; k++) {
+    flat.search(1, &x[(500 + k * 700) * d], 200, products.data(), nearest[k].data());
+  }
   size_t near = 0, far = 0;
   for (size_t i = 0; i < n; i++) {
-    if (in_island(int64_t(i))) continue;
     size_t begin, end;
     graph.neighbor_range(i, 0, &begin, &end);
     for (size_t j = begin; j < end && graph.neighbors[j] >= 0; j++) {
-      if (!in_island(graph.neighbors[j])) continue;
-      (std::count(nearest.begin(), nearest.end(), faiss::idx_t(i)) > 0 ? near : far)++;
+      const int k = island_of[graph.neighbors[j]];
+      if (k < 0 || island_of[i] == k) continue;
+      (std::count(nearest[k].begin(), nearest[k].end(), faiss::idx_t(i)) > 0 ? near : far)++;
     }
   }
   EXPECT_GT(near, 0u);
-  EXPECT_LE(far, near) << near << " links into the island from the rows nearest to it";
+  EXPECT_LE(far, near) << near << " links into the islands from the rows nearest to them";
 }
 
 // The entry point, the first row of the top level, inside such an island: its walk covers the

@@ -227,33 +227,38 @@ TEST_P(PipnnInt8RowsTest, EncodeKeepsFarRowsFarAndRejectsNonFiniteRows) {
 }
 
 // By inner product the distance of two rows is -2 * scale^2 times their product, but for a
-// constant, though the codes are of the rows less their center: off by no more than rounding the
-// codes makes it. The rows have an offset in common, which the products are mostly made of.
+// constant, though the codes are of the rows less their center. It is off by what rounding costs
+// the L2 distance of the two, which is little for close rows, however far they are from the center:
+// half of the rows here are next to the row before them.
 TEST_P(PipnnInt8RowsTest, InnerProductDistancesFollowTheProductsOfTheRows) {
   for (size_t d : {1, 3, 64, 100, 960}) {
     for (float offset : {0.f, 2.f}) {
       const size_t n = 700;
-      std::normal_distribution<float> g(offset, 1.f);
+      std::normal_distribution<float> g(offset, 1.f), near(0.f, 0.01f);
       std::vector<float> x(n * d);
       for (auto& v : x) v = std::min(std::max(g(rng_), offset - 2), offset + 2);
+      for (size_t i = 1; i < n; i += 2) {
+        for (size_t j = 0; j < d; j++) x[i * d + j] = x[(i - 1) * d + j] + near(rng_);
+      }
       const Rows8 r = EncodeForInnerProduct(x, d);
       EXPECT_NE(r.pair_terms(), r.norm.get());
       const double scale2 = double(r.scale) * r.scale;
       double constant = 0;
       for (size_t j = 0; j < d; j++) constant += std::pow(double(r.center[j]) + r.mid, 2);
-      for (int a = 0; a < int(n); a += 23) {
-        for (int b = 0; b < int(n); b += 17) {
-          double dot = 0, codes = 0;
-          for (size_t j = 0; j < d; j++) {
-            dot += double(x[a * d + j]) * x[b * d + j];
-            codes += std::abs(r.row(a)[j]) + std::abs(r.row(b)[j]);
-          }
-          // Each code is off by half a step at most, and each term by half.
-          const double bound = codes + 0.5 * d + 1 + 1e-3 * scale2 * std::abs(dot);
-          ASSERT_NEAR(double(PairDistance(r, a, b)), 2 * scale2 * (constant - dot), bound)
-              << "d=" << d << " offset " << offset << " rows " << a << ", " << b;
+      const auto check = [&](int a, int b) {
+        double dot = 0, bound = 0;
+        for (size_t j = 0; j < d; j++) {
+          dot += double(x[a * d + j]) * x[b * d + j];
+          // The difference of two codes is off by one step at most.
+          bound += 2 * std::abs(r.row(a)[j] - r.row(b)[j]) + 1;
         }
+        ASSERT_NEAR(double(PairDistance(r, a, b)), 2 * scale2 * (constant - dot), bound + 1)
+            << "d=" << d << " offset " << offset << " rows " << a << ", " << b;
+      };
+      for (int a = 0; a < int(n); a += 23) {
+        for (int b = 0; b < int(n); b += 17) check(a, b);
       }
+      for (int a = 0; a < int(n); a += 2) check(a, a + 1);
     }
   }
 }
