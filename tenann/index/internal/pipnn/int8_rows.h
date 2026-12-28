@@ -42,9 +42,10 @@ namespace pipnn {
 ///
 /// The distance of rows a and b is pair_term(a) + pair_term(b) - 2 * dot(codes of a, codes of b).
 /// With the sums of squared codes as terms that is squared L2. By inner product the smaller
-/// distance is the larger product: -2 * scale^2 * dot(a, b), where the parts of the product that
-/// the center adds are one term per row and a constant for all pairs, which is left out. Such a
-/// distance can be negative, and a row need not be the nearest to itself.
+/// distance is the larger product: -2 * scale^2 * dot(a, b), taken as squared L2 less what each row
+/// adds to it, a term per row, and less a constant for all pairs, which is left out. So it is as
+/// exact for close rows as L2 is. Such a distance can be negative, and a row need not be the
+/// nearest to itself.
 struct Rows8 {
   size_t n = 0, d = 0;
   size_t stride = 0;  // bytes per row: d padded with zeros to what the kernels read at once
