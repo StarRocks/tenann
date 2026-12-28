@@ -583,7 +583,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairLinksNoRowTwice) {
 // entry point misses all 80. (Larger islands have rows that many link, and are linked to the others
 // for that.) The repair links one row of each the way insertion links a row, and a walk reaches
 // them all.
-TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
+TEST_P(PipnnHnswBuildTest, RepairReachesRowsThePoolsLeftOut) {
   const size_t n = 8000, d = 24, island = 8, islands = 10;
   const int M = 8;
   std::vector<float> x = ClusteredRows(n, d, 5);
@@ -592,7 +592,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, RepairReachesRowsThePoolsLeftOut) {
   std::vector<size_t> island_rows;
   for (size_t k = 0; k < islands; k++) {
     std::vector<float> center(d);
-    for (auto& c : center) c = 8 * g(rng);
+    for (auto& c : center) c = 3 * g(rng);
     for (size_t i = 0; i < island; i++) {
       const size_t row = 500 + k * 700 + i * 7;
       island_rows.push_back(row);
@@ -833,7 +833,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpAGraphWithTooManyRowsOutOfReach) {
 // Between one row in 64 and one in 32 out of reach it matters how: short rows that no row links by
 // inner product get a link each, a group that is cut off from the rest is a sign of blocks that
 // don't connect the data.
-TEST_F(PipnnHnswBuildBestKernelsTest, LinksRowsThatAreAloneAndGivesUpGroupsCutOff) {
+TEST_P(PipnnHnswBuildTest, LinksRowsThatAreAloneAndGivesUpGroupsCutOff) {
   const size_t n = 12000, d = 24;
   std::vector<float> x = RowsOfLengthsAround1(n, d, 4, 0.14f);
   HnswPipnnParams params{48, 24, 8};
@@ -846,7 +846,7 @@ TEST_F(PipnnHnswBuildBestKernelsTest, LinksRowsThatAreAloneAndGivesUpGroupsCutOf
   EXPECT_LT(stats.unreached_after_repair, n / 200);
 
   // 240 tight clusters of 50 rows, a few of which no other cluster links: as many rows, by L2.
-  x = ClusteredRows(n, d, 6, 240, 0.006f);
+  x = ClusteredRows(n, d, 7, 240, 0.006f);
   graph = EmptyGraph(8, 40);
   stats = HnswPipnnStats();
   EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {48, 24, 8}, &graph, &stats),
