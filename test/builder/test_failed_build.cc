@@ -142,13 +142,9 @@ TEST_F(FailedBuildTest, NoMemoryEndsInAnException) {
       SCOPED_TRACE(::testing::Message() << "quantizer " << static_cast<int>(quantizer) << " metric "
                                         << static_cast<int>(metric));
       const IndexMeta meta = HnswMeta(quantizer, metric);
-      const long total = Build(meta, rows, 0);
-      // All over the build, and one by one at both ends: training and encoding are there.
-      std::vector<long> fail_at;
-      for (long i = 1; i <= 30; i++) fail_at.push_back(total * i / 30);
-      for (long i = 0; i < 30; i++) fail_at.insert(fail_at.end(), {1 + i * 3, total - i * 3});
-      int thrown = 0;
-      for (long k : fail_at) {
+      int thrown = 0, tried = 0;
+      auto build_failing_at = [&](long k) {
+        tried++;
         try {
           Build(meta, rows, k);
         } catch (const Error&) {
@@ -156,8 +152,20 @@ TEST_F(FailedBuildTest, NoMemoryEndsInAnException) {
         } catch (const std::exception&) {
           thrown++;
         }
+      };
+      // All over the build.
+      const long total = Build(meta, rows, 0);
+      for (long i = 1; i <= 30; i++) build_failing_at(total * i / 30);
+      // Both ends one by one: SQ training is at the start, and at the end the storages change
+      // hands. On one thread, where every build makes the same allocations.
+      omp_set_num_threads(1);
+      const long serial_total = Build(meta, rows, 0);
+      for (long i = 0; i < 30; i++) {
+        build_failing_at(1 + i * 3);
+        build_failing_at(serial_total - i);
       }
-      EXPECT_GT(thrown, static_cast<int>(fail_at.size()) / 2);
+      omp_set_num_threads(4);
+      EXPECT_GT(thrown, tried * 3 / 4);
       Build(meta, rows, 0);
       EXPECT_GT(FoundShare(meta, rows), 0.6);
     }
