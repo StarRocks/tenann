@@ -156,7 +156,8 @@ struct FaissHnswSearchParams {
 
 struct IndexWriterOptions {
   DEFINE_OPTIONAL_PARAM(bool, write_index_cache, false);
-  // HNSW Flat: build-time distances on an 8-bit copy of the rows; the stored vectors stay float.
+  // HNSW Flat and PQ: build-time distances (L2 or inner product) on an 8-bit copy of the rows; the
+  // stored vectors stay float.
   DEFINE_OPTIONAL_PARAM(bool, hnsw_int8_build, true);
   // HNSW: build the graph over all rows in one batch (PiPNN) instead of row by row. Requested by
   // giving both pipnn_fanout and pipnn_candidates above 0; see FaissHnswIndexBuilder for when it

@@ -24,6 +24,7 @@ set(TENANN_TEST_SRC
     builder/test_faiss_hnsw_pipnn_builder.cc
     builder/test_faiss_hnsw_quantized_builder.cc
     builder/test_hnsw_build_storage.cc
+    builder/test_failed_build.cc
     builder/test_faiss_ivf_pq_index_builder.cc
     builder/test_faiss_ivf_sq_index_builder.cc
     index/test_index.cc
@@ -56,6 +57,10 @@ set(TENANN_TEST_SRC
     util/test_bruteforce_search.cc
     util/test_distance_util.cc
 )
+
+# Nor does the coverage report show the tests themselves.
+set_source_files_properties(${TENANN_TEST_SRC} PROPERTIES
+  COMPILE_OPTIONS "-fno-profile-arcs;-fno-test-coverage")
 
 add_executable(tenann_test ${TENANN_TEST_SRC})
 

@@ -224,107 +224,156 @@ inline uint8_t EncodeValue(float v, float lo, float scale) {
   return static_cast<uint8_t>(std::nearbyint(c));
 }
 
-// The 8-bit range of a batch: its values' 0.1% and 99.9% quantiles, the usual percentile
-// calibration, not their extremes. A few outlying values would otherwise stretch the range until
-// every other value has only a few codes left, and the build distances between them collapse;
-// clipped, they only blur the edges of the rows that hold them. Estimated from a fixed-size sample,
-// so the cost does not grow with the batch. Returns false if the values hold no finite one.
-constexpr size_t kRangeSamples = 1 << 16;
-constexpr double kRangeTail = 1e-3;
-
-bool BatchRange(const float* x, size_t count, float* lo, float* hi) {
-  std::vector<float> s;
-  if (count <= kRangeSamples) {
-    s.assign(x, x + count);
-  } else {
-    std::mt19937_64 rng(count);  // fixed per batch size: the same rows encode the same way
-    std::uniform_int_distribution<size_t> pick(0, count - 1);
-    s.resize(kRangeSamples);
-    for (auto& v : s) v = x[pick(rng)];
-  }
-  s.erase(std::remove_if(s.begin(), s.end(), [](float v) { return !std::isfinite(v); }), s.end());
-  if (s.empty()) return false;
-  const size_t k = static_cast<size_t>(kRangeTail * s.size());
-  std::nth_element(s.begin(), s.begin() + k, s.end());
-  *lo = s[k];
-  std::nth_element(s.begin(), s.end() - 1 - k, s.end());
-  *hi = s[s.size() - 1 - k];
-  return true;
-}
-
-// Normalized rows: every value is in [-1, 1], so their exact extremes bound the range at no more
-// than [-1, 1] and leave no tail to clip. A fixed [-1, 1] range is too coarse: a row's values sit
-// near 1/sqrt(d), on a few dozen of the 256 levels.
-bool ExactRange(const float* x, size_t count, float* lo, float* hi) {
-  float mn = std::numeric_limits<float>::infinity(), mx = -std::numeric_limits<float>::infinity();
-#pragma omp parallel for reduction(min : mn) reduction(max : mx)
-  for (size_t i = 0; i < count; i++) {
-    const float v = x[i];
-    if (std::isfinite(v)) {
-      mn = std::min(mn, v);
-      mx = std::max(mx, v);
+// The least and the largest value of a row, NaN aside. In lanes: a minimum over floats does not
+// vectorize by itself.
+void RowExtremes(const float* x, size_t d, float* low, float* high) {
+  constexpr size_t kLanes = 8;
+  float lo[kLanes], hi[kLanes];
+  std::fill(lo, lo + kLanes, std::numeric_limits<float>::infinity());
+  std::fill(hi, hi + kLanes, -std::numeric_limits<float>::infinity());
+  size_t i = 0;
+  for (; i + kLanes <= d; i += kLanes) {
+    for (size_t t = 0; t < kLanes; t++) {
+      const float v = x[i + t];
+      lo[t] = v < lo[t] ? v : lo[t];
+      hi[t] = v > hi[t] ? v : hi[t];
     }
   }
-  if (!(mn <= mx)) return false;
-  *lo = mn;
-  *hi = mx;
-  return true;
+  for (; i < d; i++) {
+    lo[0] = x[i] < lo[0] ? x[i] : lo[0];
+    hi[0] = x[i] > hi[0] ? x[i] : hi[0];
+  }
+  *low = *std::min_element(lo, lo + kLanes);
+  *high = *std::max_element(hi, hi + kLanes);
 }
 
-// Squared L2 over 8-bit codes, scaled back to the units of the float rows.
-class Int8L2DistanceComputer : public faiss::DistanceComputer {
+// The 8-bit range of a batch: the least and the largest value of its rows, each row multiplied by
+// what |factor| gives for it. No row is clipped, however far out: a clipped row seems close to rows
+// it is far from, and draws the links of the whole graph. Where a few rows stretch the range until
+// the others have only a few codes left, CodesTooCoarse() ends the 8-bit build. Returns false if
+// the rows hold no finite value.
+template <class Factor>
+bool BatchRange(const float* x, size_t rows, size_t d, Factor factor, float* lo, float* hi) {
+  float mn = std::numeric_limits<float>::infinity(), mx = -std::numeric_limits<float>::infinity();
+#pragma omp parallel for reduction(min : mn) reduction(max : mx)
+  for (size_t r = 0; r < rows; r++) {
+    float low, high;
+    RowExtremes(x + r * d, d, &low, &high);
+    const float f = factor(r);
+    mn = std::min(mn, f == 0 ? 0 : low * f);
+    mx = std::max(mx, f == 0 ? 0 : high * f);
+  }
+  *lo = mn;
+  *hi = mx;
+  return mn <= mx;
+}
+
+// The length of a row, summed in double: the squares of large or small values leave a float's
+// range.
+float RowLength(const float* x, size_t d) {
+  double sum = 0;
+#pragma omp simd reduction(+ : sum)
+  for (size_t i = 0; i < d; i++) sum += static_cast<double>(x[i]) * x[i];
+  return static_cast<float>(std::sqrt(sum));
+}
+
+// What a row is multiplied by to give its direction, a row of length 1; 0 for a row that has none:
+// a zero row, or one whose length or its inverse is no finite float.
+float DirectionFactor(float length) {
+  const float factor = 1 / length;
+  return std::isfinite(factor) ? factor : 0;
+}
+
+// Build distances from the 8-bit codes, in the units of the float rows.
+//
+// L2: the codes are of the rows, and give their squared distance.
+//
+// Inner product: the product of the rows as they are, lengths included, taken apart as
+// x.y = |x| |y| (1 - |x' - y'|^2 / 2), where x' = x / |x| is a row's direction. The codes are of
+// the directions, and the length follows them as a float. Codes of the rows themselves would share
+// one range, and leave the short rows a few codes each where some rows are much longer.
+template <bool kInnerProduct>
+class Int8DistanceComputer : public faiss::DistanceComputer {
  public:
-  Int8L2DistanceComputer(const uint8_t* codes, const float* xb, size_t n, size_t d, float lo,
-                         float scale)
+  Int8DistanceComputer(const uint8_t* codes, size_t stride, const float* xb, size_t n, size_t d,
+                       float lo, float scale)
       : codes_(codes),
+        stride_(stride),
         xb_(xb),
         n_(n),
         d_(d),
         lo_(lo),
         scale_(scale),
-        inv_(1.0f / (scale * scale)),
-        k_(GetKernels()) {}
+        unit_((kInnerProduct ? 0.5f : 1.0f) / (scale * scale)),
+        k_(GetKernels()) {
+    // The build only compares distances of one scale, so where the square of a very small or very
+    // large step is no normal float the integer distances serve as they are. Directions have no
+    // such steps.
+    if (!kInnerProduct && !std::isnormal(unit_)) unit_ = 1.0f;
+  }
 
   void set_query(const float* x) override {
     // The build queries with rows of the storage itself; use their codes as they are.
     if (x >= xb_ && x < xb_ + n_ * d_ && static_cast<size_t>(x - xb_) % d_ == 0) {
-      q_ = codes_ + (x - xb_);
+      q_ = codes_ + static_cast<size_t>(x - xb_) / d_ * stride_;
+      if (kInnerProduct) q_length_ = Length(q_);
       return;
     }
+    float factor = 1;
+    if (kInnerProduct) {
+      q_length_ = RowLength(x, d_);
+      factor = DirectionFactor(q_length_);
+    }
     qbuf_.resize(d_);
-    for (size_t i = 0; i < d_; i++) qbuf_[i] = EncodeValue(x[i], lo_, scale_);
+    for (size_t i = 0; i < d_; i++) qbuf_[i] = EncodeValue(x[i] * factor, lo_, scale_);
     q_ = qbuf_.data();
   }
 
-  float operator()(faiss::idx_t i) override { return k_.one(q_, codes_ + i * d_, d_) * inv_; }
+  float operator()(faiss::idx_t i) override {
+    const uint8_t* y = codes_ + i * stride_;
+    return Distance(k_.one(q_, y, d_), q_length_, y);
+  }
 
   void distances_batch_4(const faiss::idx_t idx0, const faiss::idx_t idx1, const faiss::idx_t idx2,
                          const faiss::idx_t idx3, float& dis0, float& dis1, float& dis2,
                          float& dis3) override {
-    const uint8_t* y[4] = {codes_ + idx0 * d_, codes_ + idx1 * d_, codes_ + idx2 * d_,
-                           codes_ + idx3 * d_};
+    const uint8_t* y[4] = {codes_ + idx0 * stride_, codes_ + idx1 * stride_,
+                           codes_ + idx2 * stride_, codes_ + idx3 * stride_};
     int64_t r[4];
     k_.four(q_, y, d_, r);
-    dis0 = r[0] * inv_;
-    dis1 = r[1] * inv_;
-    dis2 = r[2] * inv_;
-    dis3 = r[3] * inv_;
+    dis0 = Distance(r[0], q_length_, y[0]);
+    dis1 = Distance(r[1], q_length_, y[1]);
+    dis2 = Distance(r[2], q_length_, y[2]);
+    dis3 = Distance(r[3], q_length_, y[3]);
   }
 
   float symmetric_dis(faiss::idx_t i, faiss::idx_t j) override {
-    return k_.one(codes_ + i * d_, codes_ + j * d_, d_) * inv_;
+    const uint8_t *x = codes_ + i * stride_, *y = codes_ + j * stride_;
+    return Distance(k_.one(x, y, d_), kInnerProduct ? Length(x) : 0, y);
   }
 
  private:
+  float Length(const uint8_t* codes) const {
+    float length;
+    memcpy(&length, codes + d_, sizeof(length));
+    return length;
+  }
+  float Distance(int64_t squared, float x_length, const uint8_t* y) const {
+    if (kInnerProduct) return x_length * Length(y) * (1 - squared * unit_);
+    return squared * unit_;
+  }
+
   const uint8_t* codes_;
+  size_t stride_;
   const float* xb_;
   size_t n_;
   size_t d_;
   float lo_;
   float scale_;
-  float inv_;
+  float unit_;
   const Kernels& k_;
   const uint8_t* q_ = nullptr;
+  float q_length_ = 0;
   std::vector<uint8_t> qbuf_;
 };
 
@@ -420,9 +469,12 @@ bool L2U8WithLevel(const char* level, const uint8_t* q, const uint8_t* const* y,
 
 HnswBuildStorage::HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric,
                                    MemoryAccountantPtr accountant, bool int8_build, bool normalized)
-    : faiss::IndexFlat(d, metric), accountant_(std::move(accountant)), normalized_(normalized) {
-  // Only squared L2 has an 8-bit kernel; inner product keeps float distances.
-  int8_on_ = int8_build && metric == faiss::METRIC_L2 && HasInt8Kernel();
+    : faiss::IndexFlat(d, metric),
+      accountant_(std::move(accountant)),
+      int8_stride_(d + (metric == faiss::METRIC_INNER_PRODUCT ? sizeof(float) : 0)),
+      normalized_(normalized) {
+  int8_on_ = int8_build && (metric == faiss::METRIC_L2 || metric == faiss::METRIC_INNER_PRODUCT) &&
+             HasInt8Kernel();
 }
 
 HnswBuildStorage::~HnswBuildStorage() { FreeRows(); }
@@ -433,7 +485,7 @@ void HnswBuildStorage::FreeRows() noexcept {
   codes = faiss::MaybeOwnedVector<uint8_t>();
   uint8_t* rows = rows_;
   uint8_t* int8 = int8_;
-  const size_t rows_bytes = capacity_ * code_size, int8_bytes = int8_capacity_ * d;
+  const size_t rows_bytes = capacity_ * code_size, int8_bytes = int8_capacity_ * int8_stride_;
   rows_ = nullptr;
   int8_ = nullptr;
   capacity_ = 0;
@@ -461,12 +513,14 @@ void HnswBuildStorage::Reserve(size_t rows) {
   }
   if (int8_on_ && int8_capacity_ < capacity_) {
     try {
-      int8_ = GrowBlock(int8_, int8_capacity_ * d, capacity_ * d, accountant_.get());
+      int8_ = GrowBlock(int8_, int8_capacity_ * int8_stride_, capacity_ * int8_stride_,
+                        accountant_.get());
       int8_capacity_ = capacity_;
-    } catch (const std::exception& e) {
+    } catch (...) {
       // The 8-bit copy only speeds the build up: without room for it the build goes on in float.
-      T_LOG(WARNING) << "HNSW build: no room for the 8-bit copy of the rows (" << e.what()
-                     << "), building with float distances";
+      // Whatever is thrown: a failed T_CHECK's error can't be caught as a std::exception.
+      T_LOG(WARNING) << "HNSW build: no room for the 8-bit copy of the rows, building with float "
+                        "distances";
       DropInt8();
     }
   }
@@ -505,8 +559,11 @@ void HnswBuildStorage::reset() {
 
 faiss::DistanceComputer* HnswBuildStorage::get_distance_computer() const {
   if (int8_on_ && ntotal > 0) {
-    int8_used_ = true;
-    return new Int8L2DistanceComputer(int8_, xb(), ntotal, d, lo_, scale_);
+    int8_used_.store(true, std::memory_order_relaxed);
+    if (metric_type == faiss::METRIC_INNER_PRODUCT) {
+      return new Int8DistanceComputer<true>(int8_, int8_stride_, xb(), ntotal, d, lo_, scale_);
+    }
+    return new Int8DistanceComputer<false>(int8_, int8_stride_, xb(), ntotal, d, lo_, scale_);
   }
   return faiss::IndexFlat::get_distance_computer();
 }
@@ -534,7 +591,7 @@ void HnswBuildStorage::add_sa_codes(faiss::idx_t, const uint8_t*, const faiss::i
 
 void HnswBuildStorage::DropInt8() noexcept {
   uint8_t* p = int8_;
-  const size_t bytes = int8_capacity_ * d;
+  const size_t bytes = int8_capacity_ * int8_stride_;
   int8_ = nullptr;
   int8_capacity_ = 0;
   int8_on_ = false;
@@ -550,10 +607,18 @@ void HnswBuildStorage::DropInt8() noexcept {
 bool HnswBuildStorage::Int8BuildSupported() { return HasInt8Kernel(); }
 
 void HnswBuildStorage::Encode(size_t from, size_t to) {
+  const bool inner_product = metric_type == faiss::METRIC_INNER_PRODUCT;
   float mn, mx;
   const float* x = xb() + from * d;
-  const size_t count = (to - from) * d;
-  if (!(normalized_ ? ExactRange(x, count, &mn, &mx) : BatchRange(x, count, &mn, &mx))) {
+  if (inner_product) {
+#pragma omp parallel for
+    for (size_t r = from; r < to; r++) {
+      const float length = RowLength(xb() + r * d, d);
+      memcpy(int8_ + r * int8_stride_ + d, &length, sizeof(length));
+    }
+  }
+  const auto factor = [&](size_t r) { return EncodeFactor(from + r); };
+  if (!BatchRange(x, to - from, d, factor, &mn, &mx)) {
     T_LOG(WARNING) << "HNSW build: rows hold no finite value, building with float distances";
     DropInt8();
     return;
@@ -584,7 +649,39 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
   if (!EncodeRows(from, to)) {
     T_LOG(WARNING) << "HNSW build: a row holds a non-finite value, building with float distances";
     DropInt8();
+  } else if ((!normalized_ || inner_product) && CodesTooCoarse(to)) {
+    T_LOG(INFO) << "HNSW build: 8-bit codes can't tell the rows apart, building with float "
+                   "distances";
+    DropInt8();
   }
+}
+
+float HnswBuildStorage::EncodeFactor(size_t row) const {
+  if (metric_type != faiss::METRIC_INNER_PRODUCT) return 1;
+  float length;
+  memcpy(&length, int8_ + row * int8_stride_ + d, sizeof(length));
+  return DirectionFactor(length);
+}
+
+bool HnswBuildStorage::CodesTooCoarse(size_t rows) const {
+  // Few rows can be close together by chance; a later batch asks again.
+  constexpr size_t kMinRows = 1000, kPairs = 1024;
+  // Rounding leaves the squared distance of two rows D code steps apart off by about 0.8 / D of
+  // itself. Near neighbors are several times closer than rows drawn at random, so half of the
+  // random pairs must be at least this many steps apart: 2.5% off, 10% for rows 4 times closer.
+  constexpr int64_t kMinSteps = 32;
+  if (rows < kMinRows) return false;
+  const Kernels& kernels = GetKernels();
+  std::mt19937_64 rng(rows);  // the same rows get the same answer
+  size_t pairs = 0, close = 0;
+  for (size_t i = 0; i < kPairs; i++) {
+    const size_t a = rng() % rows, b = rng() % rows;
+    if (memcmp(xb() + a * d, xb() + b * d, code_size) == 0) continue;  // repeated rows say nothing
+    pairs++;
+    close +=
+        kernels.one(int8_ + a * int8_stride_, int8_ + b * int8_stride_, d) < kMinSteps * kMinSteps;
+  }
+  return close * 2 > pairs;
 }
 
 bool HnswBuildStorage::EncodeRows(size_t from, size_t to) {
@@ -593,10 +690,17 @@ bool HnswBuildStorage::EncodeRows(size_t from, size_t to) {
   int bad = 0;
 #pragma omp parallel for reduction(| : bad)
   for (size_t r = from; r < to; r++) {
+    const float factor = EncodeFactor(r);
+    uint8_t* codes = int8_ + r * int8_stride_;
     for (size_t i = 0; i < static_cast<size_t>(d); i++) {
       const float v = x[r * d + i];
       bad |= !std::isfinite(v);
-      int8_[r * d + i] = EncodeValue(v, lo, scale);
+      codes[i] = EncodeValue(v * factor, lo, scale);
+    }
+    if (metric_type == faiss::METRIC_INNER_PRODUCT) {
+      float length;
+      memcpy(&length, codes + d, sizeof(length));
+      bad |= !std::isfinite(length);
     }
   }
   return bad == 0;
