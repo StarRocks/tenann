@@ -36,6 +36,7 @@
 #include "faiss/impl/DistanceComputer.h"
 #include "faiss/impl/FaissAssert.h"
 #include "tenann/common/logging.h"
+#include "tenann/index/internal/arm_dotprod.h"
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -61,11 +62,11 @@ void L2U8x4Scalar(const uint8_t* q, const uint8_t* const* y, size_t d, int64_t* 
   for (int k = 0; k < 4; k++) out[k] = L2U8Scalar(q, y[k], d);
 }
 
-#if defined(__x86_64__)
-// int32 lanes stay exact: a lane gains at most 2 * 255^2 per step, and each kernel folds its lanes
-// into int64 every kFlushDims dimensions.
-constexpr size_t kFlushDims = 8192;
+// 32-bit lanes stay exact: a lane gains at most 2 * 255^2 per step, 4 * 255^2 on ARM, and each
+// kernel folds its lanes into int64 every kFlushDims dimensions.
+[[maybe_unused]] constexpr size_t kFlushDims = 8192;
 
+#if defined(__x86_64__)
 __attribute__((target("avx2"))) inline int64_t HsumAvx2(__m256i v) {
   __m256i lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v));
   __m256i hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(v, 1));
@@ -169,6 +170,99 @@ __attribute__((target("avx512f,avx512bw"))) void L2U8x4Avx512(const uint8_t* q,
   }
   for (int k = 0; k < 4; k++) out[k] += L2U8Scalar(q + i, y[k] + i, d - i);
 }
+#elif defined(__aarch64__)
+// Adds the squares of 16 byte differences to four sums.
+inline uint32x4_t AddSqDiffNeon(uint32x4_t acc, uint8x16_t a, uint8x16_t b) {
+  const uint8x16_t t = vabdq_u8(a, b);
+  acc = vpadalq_u16(acc, vmull_u8(vget_low_u8(t), vget_low_u8(t)));
+  return vpadalq_u16(acc, vmull_high_u8(t, t));
+}
+
+int64_t L2U8Neon(const uint8_t* a, const uint8_t* b, size_t d) {
+  int64_t r = 0;
+  size_t i = 0;
+  while (i + 32 <= d) {
+    uint32x4_t s0 = vdupq_n_u32(0), s1 = s0;  // two sums: a step waits for the one before it
+    size_t end = std::min(d - d % 32, i + kFlushDims);
+    for (; i < end; i += 32) {
+      s0 = AddSqDiffNeon(s0, vld1q_u8(a + i), vld1q_u8(b + i));
+      s1 = AddSqDiffNeon(s1, vld1q_u8(a + i + 16), vld1q_u8(b + i + 16));
+    }
+    r += static_cast<int64_t>(vaddlvq_u32(s0) + vaddlvq_u32(s1));
+  }
+  for (; i + 16 <= d; i += 16) {
+    r += static_cast<int64_t>(
+        vaddlvq_u32(AddSqDiffNeon(vdupq_n_u32(0), vld1q_u8(a + i), vld1q_u8(b + i))));
+  }
+  return r + L2U8Scalar(a + i, b + i, d - i);
+}
+
+void L2U8x4Neon(const uint8_t* q, const uint8_t* const* y, size_t d, int64_t* out) {
+  for (int k = 0; k < 4; k++) out[k] = 0;
+  size_t i = 0;
+  while (i + 16 <= d) {
+    uint32x4_t s0 = vdupq_n_u32(0), s1 = s0, s2 = s0, s3 = s0;
+    size_t end = std::min(d - d % 16, i + kFlushDims);
+    for (; i < end; i += 16) {
+      const uint8x16_t vq = vld1q_u8(q + i);
+      s0 = AddSqDiffNeon(s0, vq, vld1q_u8(y[0] + i));
+      s1 = AddSqDiffNeon(s1, vq, vld1q_u8(y[1] + i));
+      s2 = AddSqDiffNeon(s2, vq, vld1q_u8(y[2] + i));
+      s3 = AddSqDiffNeon(s3, vq, vld1q_u8(y[3] + i));
+    }
+    out[0] += static_cast<int64_t>(vaddlvq_u32(s0));
+    out[1] += static_cast<int64_t>(vaddlvq_u32(s1));
+    out[2] += static_cast<int64_t>(vaddlvq_u32(s2));
+    out[3] += static_cast<int64_t>(vaddlvq_u32(s3));
+  }
+  for (int k = 0; k < 4; k++) out[k] += L2U8Scalar(q + i, y[k] + i, d - i);
+}
+
+TENANN_ARM_DOTPROD inline uint32x4_t AddSqDiffDotprod(uint32x4_t acc, uint8x16_t a, uint8x16_t b) {
+  const uint8x16_t t = vabdq_u8(a, b);
+  return vdotq_u32(acc, t, t);
+}
+
+TENANN_ARM_DOTPROD int64_t L2U8Dotprod(const uint8_t* a, const uint8_t* b, size_t d) {
+  int64_t r = 0;
+  size_t i = 0;
+  while (i + 32 <= d) {
+    uint32x4_t s0 = vdupq_n_u32(0), s1 = s0;  // two sums: a step waits for the one before it
+    size_t end = std::min(d - d % 32, i + kFlushDims);
+    for (; i < end; i += 32) {
+      s0 = AddSqDiffDotprod(s0, vld1q_u8(a + i), vld1q_u8(b + i));
+      s1 = AddSqDiffDotprod(s1, vld1q_u8(a + i + 16), vld1q_u8(b + i + 16));
+    }
+    r += static_cast<int64_t>(vaddlvq_u32(s0) + vaddlvq_u32(s1));
+  }
+  for (; i + 16 <= d; i += 16) {
+    r += static_cast<int64_t>(
+        vaddlvq_u32(AddSqDiffDotprod(vdupq_n_u32(0), vld1q_u8(a + i), vld1q_u8(b + i))));
+  }
+  return r + L2U8Scalar(a + i, b + i, d - i);
+}
+
+TENANN_ARM_DOTPROD void L2U8x4Dotprod(const uint8_t* q, const uint8_t* const* y, size_t d,
+                                      int64_t* out) {
+  for (int k = 0; k < 4; k++) out[k] = 0;
+  size_t i = 0;
+  while (i + 16 <= d) {
+    uint32x4_t s0 = vdupq_n_u32(0), s1 = s0, s2 = s0, s3 = s0;
+    size_t end = std::min(d - d % 16, i + kFlushDims);
+    for (; i < end; i += 16) {
+      const uint8x16_t vq = vld1q_u8(q + i);
+      s0 = AddSqDiffDotprod(s0, vq, vld1q_u8(y[0] + i));
+      s1 = AddSqDiffDotprod(s1, vq, vld1q_u8(y[1] + i));
+      s2 = AddSqDiffDotprod(s2, vq, vld1q_u8(y[2] + i));
+      s3 = AddSqDiffDotprod(s3, vq, vld1q_u8(y[3] + i));
+    }
+    out[0] += static_cast<int64_t>(vaddlvq_u32(s0));
+    out[1] += static_cast<int64_t>(vaddlvq_u32(s1));
+    out[2] += static_cast<int64_t>(vaddlvq_u32(s2));
+    out[3] += static_cast<int64_t>(vaddlvq_u32(s3));
+  }
+  for (int k = 0; k < 4; k++) out[k] += L2U8Scalar(q + i, y[k] + i, d - i);
+}
 #endif
 
 struct Kernels {
@@ -176,7 +270,16 @@ struct Kernels {
   L2U8x4Fn four;
 };
 
-// The kernels of |level| ("avx512", "avx2" or "scalar"), if this CPU has the level.
+// The SIMD levels, best first.
+#if defined(__x86_64__)
+constexpr const char* kSimdLevels[] = {"avx512", "avx2"};
+#elif defined(__aarch64__)
+constexpr const char* kSimdLevels[] = {"dotprod", "neon"};
+#else
+constexpr const char* kSimdLevels[] = {"scalar"};
+#endif
+
+// The kernels of |level| (one of kSimdLevels, or "scalar"), if this CPU has the level.
 bool KernelsFor(const std::string& level, Kernels* out) {
 #if defined(__x86_64__)
   __builtin_cpu_init();
@@ -190,6 +293,16 @@ bool KernelsFor(const std::string& level, Kernels* out) {
     *out = {L2U8Avx2, L2U8x4Avx2};
     return true;
   }
+#elif defined(__aarch64__)
+  if (level == "dotprod") {
+    if (!CpuHasDotprod()) return false;
+    *out = {L2U8Dotprod, L2U8x4Dotprod};
+    return true;
+  }
+  if (level == "neon") {
+    *out = {L2U8Neon, L2U8x4Neon};
+    return true;
+  }
 #endif
   if (level == "scalar") {
     *out = {L2U8Scalar, L2U8x4Scalar};
@@ -200,7 +313,7 @@ bool KernelsFor(const std::string& level, Kernels* out) {
 
 Kernels PickKernels() {
   Kernels k{L2U8Scalar, L2U8x4Scalar};
-  for (const char* level : {"avx512", "avx2"}) {
+  for (const char* level : kSimdLevels) {
     if (KernelsFor(level, &k)) break;
   }
   return k;
