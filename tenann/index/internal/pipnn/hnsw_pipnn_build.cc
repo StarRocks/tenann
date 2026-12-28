@@ -450,13 +450,14 @@ struct BestResult : faiss::ResultHandler {
   }
 };
 
-// Searches the finished graph for up to kMaxSample of its rows, as the index will be searched, and
+// Searches the finished graph for some of its rows, as the index will be searched, and
 // returns the share that is found: the row or one as near. A walk that reaches every row says
 // little about searches, which only ever follow the nearest rows they have seen.
 double FoundShare(const float* x, size_t n, size_t d, const std::vector<uint8_t>& is_copy,
                   int threads, const faiss::HNSW& hnsw) {
-  constexpr size_t kMinSample = 100, kMaxSample = 500;
-  const size_t sample = std::min(n, std::clamp(n / 50, kMinSample, kMaxSample));
+  // A share of the rows, so that the searches take about 1% of the build at any size.
+  constexpr size_t kRowsPerSearch = 1000, kMinSample = 100, kMaxSample = 500;
+  const size_t sample = std::min(n, std::clamp(n / kRowsPerSearch, kMinSample, kMaxSample));
   faiss::IndexFlat rows(
       static_cast<faiss::idx_t>(d),
       hnsw.is_similarity ? faiss::METRIC_INNER_PRODUCT : faiss::METRIC_L2);  // a view of x
