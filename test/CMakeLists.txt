@@ -65,6 +65,14 @@ endif()
 target_compile_options(tenann_test_avx2 PRIVATE ${FAISS_AVX2_CXX_FLAGS})
 target_link_libraries(tenann_test_avx2 tenann_avx2 GTest::gtest ${TENANN_AVX2_LINK_LIBS})
 
+add_executable(tenann_test_sve ${TENANN_TEST_SRC})
+if(NOT WITH_SVE STREQUAL "ON")
+  set_target_properties(tenann_test_sve PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
+target_compile_options(tenann_test_sve PRIVATE ${FAISS_SVE_CXX_FLAGS})
+target_link_libraries(tenann_test_sve tenann_sve GTest::gtest ${TENANN_SVE_LINK_LIBS})
+
 # add gtest lib
 set(GTest_DIR "${TENANN_THIRDPARTY}/installed/lib/cmake/GTest" CACHE PATH "gtest search path")
 find_package(GTest REQUIRED)
@@ -76,6 +84,9 @@ include(GoogleTest)
 gtest_discover_tests(tenann_test)
 if(WITH_AVX2 STREQUAL "ON")
   gtest_discover_tests(tenann_test_avx2 TEST_SUFFIX _avx2)
+endif()
+if(WITH_SVE STREQUAL "ON")
+  gtest_discover_tests(tenann_test_sve TEST_SUFFIX _sve)
 endif()
 
 add_custom_target(coverage
