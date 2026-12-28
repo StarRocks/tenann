@@ -247,52 +247,25 @@ void RowExtremes(const float* x, size_t d, float* low, float* high) {
   *high = *std::max_element(hi, hi + kLanes);
 }
 
-// The 8-bit range of a batch: what its rows need, but for about one row in this many. A few
-// outlying rows would otherwise stretch the range until every other value has only a few codes
-// left, and the build distances between them collapse; clipped, they only blur the edges of the
-// rows that hold them. The share is one of rows, not of values: one large value in every row is a
-// tiny share of the values of wide rows, and can be all that tells the rows apart. |factor| gives
-// what a row is multiplied by before it is encoded. Without |clip| it is what all rows need. Returns
-// false if the rows hold no finite value.
-constexpr size_t kClippedRowShare = 256;
-
+// The 8-bit range of a batch: the least and the largest value of its rows, each row multiplied by
+// what |factor| gives for it. No row is clipped, however far out: a clipped row seems close to rows
+// it is far from, and draws the links of the whole graph. Where a few rows stretch the range until
+// the others have only a few codes left, CodesTooCoarse() ends the 8-bit build. Returns false if
+// the rows hold no finite value.
 template <class Factor>
-bool BatchRange(const float* x, size_t rows, size_t d, Factor factor, bool clip, float* lo,
-                float* hi) {
-  std::vector<float> low(rows), high(rows);
-#pragma omp parallel for
-  for (size_t r = 0; r < rows; r++) {
-    RowExtremes(x + r * d, d, &low[r], &high[r]);
-    const float f = factor(r);
-    low[r] = f == 0 ? 0 : low[r] * f;
-    high[r] = f == 0 ? 0 : high[r] * f;
-  }
-  // Half of them at either end, one at least; none of fewer than 5 rows.
-  const size_t out = clip ? std::min(rows / (2 * kClippedRowShare) + 1, (rows - 1) / 4) : 0;
-  std::nth_element(low.begin(), low.begin() + out, low.end());
-  std::nth_element(high.begin(), high.end() - 1 - out, high.end());
-  *lo = low[out];
-  *hi = high[rows - 1 - out];
-  return *lo <= *hi;
-}
-
-// Normalized rows: every value is in [-1, 1], so their exact extremes bound the range at no more
-// than [-1, 1] and leave no tail to clip. A fixed [-1, 1] range is too coarse: a row's values sit
-// near 1/sqrt(d), on a few dozen of the 256 levels.
-bool ExactRange(const float* x, size_t count, float* lo, float* hi) {
+bool BatchRange(const float* x, size_t rows, size_t d, Factor factor, float* lo, float* hi) {
   float mn = std::numeric_limits<float>::infinity(), mx = -std::numeric_limits<float>::infinity();
 #pragma omp parallel for reduction(min : mn) reduction(max : mx)
-  for (size_t i = 0; i < count; i++) {
-    const float v = x[i];
-    if (std::isfinite(v)) {
-      mn = std::min(mn, v);
-      mx = std::max(mx, v);
-    }
+  for (size_t r = 0; r < rows; r++) {
+    float low, high;
+    RowExtremes(x + r * d, d, &low, &high);
+    const float f = factor(r);
+    mn = std::min(mn, f == 0 ? 0 : low * f);
+    mx = std::max(mx, f == 0 ? 0 : high * f);
   }
-  if (!(mn <= mx)) return false;
   *lo = mn;
   *hi = mx;
-  return true;
+  return mn <= mx;
 }
 
 // The length of a row, summed in double: the squares of large or small values leave a float's
@@ -644,13 +617,8 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
       memcpy(int8_ + r * int8_stride_ + d, &length, sizeof(length));
     }
   }
-  // Directions are not clipped. The distances take each for one of length 1; a clipped one is
-  // shorter, so it would seem close to every row and draw the links of the whole graph. They lie in
-  // [-1, 1], so a few of them can't stretch the range without end.
   const auto factor = [&](size_t r) { return EncodeFactor(from + r); };
-  if (!(normalized_ && !inner_product
-            ? ExactRange(x, (to - from) * d, &mn, &mx)
-            : BatchRange(x, to - from, d, factor, /*clip=*/!inner_product, &mn, &mx))) {
+  if (!BatchRange(x, to - from, d, factor, &mn, &mx)) {
     T_LOG(WARNING) << "HNSW build: rows hold no finite value, building with float distances";
     DropInt8();
     return;
