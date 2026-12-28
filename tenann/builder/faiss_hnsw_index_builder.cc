@@ -342,10 +342,12 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
   info.length_spread = stats.level0.length_spread;
   info.blocks_per_row = static_cast<double>(stats.level0.block_rows) / n;
   info.repeated_rows = stats.level0.copies;
+  info.sample_unreached = stats.sample_unreached;
   info.unreached_rows = stats.unreached_rows;
   info.repaired_rows = stats.repaired_rows;
   info.unreached_after_repair = stats.unreached_after_repair;
   info.found_share = stats.found_share;
+  info.sample_seconds = stats.sample_s;
   info.encode_seconds = stats.level0.encode_s;
   info.blocks_seconds = stats.level0.blocks_s;
   info.prune_seconds = stats.level0.prune_s;

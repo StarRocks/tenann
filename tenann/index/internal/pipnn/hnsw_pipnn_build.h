@@ -62,6 +62,10 @@ struct HnswPipnnParams {
 };
 
 struct HnswPipnnStats {
+  /// The share of a sample of rows that is out of reach when only the sample is built, and the
+  /// seconds that took; 0 where there were too few rows to sample.
+  double sample_unreached = 0;
+  double sample_s = 0;
   LayerStats level0;
   double upper_levels_s = 0;
   double repair_s = 0;
@@ -88,7 +92,7 @@ enum class HnswPipnnResult {
   /// Inner product, and the lengths of the rows spread more than kMaxLengthSpread.
   kUnevenLengths,
   /// More than one row in kMaxUnreachedShare was unreachable after the batch build, or still after
-  /// the repair.
+  /// the repair; or a sample of the rows showed beforehand that it would be so.
   kTooManyUnreached,
   /// A search of the finished graph found less than kMinFoundShare of a sample of rows.
   kRowsNotFound,

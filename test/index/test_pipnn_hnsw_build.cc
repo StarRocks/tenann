@@ -815,6 +815,39 @@ TEST_F(PipnnHnswBuildBestKernelsTest, GivesUpAGraphWithTooManyRowsOutOfReach) {
   EXPECT_GT(stats.level0.pair_steps, kMinPairSteps);
 }
 
+// The same islands among so many rows that a sample is built first: it falls apart like the whole,
+// and the whole build does not start. With one row less there is no sample. Rows that are no
+// islands pass the sample and are built.
+TEST_F(PipnnHnswBuildBestKernelsTest, ASampleShowsBeforehandThatRowsEndUpOutOfReach) {
+  const size_t n = 98304, d = 16;
+  std::vector<float> x = ClusteredRows(n, d, 5, 20, 1e-3f);
+  double sampled = 0;
+  for (int threads : {1, 3}) {
+    faiss::HNSW graph = EmptyGraph(8, 40);
+    HnswPipnnStats stats;
+    EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 16, threads}, &graph, &stats),
+              HnswPipnnResult::kTooManyUnreached);
+    EXPECT_GT(stats.sample_unreached, 0.5);
+    EXPECT_EQ(stats.level0.blocks, 0u) << "the whole build has not started";
+    if (threads == 1) sampled = stats.sample_unreached;
+    EXPECT_EQ(stats.sample_unreached, sampled) << "the same whatever the thread count";
+  }
+  {
+    faiss::HNSW graph = EmptyGraph(8, 40);
+    HnswPipnnStats stats;
+    EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n - 1, d, {6, 8, 1}, &graph, &stats),
+              HnswPipnnResult::kTooManyUnreached);
+    EXPECT_EQ(stats.sample_unreached, 0.0);
+    EXPECT_GT(stats.level0.blocks, 0u);
+    EXPECT_GT(stats.unreached_rows, n / 2);
+  }
+  x = ClusteredRows(n, d, 5);
+  faiss::HNSW graph = EmptyGraph(8, 40);
+  HnswPipnnStats stats;
+  EXPECT_EQ(BuildHnswGraph(*k_, x.data(), n, d, {12, 16, 1}, &graph, &stats), kBuilt);
+  EXPECT_LT(stats.sample_unreached, 1.0 / 8);
+}
+
 // Unit rows of very uneven lengths around one shared coordinate: the one code range has to reach
 // the few long rows, the coordinates of the others, a hundredth as long, round to the same step
 // or the next, and most rows share most of their codes. Found from the codes, before any block is

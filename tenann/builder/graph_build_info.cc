@@ -75,19 +75,20 @@ std::string GraphBuildInfo::ToString() const {
   }
   if (fanout > 0) {
     out.append(
-        buf,
-        written(snprintf(
-            buf, sizeof(buf),
-            " fanout=%d candidates=%d kernel=%s median_pair_steps=%.1f length_spread=%.3f "
-            "blocks_per_row=%.1f "
-            "repeated_rows=%lld unreached_rows=%lld repaired_rows=%lld "
-            "unreached_after_repair=%lld found_share=%.3f pipnn_s=%.3f encode_s=%.3f blocks_s=%.3f "
-            "prune_s=%.3f backlinks_s=%.3f upper_levels_s=%.3f repair_s=%.3f",
-            fanout, candidates, kernel, median_pair_steps, length_spread, blocks_per_row,
-            static_cast<long long>(repeated_rows), static_cast<long long>(unreached_rows),
-            static_cast<long long>(repaired_rows), static_cast<long long>(unreached_after_repair),
-            found_share, pipnn_seconds, encode_seconds, blocks_seconds, prune_seconds,
-            backlinks_seconds, upper_levels_seconds, repair_seconds)));
+        buf, written(snprintf(
+                 buf, sizeof(buf),
+                 " fanout=%d candidates=%d kernel=%s median_pair_steps=%.1f length_spread=%.3f "
+                 "blocks_per_row=%.1f "
+                 "repeated_rows=%lld sample_unreached=%.3f unreached_rows=%lld repaired_rows=%lld "
+                 "unreached_after_repair=%lld found_share=%.3f pipnn_s=%.3f sample_s=%.3f "
+                 "encode_s=%.3f blocks_s=%.3f "
+                 "prune_s=%.3f backlinks_s=%.3f upper_levels_s=%.3f repair_s=%.3f",
+                 fanout, candidates, kernel, median_pair_steps, length_spread, blocks_per_row,
+                 static_cast<long long>(repeated_rows), sample_unreached,
+                 static_cast<long long>(unreached_rows), static_cast<long long>(repaired_rows),
+                 static_cast<long long>(unreached_after_repair), found_share, pipnn_seconds,
+                 sample_seconds, encode_seconds, blocks_seconds, prune_seconds, backlinks_seconds,
+                 upper_levels_seconds, repair_seconds)));
   }
   return out;
 }

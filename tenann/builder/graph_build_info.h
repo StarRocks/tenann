@@ -56,7 +56,9 @@ struct GraphBuildInfo {
     /// it was tested on are 90 to 1200 apart. Found before the batch build starts.
     kCoarseCodes,
     /// After the batch build more than 1 row in 64 could not be reached from the entry point
-    /// (unreached_rows); linking them one at a time would cost more than insertion.
+    /// (unreached_rows); linking them one at a time would cost more than insertion. Or more than 1
+    /// row in 8 of a sample could not when only the sample was built (sample_unreached): then the
+    /// batch build has not started.
     kUnreachedRows,
     /// Searches of the finished graph for a sample of its rows found fewer than half of them
     /// (found_share).
@@ -92,6 +94,9 @@ struct GraphBuildInfo {
   double blocks_per_row = 0;
   /// Rows with the content of another row, linked behind that one.
   int64_t repeated_rows = 0;
+  /// The share of a sample of the rows that is out of reach when only the sample is built, which
+  /// comes before the batch build; 0 where the rows are too few to sample.
+  double sample_unreached = 0;
   /// Rows a walk over the bottom level missed after the batch build, before the repair. The walk
   /// starts at the entry point, or at a row of the bulk when the entry point sits in a small group
   /// of rows cut off from the rest.
@@ -104,10 +109,12 @@ struct GraphBuildInfo {
   /// The share of a sample of rows that a search of the finished graph found, before the graph was
   /// taken; 0 where it did not come to that.
   double found_share = 0;
-  /// Seconds of the batch build, and of its steps (level 0 unless named otherwise): codes, bucket
+  /// Seconds of the batch build, and of its steps (level 0 unless named otherwise): the sample,
+  /// with all steps of its own; codes, bucket
   /// sketches and repeated rows; partition, k-NN inside the blocks and candidate pools; neighbor
   /// selection; backlinks; the levels above 0; the walk and the repair.
   double pipnn_seconds = 0;
+  double sample_seconds = 0;
   double encode_seconds = 0;
   double blocks_seconds = 0;
   double prune_seconds = 0;

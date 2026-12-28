@@ -53,6 +53,18 @@ constexpr size_t kRowsPerThread = 4096;
 /// When the walk from the entry point misses too many rows, the walks from this many other rows
 /// are tried. A row drawn from a sound graph is in its bulk 63 times in 64.
 constexpr size_t kOtherWalkStarts = 3;
+/// Where few rows are near neighbors of others, the same build of a sample leaves many out of reach
+/// too, and shows it before the time for all rows is spent. One row in kRowsPerSampled is drawn, if
+/// that makes kMinSampledRows, and the batch build is given up when more than one of them in
+/// kMaxUnreachedSampled is out of reach. That is far over the share allowed for all rows
+/// (kMaxUnreachedShare): below it the sample can't tell, and the whole build decides. On 12
+/// datasets the sample missed 21% to 43% of its rows where the whole build failed, and at most 5.4%
+/// where it did not.
+constexpr size_t kRowsPerSampled = 16;
+constexpr size_t kMinSampledRows = 6144;
+constexpr size_t kMaxUnreachedSampled = 8;
+/// The sample comes on top of the build, so it takes the threads it can use.
+constexpr size_t kSampledRowsPerThread = 512;
 
 double Seconds() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -464,6 +476,75 @@ double FoundShare(const float* x, size_t n, size_t d, const std::vector<uint8_t>
   return tried == 0 ? 1 : double(found) / tried;
 }
 
+// Builds level 0 of all rows, with what the copies and the hub rows add, and walks it.
+HnswPipnnResult BuildLevel0(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
+                            const HnswPipnnParams& params, faiss::HNSW* graph, Rows8* codes,
+                            std::vector<uint8_t>* is_copy, WalkStart* start,
+                            HnswPipnnStats* stats) {
+  // The levels insertion draws, except that copies are on level 0 only.
+  std::vector<int> levels(n);
+  for (int& level : levels) level = graph->random_level() + 1;
+
+  LayerParams lp;
+  lp.degree = graph->nb_neighbors(0);  // 2M
+  lp.top_fanout = params.fanout / 3;
+  lp.candidates = params.candidates;
+  lp.inner_product = params.inner_product;
+  lp.check_rows = true;
+  lp.seed = kSeed;
+  lp.threads = params.threads;
+  lp.levels = &levels;
+  LayerGraph level0;
+  const LayerResult built = BuildLayer(kernels, x, n, d, lp, &level0, &stats->level0, codes);
+  if (built == LayerResult::kCoarseCodes) return HnswPipnnResult::kCoarseCodes;
+  if (built == LayerResult::kUnevenLengths) return HnswPipnnResult::kUnevenLengths;
+  // Every row the same: no row links another.
+  if (built != LayerResult::kBuilt || stats->level0.copies + 1 >= n) {
+    return HnswPipnnResult::kUnencodableRows;
+  }
+  is_copy->assign(n, 0);
+  for (int32_t c : level0.next_copy) {
+    if (c < 0) continue;
+    (*is_copy)[c] = 1;
+    levels[c] = 1;
+  }
+  SetLevels(std::move(levels), graph);
+  PutLevel(level0, 0, {}, params.threads, graph);
+  LinkCopies(level0, *is_copy, graph);
+  level0 = LayerGraph();
+  AddHubLinks(kernels, *codes, *is_copy, params.threads, graph);
+
+  const double t0 = Seconds();
+  *start = ChooseWalkStart(n, *is_copy, graph);
+  stats->unreached_rows = start->unreached.size();
+  stats->repair_s = Seconds() - t0;
+  return HnswPipnnResult::kBuilt;
+}
+
+// The share of a sample of the rows that is out of reach when only the sample is built, one row
+// drawn from each of `count` equal ranges. 0 where the sample can't be built.
+double UnreachedShareOfSample(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
+                              size_t count, const HnswPipnnParams& params,
+                              const faiss::HNSW& graph) {
+  std::vector<float> rows(count * d);
+  faiss::RandomGenerator rng(kSeed);
+  for (size_t i = 0; i < count; i++) {
+    const size_t first = n * i / count, end = n * (i + 1) / count;
+    const float* row = x + (first + size_t(rng.rand_int64()) % (end - first)) * d;
+    std::copy(row, row + d, rows.data() + i * d);
+  }
+  HnswPipnnParams p = params;
+  p.threads = std::min<int>(params.threads, int(1 + count / kSampledRowsPerThread));
+  faiss::HNSW sample = graph;
+  Rows8 codes;
+  std::vector<uint8_t> is_copy;
+  WalkStart start;
+  HnswPipnnStats stats;
+  const HnswPipnnResult built =
+      BuildLevel0(kernels, rows.data(), count, d, p, &sample, &codes, &is_copy, &start, &stats);
+  return built == HnswPipnnResult::kBuilt ? double(stats.unreached_rows) / count : 0;
+}
+
 }  // namespace
 
 HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_t n, size_t d,
@@ -483,49 +564,27 @@ HnswPipnnResult BuildHnswGraph(const Int8Kernels& kernels, const float* x, size_
     params.inner_product = HasZeroRow(x, n, d, params.threads);
   }
 
-  // The levels insertion draws, except that copies are on level 0 only.
-  std::vector<int> levels(n);
-  for (int& level : levels) level = graph->random_level() + 1;
+  if (const size_t count = n / kRowsPerSampled; count >= kMinSampledRows) {
+    const double t0 = Seconds();
+    stats->sample_unreached = UnreachedShareOfSample(kernels, x, n, d, count, params, *graph);
+    stats->sample_s = Seconds() - t0;
+    if (stats->sample_unreached > 1.0 / kMaxUnreachedSampled) {
+      return HnswPipnnResult::kTooManyUnreached;
+    }
+  }
 
-  LayerParams lp;
-  lp.degree = graph->nb_neighbors(0);  // 2M
-  lp.top_fanout = params.fanout / 3;
-  lp.candidates = params.candidates;
-  lp.inner_product = params.inner_product;
-  lp.check_rows = true;
-  lp.seed = kSeed;
-  lp.threads = params.threads;
-  lp.levels = &levels;
-  LayerGraph level0;
   Rows8 codes;
-  const LayerResult built = BuildLayer(kernels, x, n, d, lp, &level0, &stats->level0, &codes);
-  if (built == LayerResult::kCoarseCodes) return HnswPipnnResult::kCoarseCodes;
-  if (built == LayerResult::kUnevenLengths) return HnswPipnnResult::kUnevenLengths;
-  // Every row the same: no row links another.
-  if (built != LayerResult::kBuilt || stats->level0.copies + 1 >= n) {
-    return HnswPipnnResult::kUnencodableRows;
-  }
-  std::vector<uint8_t> is_copy(n, 0);
-  for (int32_t c : level0.next_copy) {
-    if (c < 0) continue;
-    is_copy[c] = 1;
-    levels[c] = 1;
-  }
-  SetLevels(std::move(levels), graph);
-  PutLevel(level0, 0, {}, params.threads, graph);
-  LinkCopies(level0, is_copy, graph);
-  level0 = LayerGraph();
-  AddHubLinks(kernels, codes, is_copy, params.threads, graph);
+  std::vector<uint8_t> is_copy;
+  WalkStart start;
+  const HnswPipnnResult level0 =
+      BuildLevel0(kernels, x, n, d, params, graph, &codes, &is_copy, &start, stats);
+  if (level0 != HnswPipnnResult::kBuilt) return level0;
 
   // A sound batch graph leaves a few rows out of reach, for the repair. A graph that leaves many
   // is not worth repairing one row at a time.
-  double t0 = Seconds();
-  WalkStart start = ChooseWalkStart(n, is_copy, graph);
-  stats->unreached_rows = start.unreached.size();
-  stats->repair_s = Seconds() - t0;
   if (start.unreached.size() > n / kMaxUnreachedShare) return HnswPipnnResult::kTooManyUnreached;
 
-  t0 = Seconds();
+  double t0 = Seconds();
   BuildUpperLevels(kernels, codes, params.threads, graph);
   codes = Rows8();
   stats->upper_levels_s = Seconds() - t0;
