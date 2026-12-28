@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -67,7 +68,7 @@ class HnswBuildStorage : public faiss::IndexFlat {
   faiss::DistanceComputer* get_distance_computer() const override;
 
   /// Whether 8-bit distances served any part of the build so far. Stays set after FinishBuild().
-  bool int8_used() const { return int8_used_; }
+  bool int8_used() const { return int8_used_.load(std::memory_order_relaxed); }
 
   /// Whether this CPU has an 8-bit distance kernel; without one the build stays float.
   static bool Int8BuildSupported();
@@ -96,7 +97,7 @@ class HnswBuildStorage : public faiss::IndexFlat {
   uint8_t* rows_ = nullptr;  // float rows, capacity_ of them
   uint8_t* int8_ = nullptr;  // 8-bit codes, int8_capacity_ of them while int8_on_
   bool int8_on_ = false;
-  mutable bool int8_used_ = false;
+  mutable std::atomic<bool> int8_used_{false};  // set by every thread that builds
   size_t capacity_ = 0;
   size_t int8_capacity_ = 0;  // tracked apart from capacity_: the blocks grow one after the other
   faiss::idx_t num_staged_ = 0;

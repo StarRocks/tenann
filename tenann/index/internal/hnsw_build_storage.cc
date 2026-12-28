@@ -525,7 +525,7 @@ void HnswBuildStorage::reset() {
 
 faiss::DistanceComputer* HnswBuildStorage::get_distance_computer() const {
   if (int8_on_ && ntotal > 0) {
-    int8_used_ = true;
+    int8_used_.store(true, std::memory_order_relaxed);
     return new Int8L2DistanceComputer(int8_, xb(), ntotal, d, lo_, scale_);
   }
   return faiss::IndexFlat::get_distance_computer();
