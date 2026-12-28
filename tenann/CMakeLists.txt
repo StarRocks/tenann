@@ -33,6 +33,8 @@ set(TENANN_SRC
     factory/ann_searcher_factory.cc
     index/internal/metric_util.cc
     index/internal/sq8_fold.cc
+    index/internal/sq_fold_kernels_arm.cc
+    index/internal/sq_fold_kernels_x86.cc
     index/internal/hnsw_build_storage.cc
     index/internal/pipnn/hnsw_pipnn_build.cc
     index/internal/pipnn/insert_layer.cc
