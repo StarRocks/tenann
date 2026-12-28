@@ -162,27 +162,61 @@ std::vector<int32_t> LinkBatch(const Int8Kernels& kernels, const Rows8& rows, co
   return found;
 }
 
-// Where all lists a row would go into are full, nothing leads to it. It takes the place of a link
-// to a row that more than kEnoughLinks rows within reach link, with the nearest neighbor that has
-// one: no row loses its last links for it.
-void LinkBackLeftOut(const std::vector<int32_t>& ids, const std::vector<int32_t>& unreached,
-                     const std::vector<int32_t>& found, size_t n, int threads,
-                     const LinkLists& graph) {
+// Where all lists a row would go into are full, nothing leads to it. It goes into the list of the
+// nearest row with a free slot its search from |entry| meets. Many such rows are near the same few
+// rows, which much of the graph links and searches go through: these keep the links they have. Only
+// where no row has a free slot it takes the place of a link, to a row that more than kEnoughLinks
+// rows within reach link, so that no row loses its last links for it.
+void LinkBackLeftOut(const Int8Kernels& kernels, const Rows8& rows, const std::vector<int32_t>& ids,
+                     const std::vector<int32_t>& unreached, const std::vector<int32_t>& found,
+                     int32_t entry, size_t ef, int threads, const LinkLists& graph,
+                     Scratches* scratch) {
   constexpr int32_t kEnoughLinks = 4;
-  const size_t R = size_t(graph.degree);
-  auto picked = [&](size_t i) {
-    return std::make_pair(found.data() + i * R, found.data() + i * R + Length(&found[i * R], R));
+  const size_t n = rows.n, R = size_t(graph.degree);
+  const auto links = [&](int32_t v, int32_t row) {
+    const int32_t* list = graph.of(size_t(v));
+    return std::find(list, list + R, row) != list + R;
   };
-  std::vector<size_t> left_out;
+  std::vector<int32_t> left_out;
   for (size_t i = 0; i < ids.size(); i++) {
-    const auto [begin, end] = picked(i);
-    const bool linked = std::any_of(begin, end, [&](int32_t v) {
-      const int32_t* list = graph.of(size_t(v));
-      return std::find(list, list + R, ids[i]) != list + R;
-    });
-    if (!linked) left_out.push_back(i);
+    const int32_t* begin = &found[i * R];
+    if (std::none_of(begin, begin + Length(begin, R),
+                     [&](int32_t v) { return links(v, ids[i]); })) {
+      left_out.push_back(ids[i]);
+    }
   }
   if (left_out.empty()) return;
+
+  // The rows each of them meets, nearest first and -1 padded.
+  const size_t most = std::min(ef, 4 * R);
+  std::vector<int32_t> met(left_out.size() * most, -1);
+  OmpGuard guard;
+#pragma omp parallel for schedule(dynamic, 4) num_threads(threads) if (left_out.size() > 1)
+  for (int64_t i = 0; i < int64_t(left_out.size()); i++) {
+    guard.Run([&] {
+      SearchScratch* sc = OwnScratch(n, scratch);
+      SearchLayer(kernels, rows, graph, left_out[i], entry, ef, sc);  // the farthest first
+      std::copy_n(sc->ids.rbegin(), std::min(most, sc->ids.size()), &met[size_t(i) * most]);
+    });
+  }
+  guard.Rethrow();
+
+  // A row the batch has linked can link one that is left out, which is then within reach.
+  std::vector<size_t> no_slot;
+  for (size_t i = 0; i < left_out.size(); i++) {
+    const int32_t* near = &met[i * most];
+    const int32_t* end = near + Length(near, most);
+    const int32_t* to = std::find_if(near, end, [&](int32_t v) {
+      return Length(graph.of(size_t(v)), R) < R || links(v, left_out[i]);
+    });
+    if (to == end) {
+      no_slot.push_back(i);
+    } else if (!links(*to, left_out[i])) {
+      int32_t* list = graph.of(size_t(*to));
+      list[Length(list, R)] = left_out[i];
+    }
+  }
+  if (no_slot.empty()) return;
 
   std::vector<uint8_t> out_of_reach(n, 0);
   for (int32_t i : unreached) out_of_reach[i] = 1;
@@ -195,16 +229,16 @@ void LinkBackLeftOut(const std::vector<int32_t>& ids, const std::vector<int32_t>
       __atomic_fetch_add(&links_to[list[j]], 1, __ATOMIC_RELAXED);
     }
   }
-  for (size_t i : left_out) {
-    const auto [begin, end] = picked(i);
-    for (const int32_t* v = begin; v != end; v++) {
-      int32_t* list = graph.of(size_t(*v));
+  for (size_t i : no_slot) {
+    const int32_t* near = &met[i * most];
+    for (size_t t = 0; t < Length(near, most); t++) {
+      int32_t* list = graph.of(size_t(near[t]));
       size_t slot = R;
-      while (slot > 0 && (list[slot - 1] < 0 || links_to[list[slot - 1]] <= kEnoughLinks)) slot--;
+      while (slot > 0 && links_to[list[slot - 1]] <= kEnoughLinks) slot--;
       if (slot == 0) continue;
       links_to[list[slot - 1]]--;
-      list[slot - 1] = ids[i];
-      links_to[ids[i]]++;
+      list[slot - 1] = left_out[i];
+      links_to[left_out[i]]++;
       break;
     }
   }
@@ -237,7 +271,8 @@ void LinkRows(const Int8Kernels& kernels, const Rows8& rows, const std::vector<i
   const std::vector<int32_t> found =
       LinkBatch(kernels, rows, ids.data(), ids.size(), entry, size_t(ef), threads, graph,
                 /*reselect=*/false, &scratch);
-  LinkBackLeftOut(ids, unreached, found, rows.n, threads, graph);
+  LinkBackLeftOut(kernels, rows, ids, unreached, found, entry, size_t(ef), threads, graph,
+                  &scratch);
 }
 
 }  // namespace pipnn

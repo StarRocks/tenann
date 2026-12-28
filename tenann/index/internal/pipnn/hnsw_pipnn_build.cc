@@ -394,9 +394,9 @@ std::vector<int32_t> WaysInto(const faiss::HNSW& hnsw, size_t n,
 
 // Links the rows out of reach the way HNSW inserts a row: a level-0 search for its neighbors from
 // the walk's start, which only sees reached rows, then links both ways. The rows of a round search
-// the graph as it is, in parallel. Where every neighbor's list is full one gives up a link, and
-// that can cut off others, so the walk and the repair repeat. `start.unreached` are the rows the
-// first walk missed.
+// the graph as it is, in parallel. Where no row near has a free slot one gives up a link, and that
+// can cut off others, so the walk and the repair repeat. `start.unreached` are the rows the first
+// walk missed.
 void RepairUnreached(const Int8Kernels& kernels, const Rows8& codes, int threads,
                      const std::vector<uint8_t>& is_copy, WalkStart start, faiss::HNSW* hnsw,
                      HnswPipnnStats* stats) {

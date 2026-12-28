@@ -564,6 +564,20 @@ TEST_F(PipnnHnswBuildBestKernelsTest, PartitionCoversEveryRowWithBoundedBlocks) 
   }
 }
 
+// Rows on a line, 3 links each: 0 to 3 in reach with only row 3 having a free slot, 4 and 5 not,
+// and row 5 links row 4. Row 5 gets the slot. Row 4 finds all lists near it full, and then row 5,
+// which has a slot and links it already.
+TEST_F(PipnnHnswBuildBestKernelsTest, RepairLinksNoRowTwice) {
+  const std::vector<float> x = {1, 2, 3, 10, 0, 11};
+  const size_t n = x.size();
+  Rows8 rows;
+  ASSERT_TRUE(EncodeRows(*k_, x.data(), n, 1, 4, &rows));
+  std::vector<int32_t> links = {1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, -1, -1, -1, -1, 4, -1, -1};
+  LinkRows(*k_, rows, {4, 5}, {4, 5}, 0, 8, 4, LinkLists{links.data(), nullptr, 3});
+  const std::vector<int32_t> want = {1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 5, 0, -1, -1, 4, 3, -1};
+  EXPECT_EQ(links, want);
+}
+
 // Ten islands of 8 rows, each far tighter than its distance to anything else: nearly every
 // candidate of an island row is in its island, no row outside links into it, and a walk from the
 // entry point misses all 80. (Larger islands have rows that many link, and are linked to the others
