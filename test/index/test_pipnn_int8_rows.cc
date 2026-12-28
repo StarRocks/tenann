@@ -630,20 +630,25 @@ TEST_P(PipnnInt8RowsTest, SketchMatchesPlainLoops) {
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(Levels, PipnnInt8RowsTest, ::testing::Values("avx512vnni", "avx2"));
+INSTANTIATE_TEST_SUITE_P(Levels, PipnnInt8RowsTest,
+                         ::testing::Values("avx512vnni", "avx512bw", "avx2"));
 
 TEST(PipnnInt8KernelsTest, BestKernelsFollowTheCpuUnlessForced) {
   const Int8Kernels* best = BestKernels();
   if (KernelsFor("avx512vnni") != nullptr) {
     EXPECT_EQ(best, KernelsFor("avx512vnni"));
     EXPECT_EQ(best->bits, 8);
+  } else if (KernelsFor("avx512bw") != nullptr) {
+    EXPECT_EQ(best, KernelsFor("avx512bw"));
   } else {
     EXPECT_EQ(best, KernelsFor("avx2"));
   }
   EXPECT_EQ(KernelsFor("scalar"), nullptr);
-  if (KernelsFor("avx2") != nullptr) {
-    ForceKernelLevelForTest("avx2");
-    EXPECT_EQ(BestKernels(), KernelsFor("avx2"));
+  for (const char* level : {"avx512bw", "avx2"}) {
+    if (KernelsFor(level) == nullptr) continue;
+    ForceKernelLevelForTest(level);
+    EXPECT_EQ(BestKernels(), KernelsFor(level));
+    EXPECT_STREQ(BestKernels()->name, level);
     EXPECT_EQ(BestKernels()->bits, 7);
   }
   ForceKernelLevelForTest("none");

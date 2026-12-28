@@ -468,16 +468,16 @@ TEST_P(PipnnHnswBuildTest, BuildsTheSameGraphWhateverTheThreadCount) {
 
 // The graph of a build, pinned down link for link: rows with repeats, a pool under and a pool over
 // the level-0 degree, several levels. The hashes were recorded when the code range came to hold
-// every row. A change that means to alter the graph replaces them.
+// every row. A change that means to alter the graph replaces them. The 7-bit kernels build one
+// graph.
 TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
   const size_t n = 12000, d = 24;
   const int M = 8;
   std::vector<float> x = IntegerRows(n, d, 20261226);
   for (size_t i = 100; i < n; i += 97) std::copy_n(&x[(i - 50) * d], d, &x[i * d]);
-  const bool vnni = std::string(GetParam()) == "avx512vnni";
   struct Case {
     int fanout, candidates;
-    uint64_t vnni_hash, avx2_hash;
+    uint64_t hash_8_bits, hash_7_bits;
   };
   for (const Case& c : {Case{12, 10, 0xfc32039399f9b141ull, 0xc70db638af129b5bull},
                         Case{48, 40, 0xd0c9a8b7d36c152full, 0x8df5e0b698e44508ull}}) {
@@ -488,11 +488,37 @@ TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
               kBuilt);
     ASSERT_GE(graph.max_level, 2);
     EXPECT_GT(stats.level0.copies, 100u);
-    EXPECT_EQ(GraphHash(graph), vnni ? c.vnni_hash : c.avx2_hash) << std::hex << GraphHash(graph);
+    EXPECT_EQ(GraphHash(graph), k_->bits == 8 ? c.hash_8_bits : c.hash_7_bits)
+        << std::hex << GraphHash(graph);
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(Levels, PipnnHnswBuildTest, ::testing::Values("avx512vnni", "avx2"));
+// Whatever the width of a row: the 512-bit kernels read it in steps of 128 and 64 bytes and a rest,
+// the AVX2 ones in steps of 64 and 32.
+TEST(PipnnHnswBuildLevelsTest, The7BitKernelsBuildTheSameGraph) {
+  const Int8Kernels *wide = KernelsFor("avx512bw"), *narrow = KernelsFor("avx2");
+  if (wide == nullptr) GTEST_SKIP() << "NOT TESTED: this CPU has no avx512bw";
+  const size_t n = 5000;
+  for (size_t d : {9, 100, 200, 768}) {
+    for (bool inner_product : {false, true}) {
+      // Equal distances are common between rows of small integers.
+      const std::vector<float> x =
+          inner_product ? RowsOfLengthsAround1(n, d, 9, 0.15f) : IntegerRows(n, d, d);
+      SCOPED_TRACE("d=" + std::to_string(d) + (inner_product ? " inner product" : " L2"));
+      HnswPipnnParams params{24, 24, 4};
+      params.inner_product = inner_product;
+      HnswPipnnStats stats;
+      faiss::HNSW a = EmptyGraph(8, 40), b = EmptyGraph(8, 40);
+      const HnswPipnnResult result = BuildHnswGraph(*narrow, x.data(), n, d, params, &a, &stats);
+      ASSERT_EQ(BuildHnswGraph(*wide, x.data(), n, d, params, &b, &stats), result);
+      EXPECT_EQ(result, kBuilt);
+      EXPECT_EQ(GraphHash(a), GraphHash(b));
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Levels, PipnnHnswBuildTest,
+                         ::testing::Values("avx512vnni", "avx512bw", "avx2"));
 
 class PipnnHnswBuildBestKernelsTest : public ::testing::Test {
  protected:

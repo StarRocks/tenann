@@ -30,7 +30,7 @@ int g_forced = 0;
 const Int8Kernels* g_forced_kernels = nullptr;
 
 const Int8Kernels* DetectKernels() {
-  for (const char* level : {"avx512vnni", "avx2"}) {
+  for (const char* level : {"avx512vnni", "avx512bw", "avx2"}) {
     if (const Int8Kernels* k = KernelsFor(level)) return k;
   }
   return nullptr;
@@ -45,11 +45,13 @@ const Int8Kernels* KernelsFor(const char* level) {
   // The sketch runs AVX2 and FMA code at every level.
   if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return nullptr;
   if (name == "avx2") return internal::Avx2Kernels();
-  if (name == "avx512vnni") {
-    const bool has = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                     __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
-                     __builtin_cpu_supports("avx512vnni");
-    return has ? internal::Avx512VnniKernels() : nullptr;
+  if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512bw") ||
+      !__builtin_cpu_supports("avx512vl") || !__builtin_cpu_supports("avx512dq")) {
+    return nullptr;
+  }
+  if (name == "avx512bw") return internal::Avx512BwKernels();
+  if (name == "avx512vnni" && __builtin_cpu_supports("avx512vnni")) {
+    return internal::Avx512VnniKernels();
   }
 #endif
   (void)level;

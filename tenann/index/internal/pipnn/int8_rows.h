@@ -218,7 +218,8 @@ struct Int8Kernels {
   void (*sketch_row)(const float* x, size_t d, const float* planes, float* out);
 };
 
-/// The kernels of `level` ("avx512vnni" or "avx2"), or null when this CPU lacks it.
+/// The kernels of `level` ("avx512vnni", "avx512bw" or "avx2"), or null when this CPU lacks it. The
+/// last two have the same codes and results.
 const Int8Kernels* KernelsFor(const char* level);
 /// The best kernels this CPU has, or null: without AVX2 and FMA there is no PiPNN build.
 const Int8Kernels* BestKernels();
@@ -244,8 +245,9 @@ Rows8 SelectRows(const Rows8& rows, const std::vector<int32_t>& ids, int threads
 
 namespace internal {
 const Int8Kernels* Avx512VnniKernels();
+const Int8Kernels* Avx512BwKernels();
 const Int8Kernels* Avx2Kernels();
-// Shared by both levels.
+// Shared by all levels.
 void SketchRowAvx2(const float* x, size_t d, const float* planes, float* out);
 }  // namespace internal
 
