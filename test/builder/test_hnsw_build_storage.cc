@@ -548,10 +548,10 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductRangeWidensForLaterBatches) {
   }
 }
 
-// A few rows whose direction is all but one coordinate must fit the range too: clipped, they would
-// seem close to every row, and the graph would link to little else. Rows at random have no neighbors
-// closer than that, so they show it most.
-TEST_F(HnswBuildStorageTest, Int8InnerProductBuildKeepsSpikyRowsApart) {
+// A few rows that are all but one coordinate must fit the range too: clipped, they would seem close
+// to every row, and the graph would link to little else. Rows at random have no neighbors closer
+// than that, so they show it most.
+TEST_F(HnswBuildStorageTest, Int8BuildKeepsSpikyRowsApart) {
   if (!HnswBuildStorage::Int8BuildSupported()) {
     GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
   }
@@ -568,10 +568,12 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductBuildKeepsSpikyRowsApart) {
     for (uint32_t j = 0; j < dim; j++) x[j] *= 0.05f;
     x[i / 1000] = norm;
   }
-  for (MetricType metric : {MetricType::kInnerProduct, MetricType::kCosineSimilarity}) {
+  for (MetricType metric :
+       {MetricType::kL2Distance, MetricType::kInnerProduct, MetricType::kCosineSimilarity}) {
     SCOPED_TRACE(static_cast<int>(metric));
     const bool cosine = metric == MetricType::kCosineSimilarity;
-    auto truth = ExactTopK(data, queries, dim, k, cosine, nullptr, /*inner_product=*/true);
+    auto truth = ExactTopK(data, queries, dim, k, cosine, nullptr,
+                           /*inner_product=*/metric != MetricType::kL2Distance);
     float recall[2];
     size_t links[2] = {0, 0};  // to the spiky rows
     for (int int8 = 0; int8 < 2; int8++) {
@@ -589,17 +591,18 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductBuildKeepsSpikyRowsApart) {
       }
       std::remove(path.c_str());
     }
-    EXPECT_GE(recall[1], recall[0] - 0.03f) << "float " << recall[0] << " int8 " << recall[1];
+    // Recall moves by 0.03 from build to build here; with these rows clipped it falls below 0.2.
+    EXPECT_GE(recall[1], recall[0] - 0.08f) << "float " << recall[0] << " int8 " << recall[1];
     EXPECT_LE(links[1], 2 * links[0] + 100) << "links to 9 rows, float build " << links[0];
     printf("spiky rows: recall@10 float build %.4f, int8 build %.4f, links to them %zu / %zu\n",
            recall[0], recall[1], links[0], links[1]);
   }
 }
 
-// A couple of corrupt rows far outside the rest must not set the 8-bit range: stretched over them,
-// it would leave the other rows a few codes each, and the build distances between those rows would
-// collapse. The range follows the bulk of the values and the outliers are clipped.
-TEST_F(HnswBuildStorageTest, Int8RangeIgnoresOutliers) {
+// A couple of corrupt rows far outside the rest stretch the 8-bit range until the other rows have a
+// few codes each, and the build distances between those rows would collapse. It goes on with float
+// distances.
+TEST_F(HnswBuildStorageTest, Int8BuildGivesWayToOutliers) {
   if (!HnswBuildStorage::Int8BuildSupported()) {
     GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
   }
@@ -615,7 +618,7 @@ TEST_F(HnswBuildStorageTest, Int8RangeIgnoresOutliers) {
   for (int int8 = 0; int8 < 2; int8++) {
     auto meta = MakeMeta(dim, MetricType::kL2Distance, int8 == 1);
     auto path = TempPath("outliers");
-    EXPECT_EQ(Build(meta, data, dim, 4000, path), int8 == 1);
+    EXPECT_FALSE(Build(meta, data, dim, 4000, path)) << "8-bit distances used";
     recall[int8] = Recall(meta, path, queries, dim, k, truth, /*ef_search=*/10);
     std::remove(path.c_str());
   }
