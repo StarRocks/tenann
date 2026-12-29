@@ -108,28 +108,39 @@ struct FaissIvfSqSearchParams {
   void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
 };
 
+/// The most bits RaBitQ codes may hold per (rotated) dimension. faiss could store 9.
+constexpr int kMaxRaBitQBits = 8;
+
 struct FaissIvfRaBitQIndexParams {
   DEFINE_OPTIONAL_PARAM(size_t, nlist, 16);
-  // Bits stored per (rotated) dimension. Only 1 is accepted for now.
+  // Bits stored per (rotated) dimension. With more than 1, a scan estimates a row's distance by the
+  // first bit of each dimension and reads the others only if the row can still be a result.
   DEFINE_OPTIONAL_PARAM(int, rabitq_nbits, 1);
 
   void Validate() {
     ASSERT_PARAM_IN_RANGE(nlist, 1, INT_MAX);
-    T_CHECK(rabitq_nbits == 1) << "only 1-bit RaBitQ is supported, got rabitq_nbits "
-                               << rabitq_nbits;
+    T_CHECK(rabitq_nbits >= 1 && rabitq_nbits <= kMaxRaBitQBits)
+        << "rabitq_nbits should be in [1, " << kMaxRaBitQBits << "], got " << rabitq_nbits;
   }
 };
+
+/// Bits the query is quantized to when it is compared with RaBitQ codes, unless a search asks for
+/// others. The file records it.
+constexpr int kRaBitQQueryBits = 4;
 
 struct FaissIvfRaBitQSearchParams {
   DEFINE_OPTIONAL_PARAM(size_t, nprobe, 1);
   DEFINE_OPTIONAL_PARAM(size_t, max_codes, 0);
+  // Bits the query is quantized to for the estimates by the first bit of each dimension; 0 leaves
+  // it float, which is slower.
+  DEFINE_OPTIONAL_PARAM(int, rabitq_query_bits, kRaBitQQueryBits);
 
-  void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
+  void Validate() {
+    ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX);
+    T_CHECK(rabitq_query_bits >= 0 && rabitq_query_bits <= 8)
+        << "rabitq_query_bits should be in [0, 8], got " << rabitq_query_bits;
+  }
 };
-
-/// Bits the query is quantized to when it is compared with RaBitQ codes. Fixed for now: the file
-/// records it, so a later version can let a query override it without changing old files.
-constexpr int kRaBitQQueryBits = 4;
 
 /**
  * Scalar/Product quantizer type for HNSW index.

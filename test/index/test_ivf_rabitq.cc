@@ -195,6 +195,142 @@ TEST(IvfRaBitQTest, SmallRowsAreFoundAsWell) {
   }
 }
 
+// With more bits the index alone finds more, up to nearly all of what its lists hold, whichever way
+// it is read.
+TEST(IvfRaBitQTest, MoreBitsFindMoreWithoutReranking) {
+  for (const Variant& v : kVariants) {
+    const auto d = MakeDataset(v.normed);
+    double last = 0;
+    for (int bits : {1, 2, 3, 4, 6, 8}) {
+      SCOPED_TRACE(std::string(v.name) + ", bits " + std::to_string(bits));
+      auto meta = IvfMeta(v);
+      meta.index_params()["rabitq_nbits"] = bits;
+      meta.search_params()["nprobe"] = kNlist;
+      TempPath path("ivf_bits_" + std::to_string(bits) + v.name);
+      auto built = Build(meta, d, true, path.str());
+      auto [_, ivf] =
+          faiss_util::CheckAndUnpackIvfRaBitQ(static_cast<faiss::Index*>(built->index_raw()));
+      // Sign bits and two factors, then the other bits, their two factors and the error bound.
+      EXPECT_EQ(ivf->code_size,
+                bits == 1 ? kCodeSize : kPadded * bits / 8 + 5 * sizeof(float));
+
+      const auto results = SearchAll(SearcherOn(meta, built).get(), d, kK);
+      EXPECT_EQ(results,
+                SearchAll(SearcherOn(meta, ReadWith(meta, path.str(), nullptr)).get(), d, kK));
+      auto by_list = meta;
+      by_list.index_reader_options()["cache_index_block"] = true;
+      auto remote =
+          ReadWith(by_list, path.str(), std::make_shared<MemoryFileReader>(path.str(), false));
+      EXPECT_EQ(results, SearchAll(SearcherOn(by_list, remote).get(), d, kK));
+
+      const double recall = RerankRecall(results, d, v.metric, true);
+      EXPECT_GE(recall, last - 0.01);
+      last = std::max(last, recall);
+    }
+    EXPECT_GE(last, 0.97) << v.name;
+  }
+}
+
+TEST(IvfRaBitQTest, SmallRowsAreFoundWithMoreBitsAsWell) {
+  for (const Variant& v : {kVariants[0], kVariants[1]}) {
+    auto meta = IvfMeta(v);
+    meta.index_params()["rabitq_nbits"] = 4;
+    const auto d = MakeDataset(false);
+    TempPath path("ivf_bits_scale");
+    const double recall = RerankRecall(
+        SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK), d, v.metric,
+        true);
+    for (float scale : {1e-3f, 1e-6f, 1e-9f}) {
+      const auto small = Scaled(d, scale);
+      const auto found =
+          SearchAll(SearcherOn(meta, Build(meta, small, true, path.str())).get(), small, kK);
+      EXPECT_GE(RerankRecall(found, small, v.metric, true), recall - 0.03) << v.name << scale;
+    }
+  }
+}
+
+TEST(IvfRaBitQTest, ASearchCanChooseTheBitsOfTheQuery) {
+  for (int bits : {1, 4}) {
+    auto meta = IvfMeta(kVariants[0]);
+    meta.index_params()["rabitq_nbits"] = bits;
+    const auto d = MakeDataset(false);
+    TempPath path("ivf_query_bits");
+    auto built = Build(meta, d, true, path.str());
+    auto searcher = SearcherOn(meta, built);
+    const auto by_default = SearchAll(searcher.get(), d, kK * kKFactor);
+    double recall[9];
+    for (int query_bits = 0; query_bits <= 8; query_bits++) {
+      searcher->SetSearchParamItem("rabitq_query_bits", query_bits);
+      const auto results = SearchAll(searcher.get(), d, kK * kKFactor);
+      // With more bits a row, the estimates only choose the rows whose distance is computed in full.
+      if (query_bits == kRaBitQQueryBits) EXPECT_EQ(results, by_default);
+      if (bits == 1 && query_bits != kRaBitQQueryBits) EXPECT_FALSE(results == by_default);
+      recall[query_bits] = RerankRecall(results, d, kVariants[0].metric, true);
+      auto with_param = meta;
+      with_param.search_params()["rabitq_query_bits"] = query_bits;
+      EXPECT_EQ(results, SearchAll(SearcherOn(with_param, built).get(), d, kK * kKFactor));
+
+      // A range search uses them too: with 1 bit a row the estimates are the scores.
+      for (int q = 0; bits == 1 && q < kQueries; q++) {
+        const auto* ids = results.ids.data() + q * kK * kKFactor;
+        const auto* scores = results.scores.data() + q * kK * kKFactor;
+        std::vector<int64_t> range_ids;
+        std::vector<float> range_scores;
+        searcher->RangeSearch(Query(d, q), scores[kK], -1, AnnSearcher::kAscending, &range_ids,
+                              &range_scores);
+        const auto within = std::lower_bound(scores, scores + kK, scores[kK]) - scores;
+        ASSERT_EQ(range_ids, std::vector<int64_t>(ids, ids + within)) << query_bits;
+        ASSERT_EQ(range_scores, std::vector<float>(scores, scores + within)) << query_bits;
+      }
+    }
+    EXPECT_NEAR(recall[8], recall[0], 0.02);  // 0: the query as it is
+    EXPECT_GE(recall[kRaBitQQueryBits], recall[0] - 0.05);
+
+    for (int wrong : {-1, 9}) {
+      EXPECT_THROW(searcher->SetSearchParamItem("rabitq_query_bits", wrong), Error);
+    }
+    searcher->SetSearchParamItem("rabitq_query_bits", kRaBitQQueryBits);
+    EXPECT_EQ(by_default, SearchAll(searcher.get(), d, kK * kKFactor));
+  }
+}
+
+// A row that the estimate by one bit wrongly put out of the range, or among filtered rows, would be
+// missing here.
+TEST(IvfRaBitQTest, FiltersAndRangesHoldWithMoreBits) {
+  for (const Variant& v : {kVariants[0], kVariants[2], kVariants[3]}) {
+    SCOPED_TRACE(v.name);
+    auto meta = IvfMeta(v);
+    meta.index_params()["rabitq_nbits"] = 8;
+    meta.search_params()["nprobe"] = kNlist;
+    const auto d = MakeDataset(false);
+    TempPath path("ivf_bits_range");
+    auto searcher = SearcherOn(meta, Build(meta, d, true, path.str()));
+    const int64_t limit = kIdBase + kIdStep * (kRows / 4);
+    RangeIdFilter filter(kIdBase, limit);
+    const bool l2 = v.metric == MetricType::kL2Distance;
+    double found = 0, wanted = 0;
+    for (int q = 0; q < kQueries; q++) {
+      std::vector<std::pair<double, int64_t>> exact(kRows / 4);
+      for (int i = 0; i < kRows / 4; i++) {
+        exact[i] = {Score(v.metric, d.queries.data() + q * kDim, d.base.data() + i * kDim),
+                    d.ids[i]};
+      }
+      std::sort(exact.begin(), exact.end(), std::greater<>());
+      // Between the 50th and the 51st row, so that the estimates' small errors seldom matter.
+      const double middle = (exact[49].first + exact[50].first) / 2;
+      std::vector<int64_t> ids;
+      std::vector<float> scores;
+      searcher->RangeSearch(Query(d, q), static_cast<float>(l2 ? -middle : middle), -1,
+                            l2 ? AnnSearcher::kAscending : AnnSearcher::kDescending, &ids, &scores,
+                            &filter);
+      for (int64_t id : ids) EXPECT_LT(id, limit);
+      for (int i = 0; i < 50; i++) found += std::count(ids.begin(), ids.end(), exact[i].second);
+      wanted += 50;
+    }
+    EXPECT_GE(found / wanted, 0.97);
+  }
+}
+
 // Asked for, e-means trains centroids that are as good as k-means'.
 TEST(IvfRaBitQTest, CentroidsCanComeFromEmeans) {
   for (const Variant& v : kVariants) {
@@ -390,6 +526,9 @@ TEST(IvfRaBitQTest, NoMemoryEndsInAnException) {
   auto meta = IvfMeta(kVariants[1]);
   meta.index_writer_options()["emeans_epochs"] = 3;
   ExpectNoMemoryThrows(meta);
+  meta = IvfMeta(kVariants[2]);
+  meta.index_params()["rabitq_nbits"] = 4;
+  ExpectNoMemoryThrows(meta);
 }
 
 TEST(IvfRaBitQTest, FewerRowsThanListsFailTheFlush) {
@@ -401,10 +540,12 @@ TEST(IvfRaBitQTest, FewerRowsThanListsFailTheFlush) {
   EXPECT_THROW(builder->Flush(), Error);
 }
 
-TEST(IvfRaBitQTest, OnlyOneBitPerDimensionIsAccepted) {
+TEST(IvfRaBitQTest, BitsOutsideOneToEightAreRefused) {
   auto meta = IvfMeta(kVariants[0]);
-  meta.index_params()["rabitq_nbits"] = 4;
-  EXPECT_THROW(IndexFactory::CreateBuilderFromMeta(meta), Error);
+  for (int bits : {-1, 0, 9, 256}) {
+    meta.index_params()["rabitq_nbits"] = bits;
+    EXPECT_THROW(IndexFactory::CreateBuilderFromMeta(meta), Error) << bits;
+  }
 }
 
 TEST(IvfRaBitQTest, TheMemoryEstimateCoversCodesCentroidsAndRotation) {

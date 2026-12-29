@@ -295,10 +295,11 @@ inline int64_t RowOf(int64_t id, bool custom_ids) {
   return custom_ids ? (id - kIdBase) / kIdStep : id;
 }
 
-// recall@kK of the candidates once re-ranked on the original vectors, as CD does.
+// recall@kK of the candidates once re-ranked on the original vectors, as CD does. With kK candidates
+// a query it is the recall of the index alone.
 inline double RerankRecall(const Results& r, const Dataset& d, MetricType metric, bool custom_ids) {
   const int rows = d.base.size() / kDim;
-  const int candidates = kK * kKFactor;
+  const int candidates = r.ids.size() / kQueries;
   double hits = 0;
   for (int q = 0; q < kQueries; q++) {
     const float* query = d.queries.data() + q * kDim;

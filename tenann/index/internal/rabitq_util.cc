@@ -29,6 +29,7 @@
 #include "faiss/impl/RaBitQuantizer.h"
 #include "faiss/utils/distances.h"
 #include "tenann/common/logging.h"
+#include "tenann/index/parameters.h"
 
 namespace tenann {
 namespace rabitq {
@@ -58,7 +59,7 @@ float InnerProductQueryScale(size_t dim, const float* query, const float* center
 void CheckQuantizer(const faiss::RaBitQuantizer& quantizer, size_t dim, faiss::MetricType metric) {
   T_CHECK_EQ(quantizer.d, dim) << "the RaBitQ codes are of another dimension than the index";
   T_CHECK_EQ(quantizer.metric_type, metric) << "the RaBitQ codes are for another metric";
-  T_CHECK(quantizer.nb_bits >= 1 && quantizer.nb_bits <= 9)
+  T_CHECK(quantizer.nb_bits >= 1 && quantizer.nb_bits <= kMaxRaBitQBits)
       << "invalid RaBitQ bits " << static_cast<int>(quantizer.nb_bits);
   T_CHECK_EQ(quantizer.code_size, quantizer.compute_code_size(dim, quantizer.nb_bits))
       << "the RaBitQ codes are not of the size they need";

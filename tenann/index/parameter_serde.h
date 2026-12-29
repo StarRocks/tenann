@@ -144,6 +144,7 @@ inline void FetchParameters(const IndexMeta& meta, FaissIvfRaBitQIndexParams* ou
 inline void FetchParameters(const IndexMeta& meta, FaissIvfRaBitQSearchParams* out_params) {
   GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, nprobe);
   GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, max_codes);
+  GET_OPTIONAL_SEARCH_PARAM_TO(meta, *out_params, rabitq_query_bits);
 
   out_params->Validate();
 }
