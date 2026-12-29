@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -268,13 +269,15 @@ bool WeightsAlike(const std::vector<float>& s) {
   return wmed > 0 && wmax <= 16.0f * wmed;
 }
 
-// Ranges far beyond any embedding (1e30 rows) would overflow the folded multipliers and their int16 scale; faiss
-// keeps those.
-bool RangesFinite(const faiss::IndexScalarQuantizer& sq) {
-  for (float v : sq.sq.trained) {
+// Ranges far from any embedding would overflow the folded multipliers and their int16 scale (1e30 rows), or, with
+// every range tiny (1e-20 rows), take them below the smallest normal float: the scale becomes 0, and the multipliers
+// divided by it anything. faiss keeps those.
+bool RangesFoldable(const faiss::IndexScalarQuantizer& sq) {
+  const std::vector<float>& trained = sq.sq.trained;  // vmin of every dimension, then vdiff
+  for (float v : trained) {
     if (!std::isfinite(v) || std::fabs(v) > 1e12f) return false;
   }
-  return true;
+  return *std::max_element(trained.begin() + trained.size() / 2, trained.end()) >= 1e-12f;
 }
 
 struct FoldedSq8Computer final : faiss::FlatCodesDistanceComputer {
@@ -654,7 +657,7 @@ struct FoldedSq4Storage final : faiss::IndexScalarQuantizer {
 // SQ4 runs only the int16 kernels, so it folds only where the dimension weights are alike.
 faiss::IndexScalarQuantizer* MakeFoldedSq4(faiss::IndexScalarQuantizer* sq, bool has_avx512) {
   if ((sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
-      sq->d % 32 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFinite(*sq)) {
+      sq->d % 32 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFoldable(*sq)) {
     return nullptr;
   }
   std::vector<float> s(sq->d);
@@ -663,7 +666,7 @@ faiss::IndexScalarQuantizer* MakeFoldedSq4(faiss::IndexScalarQuantizer* sq, bool
   // Moved, not copied: the copy below sees empty codes, then takes them.
   decltype(sq->codes) codes;
   std::swap(codes, sq->codes);
-  auto* folded = new FoldedSq4Storage(*sq, has_avx512 && sq->d % 64 == 0);
+  auto folded = std::make_unique<FoldedSq4Storage>(*sq, has_avx512 && sq->d % 64 == 0);
   std::swap(folded->codes, codes);
   folded->LazyNorms();
   static std::atomic<bool> logged{false};
@@ -671,7 +674,7 @@ faiss::IndexScalarQuantizer* MakeFoldedSq4(faiss::IndexScalarQuantizer* sq, bool
     T_LOG(INFO) << "tenann: HNSW over SQ4 codes compared with the query folded into the code ranges ("
                 << (folded->wide ? "AVX-512" : "AVX2") << ")";
   }
-  return folded;
+  return folded.release();
 }
 
 faiss::IndexHNSW* UnwrapHnsw(faiss::Index* index) {
@@ -708,20 +711,20 @@ faiss::IndexScalarQuantizer* MakeFoldedSq(faiss::IndexScalarQuantizer* sq) {
   if (sq->sq.qtype == faiss::ScalarQuantizer::QT_4bit) return MakeFoldedSq4(sq, has_avx512);
   if (sq->sq.qtype != faiss::ScalarQuantizer::QT_8bit ||
       (sq->metric_type != faiss::METRIC_INNER_PRODUCT && sq->metric_type != faiss::METRIC_L2) || !sq->is_trained ||
-      sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFinite(*sq)) {
+      sq->d % 16 != 0 || sq->sq.trained.size() != 2 * sq->d || !RangesFoldable(*sq)) {
     return nullptr;
   }
   // Moved, not copied: the copy below sees empty codes, then takes them.
   decltype(sq->codes) codes;
   std::swap(codes, sq->codes);
-  auto* folded = new FoldedSq8Storage(*sq, has_avx512 && sq->d % 32 == 0);
+  auto folded = std::make_unique<FoldedSq8Storage>(*sq, has_avx512 && sq->d % 32 == 0);
   std::swap(folded->codes, codes);
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true)) {
     T_LOG(INFO) << "tenann: HNSW over SQ8 codes compared with the query folded into the code ranges ("
                 << (folded->wide ? "AVX-512" : "AVX2") << ")";
   }
-  return folded;
+  return folded.release();
 }
 
 void FoldSq8Storage(faiss::Index* index) {

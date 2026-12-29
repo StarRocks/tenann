@@ -137,6 +137,12 @@ inline void FetchParameters(const IndexMeta& meta, IndexWriterOptions* out_param
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, write_index_cache);
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, hnsw_int8_build);
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, emeans_epochs);
+  GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, pipnn_fanout);
+  GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, pipnn_candidates);
+  GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, pipnn_min_rows);
+  out_params->pipnn_requested = meta.index_writer_options().contains("pipnn_fanout") &&
+                                meta.index_writer_options().contains("pipnn_candidates") &&
+                                out_params->pipnn_fanout > 0 && out_params->pipnn_candidates > 0;
   if (meta.index_writer_options().contains("custom_cache_key")) {
     out_params->custom_cache_key = meta.index_writer_options()["custom_cache_key"];
   }

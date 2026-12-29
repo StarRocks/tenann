@@ -98,7 +98,80 @@ diff --git a/faiss/CMakeLists.txt b/faiss/CMakeLists.txt
 diff --git a/faiss/IndexHNSW.cpp b/faiss/IndexHNSW.cpp
 --- a/faiss/IndexHNSW.cpp
 +++ b/faiss/IndexHNSW.cpp
-@@ -789,7 +789,8 @@
+@@ -146,15 +146,20 @@
+                         order[j + rng2.rand_int(static_cast<int>(i1 - j))]);
+             }
+ 
+-            bool interrupt = false;
++            std::exception_ptr ex;
++            std::atomic<bool> interrupt{false};
+ 
+ #pragma omp parallel if (i1 > i0 + 100)
+             {
+-                std::unique_ptr<VisitedTable> vt =
+-                        VisitedTable::create(ntotal, hnsw.use_visited_hashset);
+-
+-                std::unique_ptr<DistanceComputer> dis(
+-                        storage_distance_computer(index_hnsw.storage));
++                std::unique_ptr<VisitedTable> vt;
++                std::unique_ptr<DistanceComputer> dis;
++                try {
++                    vt = VisitedTable::create(
++                            ntotal, hnsw.use_visited_hashset);
++                    dis.reset(storage_distance_computer(index_hnsw.storage));
++                } catch (...) {
++                    omp_capture_exception(ex, [&] { interrupt = true; });
++                }
+                 bool do_display = verbose && omp_get_thread_num() == 0;
+                 size_t prev_display = 0;
+                 size_t counter = 0;
+@@ -164,21 +169,26 @@
+                 // too large when (i1 - i0) / num_threads >> 1
+ #pragma omp for schedule(static)
+                 for (int64_t i = i0; i < i1; i++) {
+-                    storage_idx_t pt_id = order[i];
+-                    dis->set_query(x + (pt_id - n0) * d);
+-
+                     // cannot break
+-                    if (interrupt) {
++                    if (interrupt.load(std::memory_order_relaxed)) {
+                         continue;
+                     }
+ 
+-                    hnsw.add_with_locks(
+-                            *dis,
+-                            pt_level,
+-                            pt_id,
+-                            locks,
+-                            *vt,
+-                            index_hnsw.keep_max_size_level0 && (pt_level == 0));
++                    try {
++                        storage_idx_t pt_id = order[i];
++                        dis->set_query(x + (pt_id - n0) * d);
++                        hnsw.add_with_locks(
++                                *dis,
++                                pt_level,
++                                pt_id,
++                                locks,
++                                *vt,
++                                index_hnsw.keep_max_size_level0 &&
++                                        (pt_level == 0));
++                    } catch (...) {
++                        omp_capture_exception(ex, [&] { interrupt = true; });
++                        continue;
++                    }
+ 
+                     if (do_display && i - i0 > prev_display + 10000) {
+                         prev_display = i - i0;
+@@ -193,6 +203,7 @@
+                     counter++;
+                 }
+             }
++            omp_rethrow_if_exception(ex);
+             if (interrupt) {
+                 FAISS_THROW_MSG("computation interrupted");
+             }
+@@ -789,7 +800,8 @@
  
  void IndexHNSWPQ::train(idx_t n, const float* x) {
      IndexHNSW::train(n, x);
@@ -137,6 +210,111 @@ diff --git a/faiss/impl/AuxIndexStructures.h b/faiss/impl/AuxIndexStructures.h
      static void check();
  
      /// same as check() but return true if is interrupted instead of
+diff --git a/faiss/impl/ClusteringHelpers.cpp b/faiss/impl/ClusteringHelpers.cpp
+--- a/faiss/impl/ClusteringHelpers.cpp
++++ b/faiss/impl/ClusteringHelpers.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <faiss/Index.h>
+ #include <faiss/impl/FaissAssert.h>
++#include <faiss/impl/FaissException.h>
+ #include <faiss/utils/random.h>
+ 
+ namespace faiss {
+@@ -116,8 +117,9 @@
+ 
+     size_t line_size = codec ? codec->sa_code_size() : d * sizeof(float);
+ 
++    std::exception_ptr ex;
+ #pragma omp parallel
+-    {
++    try {
+         int nt = omp_get_num_threads();
+         int rank = omp_get_thread_num();
+ 
+@@ -156,7 +158,10 @@
+                 }
+             }
+         }
++    } catch (...) {
++        omp_capture_exception(ex);
+     }
++    omp_rethrow_if_exception(ex);
+ 
+ #pragma omp parallel for
+     for (idx_t ci = 0; ci < static_cast<idx_t>(k); ci++) {
+diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
+--- a/faiss/impl/HNSW.cpp
++++ b/faiss/impl/HNSW.cpp
+@@ -579,6 +579,27 @@
+     call(vts);
+ }
+ 
++/// Holds the lock of a node until unlock() or a throw: one that stays held
++/// after a throw hangs the threads that wait for it.
++struct NodeLock {
++    LockVector& locks;
++    storage_idx_t node;
++    bool held = true;
++    NodeLock(LockVector& locks_in, storage_idx_t node_in)
++            : locks(locks_in), node(node_in) {
++        locks.lock(node);
++    }
++    void unlock() {
++        locks.unlock(node);
++        held = false;
++    }
++    ~NodeLock() {
++        if (held) {
++            locks.unlock(node);
++        }
++    }
++};
++
+ /// Templated implementation of `HNSW::add_links_starting_from`.
+ template <class C>
+ void add_links_starting_from_impl(
+@@ -612,13 +633,19 @@
+     }
+ 
+     locks.unlock(pt_id);
++    // The caller holds it again on the way out, also when a link throws.
++    struct Relock {
++        LockVector& locks;
++        storage_idx_t node;
++        ~Relock() {
++            locks.lock(node);
++        }
++    } relock{locks, pt_id};
+     for (storage_idx_t other_id : neighbors_to_add) {
+-        locks.lock(other_id);
++        NodeLock other_lock(locks, other_id);
+         add_link_tpl<C>(
+                 hnsw, ptdis, other_id, pt_id, level, keep_max_size_level0);
+-        locks.unlock(other_id);
+     }
+-    locks.lock(pt_id);
+ }
+ 
+ } // namespace
+@@ -812,7 +839,7 @@
+         return;
+     }
+ 
+-    locks.lock(pt_id);
++    NodeLock pt_lock(locks, pt_id);
+ 
+     int level = hnsw.max_level; // level at which we start adding neighbors
+     float d_nearest = ptdis(nearest);
+@@ -835,7 +862,7 @@
+                 keep_max_size_level0);
+     }
+ 
+-    locks.unlock(pt_id);
++    pt_lock.unlock();
+ 
+ #pragma omp critical
+     {
 diff --git a/faiss/impl/ProductQuantizer.cpp b/faiss/impl/ProductQuantizer.cpp
 --- a/faiss/impl/ProductQuantizer.cpp
 +++ b/faiss/impl/ProductQuantizer.cpp
@@ -201,7 +379,31 @@ diff --git a/faiss/impl/ProductQuantizer.cpp b/faiss/impl/ProductQuantizer.cpp
          }
  
      } else {
-@@ -821,20 +845,43 @@
+@@ -422,10 +446,21 @@
+ 
+     int64_t n_signed = n;
+     if (dsub < 16) { // simple direct computation
++        std::exception_ptr ex;
++        std::atomic<bool> interrupt{false};
+ 
+ #pragma omp parallel for
+-        for (int64_t i = 0; i < n_signed; i++)
+-            compute_code(x + i * d, codes + i * code_size);
++        for (int64_t i = 0; i < n_signed; i++) {
++            if (interrupt.load(std::memory_order_relaxed)) {
++                continue;
++            }
++            try {
++                compute_code(x + i * d, codes + i * code_size);
++            } catch (...) {
++                omp_capture_exception(ex, [&] { interrupt = true; });
++            }
++        }
++        omp_rethrow_if_exception(ex);
+ 
+     } else { // worthwhile to use BLAS
+         std::unique_ptr<float[]> dis_tables(new float[n * ksub * M]);
+@@ -821,20 +856,43 @@
  }
  
  void ProductQuantizer::compute_sdc_table() {
