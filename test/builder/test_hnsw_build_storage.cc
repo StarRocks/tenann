@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -814,22 +815,23 @@ TEST_F(HnswBuildStorageTest, Int8BuildGoesOnInFloatWithoutRoomForItsCopy) {
 }
 
 // Every SIMD kernel this CPU has must give the scalar result exactly: tails of every width, codes
-// at 0 and 255, and dimensions past the 8192-dim point where the int32 lanes are folded.
+// at 0 and 255, and dimensions past the 8192-dim point where the int32 lanes are folded. At the
+// last one a 32-bit lane that was never folded overflows.
 TEST_F(HnswBuildStorageTest, Int8KernelsMatchScalar) {
   std::mt19937 rng(3);
   std::uniform_int_distribution<int> byte(0, 255);
-  for (size_t d : {1, 15, 16, 17, 31, 32, 33, 37, 64, 768, 1000, 16391}) {
+  for (size_t d : {1, 15, 16, 17, 31, 32, 33, 37, 48, 56, 64, 768, 1000, 16391, 600017}) {
     std::vector<std::vector<uint8_t>> rows(5, std::vector<uint8_t>(d));
     for (auto& r : rows)
       for (auto& x : r) x = static_cast<uint8_t>(byte(rng));
     std::fill(rows[1].begin(), rows[1].end(),
               255);  // largest per-dimension term against rows[0]...
-    std::fill(rows[0].begin(), rows[0].begin() + d / 2, 0);
+    std::fill(rows[0].begin(), rows[0].begin() + (d > 100000 ? d : d / 2), 0);
     const uint8_t* y[4] = {rows[1].data(), rows[2].data(), rows[3].data(), rows[4].data()};
     int64_t want_one, want_four[4];
     ASSERT_TRUE(
         hnsw_build_internal::L2U8WithLevel("scalar", rows[0].data(), y, d, &want_one, want_four));
-    for (const char* level : {"avx2", "avx512"}) {
+    for (const char* level : {"avx2", "avx512", "neon", "dotprod"}) {
       int64_t one, four[4];
       if (!hnsw_build_internal::L2U8WithLevel(level, rows[0].data(), y, d, &one, four)) continue;
       SCOPED_TRACE(std::string(level) + " d=" + std::to_string(d));
@@ -838,6 +840,23 @@ TEST_F(HnswBuildStorageTest, Int8KernelsMatchScalar) {
     }
   }
 }
+
+#if defined(__aarch64__) && defined(__linux__)
+// The kernel test above skips a level this CPU lacks, so a check that wrongly said no would go
+// unseen. NEON is on every arm64 CPU; the dot products are where the kernel lists them.
+TEST_F(HnswBuildStorageTest, Arm64KernelsFollowTheCpu) {
+  std::ifstream cpuinfo("/proc/cpuinfo");
+  std::string line;
+  while (std::getline(cpuinfo, line) && line.rfind("Features", 0) != 0) {
+  }
+  if (line.rfind("Features", 0) != 0) GTEST_SKIP() << "no feature list in /proc/cpuinfo";
+  const uint8_t x[16] = {1}, *y[4] = {x, x, x, x};
+  int64_t one, four[4];
+  EXPECT_TRUE(hnsw_build_internal::L2U8WithLevel("neon", x, y, 16, &one, four));
+  EXPECT_EQ(hnsw_build_internal::L2U8WithLevel("dotprod", x, y, 16, &one, four),
+            (line + " ").find(" asimddp ") != std::string::npos);
+}
+#endif
 
 // Without custom row ids the rows go below the L2Norm transform only, with no IDMap. Two flushes
 // with nothing built in between (threshold 0), the first batch given as variable-length arrays,

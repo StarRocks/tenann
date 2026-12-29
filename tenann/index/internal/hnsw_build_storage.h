@@ -114,8 +114,9 @@ class HnswBuildStorage : public faiss::IndexFlat {
 };
 
 namespace hnsw_build_internal {
-/// Squared L2 over 8-bit codes with the kernel of |level| ("scalar", "avx2", "avx512"), one
-/// candidate and four at once. Returns false when this CPU lacks the level. For tests.
+/// Squared L2 over 8-bit codes with the kernel of |level| ("scalar", "avx2", "avx512", "neon",
+/// "dotprod"), one candidate and four at once. Returns false when this CPU lacks the level. For
+/// tests.
 bool L2U8WithLevel(const char* level, const uint8_t* q, const uint8_t* const* y, size_t d,
                    int64_t* one, int64_t* four);
 }  // namespace hnsw_build_internal
