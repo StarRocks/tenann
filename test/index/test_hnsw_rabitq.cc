@@ -253,7 +253,7 @@ TEST(HnswRaBitQTest, CorruptCodesAreRefused) {
     EXPECT_THROW(SearcherOn(meta, built), Error);
   };
   expect_refused([](auto* s) { s->rabitq.metric_type = faiss::METRIC_INNER_PRODUCT; });
-  expect_refused([](auto* s) { s->rabitq.metric_type = static_cast<faiss::MetricType>(77); });
+  expect_refused([](auto* s) { s->rabitq.metric_type = faiss::METRIC_Lp; });
   expect_refused([](auto* s) { s->rabitq.code_size += 8; });
   expect_refused([](auto* s) { s->code_size += 8; });
   expect_refused([](auto* s) { s->codes.resize(s->codes.size() - 1); });

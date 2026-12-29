@@ -284,7 +284,7 @@ TEST(IvfRaBitQTest, CorruptCodesAreRefused) {
   auto* transform = static_cast<faiss::IndexPreTransform*>(built->index_raw());
   auto* ivf = dynamic_cast<faiss::IndexIVFRaBitQ*>(transform->index);
   const auto good = ivf->rabitq;
-  for (auto metric : {faiss::METRIC_INNER_PRODUCT, static_cast<faiss::MetricType>(77)}) {
+  for (auto metric : {faiss::METRIC_INNER_PRODUCT, faiss::METRIC_Lp}) {
     ivf->rabitq.metric_type = metric;
     EXPECT_THROW(SearcherOn(meta, built), Error);
     // As written to a file, and read by list, too.
