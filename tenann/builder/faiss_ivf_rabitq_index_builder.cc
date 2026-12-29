@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <numeric>
 #include <vector>
 
 #include "faiss/Clustering.h"
@@ -45,8 +44,9 @@ namespace tenann {
 
 namespace {
 
-// The factor that brings unit centroids nearest to their rows: the mean inner product of a row and
-// its centroid, over an even selection of the n rows. One factor for all centroids changes neither
+// The factor that brings unit centroids near their rows: the median inner product of a row and its
+// centroid, over an even selection of the n rows. The mean would be nearest for rows of like
+// lengths, but a single very long row could move it. One factor for all centroids changes neither
 // the list a row goes to nor the lists a query probes, as both compare inner products.
 float CentroidScale(size_t dim, const std::vector<float>& centroids, size_t n, const float* x) {
   constexpr size_t kMaxRows = 4096;
@@ -58,9 +58,10 @@ float CentroidScale(size_t dim, const std::vector<float>& centroids, size_t n, c
   ParallelSearchFlat index(dim, faiss::METRIC_INNER_PRODUCT);
   index.add(centroids.size() / dim, centroids.data());
   index.search(m, rows.data(), 1, products.data(), labels.data());
-  const double mean = std::accumulate(products.begin(), products.end(), 0.0) / m;
+  std::nth_element(products.begin(), products.begin() + m / 2, products.end());
+  const float median = products[m / 2];
   // Rows that are all zero, or point away from every centroid, leave the centroids as they are.
-  return std::isfinite(mean) && mean > 0 ? static_cast<float>(mean) : 1.0f;
+  return std::isfinite(median) && median > 0 ? median : 1.0f;
 }
 
 }  // namespace

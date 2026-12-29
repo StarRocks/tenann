@@ -20,6 +20,12 @@
 // IVF-RaBitQ: what is built and written, that every way of reading it gives back the same index,
 // and that the candidates are good enough for a caller that re-ranks them on the original vectors.
 
+#include <unistd.h>
+
+#include <fstream>
+#include <iterator>
+
+#include "faiss/index_io.h"
 #include "tenann/index/internal/parallel_flat.h"
 #include "test/index/rabitq_test_util.h"
 
@@ -212,9 +218,141 @@ TEST(IvfRaBitQTest, CentroidsCanComeFromEmeans) {
   }
 }
 
+TEST(IvfRaBitQTest, TheLengthOfAnInnerProductQueryDoesNotMatter) {
+  ExpectSameResultsAtAnyQueryLength(IvfMeta(kVariants[1]));
+}
+
+TEST(IvfRaBitQTest, OnlyFiniteRowsAreFound) {
+  for (const Variant& v : kVariants) {
+    SCOPED_TRACE(v.name);
+    ExpectOnlyFiniteRowsAreFound(IvfMeta(v), v);
+  }
+}
+
+// By inner product the centroids are brought to the length of the rows, not of the longest one.
+TEST(IvfRaBitQTest, OneVeryLongRowDoesNotSpoilTheOthers) {
+  const auto meta = IvfMeta(kVariants[1]);
+  const auto clean = MakeDataset(false);
+  auto d = clean;
+  for (int j = 0; j < kDim; j++) d.base[j] *= 1e6f;
+  TempPath path("ivf_long_row"), clean_path("ivf_long_row_clean");
+  auto results = SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * 3);
+  auto clean_results =
+      SearchAll(SearcherOn(meta, Build(meta, clean, true, clean_path.str())).get(), clean, kK * 3);
+  EXPECT_GE(RerankRecall(results, d, MetricType::kInnerProduct, true),
+            RerankRecall(clean_results, clean, MetricType::kInnerProduct, true) - 0.1);
+}
+
+TEST(IvfRaBitQTest, ConcurrentSearchesAgree) {
+  for (bool by_list : {false, true}) {
+    auto meta = IvfMeta(kVariants[1]);
+    meta.index_reader_options()["cache_index_block"] = by_list;
+    ExpectConcurrentSearchesAgree(meta);
+  }
+}
+
+// Read by list, the lists are read long after the file was opened: one that ends too early has to
+// be refused then.
+TEST(IvfRaBitQTest, ATruncatedFileIsRefused) {
+  auto meta = IvfMeta(kVariants[0]);
+  const auto d = MakeDataset(false);
+  TempPath path("ivf_truncated");
+  Build(meta, d, true, path.str());
+  FILE* f = fopen(path.str().c_str(), "rb");
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fclose(f);
+  for (long cut : {1, 100, 1500, 6000}) {
+    size -= cut;
+    ASSERT_EQ(truncate(path.str().c_str(), size), 0);
+    for (bool by_list : {false, true}) {
+      meta.index_reader_options()["cache_index_block"] = by_list;
+      EXPECT_ANY_THROW(ReadWith(meta, path.str(), nullptr)) << cut << by_list;
+      EXPECT_ANY_THROW(
+          ReadWith(meta, path.str(), std::make_shared<MemoryFileReader>(path.str(), false)))
+          << cut << by_list;
+    }
+  }
+}
+
+// faiss searches with these fields as they come from the file.
+TEST(IvfRaBitQTest, CorruptCodesAreRefused) {
+  auto meta = IvfMeta(kVariants[0]);
+  const auto d = MakeDataset(false);
+  TempPath path("ivf_corrupt"), corrupt_path("ivf_corrupt_written");
+  auto built = Build(meta, d, true, path.str());
+  auto* transform = static_cast<faiss::IndexPreTransform*>(built->index_raw());
+  auto* ivf = dynamic_cast<faiss::IndexIVFRaBitQ*>(transform->index);
+  const auto good = ivf->rabitq;
+  for (auto metric : {faiss::METRIC_INNER_PRODUCT, static_cast<faiss::MetricType>(77)}) {
+    ivf->rabitq.metric_type = metric;
+    EXPECT_THROW(SearcherOn(meta, built), Error);
+    // As written to a file, and read by list, too.
+    faiss::write_index(transform, corrupt_path.str().c_str());
+    auto by_list = meta;
+    by_list.index_reader_options()["cache_index_block"] = true;
+    EXPECT_ANY_THROW(SearcherOn(by_list, ReadWith(by_list, corrupt_path.str(), nullptr)));
+    ivf->rabitq = good;
+  }
+  ivf->rabitq.code_size += 8;
+  EXPECT_THROW(SearcherOn(meta, built), Error);
+  ivf->rabitq = good;
+  // A chain whose dimensions do not follow from one another would write past the end of a query.
+  auto* rotation = transform->chain.back();
+  rotation->d_out *= 2;
+  EXPECT_THROW(SearcherOn(meta, built), Error);
+  rotation->d_out /= 2;
+  transform->d /= 2;
+  EXPECT_THROW(SearcherOn(meta, built), Error);
+  transform->d *= 2;
+  // Written without its lists.
+  auto* lists = ivf->invlists;
+  ivf->invlists = nullptr;
+  EXPECT_THROW(SearcherOn(meta, built), Error);
+  ivf->invlists = lists;
+  EXPECT_NO_THROW(SearcherOn(meta, built));
+}
+
+// The header of the lists, as the list-by-list reader reads it: "ilar", the number of lists, the
+// code size, "full" and the vector of the list sizes.
+TEST(IvfRaBitQTest, ACorruptListHeaderIsRefused) {
+  auto meta = IvfMeta(kVariants[0]);
+  meta.index_reader_options()["cache_index_block"] = true;
+  const auto d = MakeDataset(false);
+  TempPath path("ivf_list_header"), corrupt_path("ivf_list_header_corrupt");
+  Build(meta, d, true, path.str());
+  std::ifstream in(path.str(), std::ios::binary);
+  const std::string good((std::istreambuf_iterator<char>(in)), {});
+  const size_t header = good.find("ilar");
+  ASSERT_NE(header, std::string::npos);
+  ASSERT_EQ(good.compare(header + 20, 4, "full"), 0);
+  auto expect_refused = [&](const std::string& bytes) {
+    std::ofstream(corrupt_path.str(), std::ios::binary) << bytes;
+    EXPECT_ANY_THROW(ReadWith(meta, corrupt_path.str(), nullptr));
+    EXPECT_ANY_THROW(ReadWith(meta, corrupt_path.str(),
+                              std::make_shared<MemoryFileReader>(corrupt_path.str(), false)));
+  };
+  // With its row id, a code of this size takes 2^64 bytes, which is 0.
+  std::string bytes = good;
+  const uint64_t code_size = -sizeof(int64_t);
+  bytes.replace(header + 12, 8, reinterpret_cast<const char*>(&code_size), 8);
+  expect_refused(bytes);
+  // Pairs of a list and its size, but only half of one.
+  bytes = good;
+  const uint64_t half_a_pair[] = {1, 0};
+  bytes.replace(header + 20, 4, "sprs");
+  bytes.replace(header + 24, 16, reinterpret_cast<const char*>(half_a_pair), 16);
+  expect_refused(bytes);
+}
+
 // Wherever Flush() runs out of memory, on a thread that adds rows to their lists too, it ends in an
 // exception.
-TEST(IvfRaBitQTest, NoMemoryEndsInAnException) { ExpectNoMemoryThrows(IvfMeta(kVariants[2])); }
+TEST(IvfRaBitQTest, NoMemoryEndsInAnException) {
+  ExpectNoMemoryThrows(IvfMeta(kVariants[2]));
+  auto meta = IvfMeta(kVariants[1]);
+  meta.index_writer_options()["emeans_epochs"] = 3;
+  ExpectNoMemoryThrows(meta);
+}
 
 TEST(IvfRaBitQTest, FewerRowsThanListsFailTheFlush) {
   const auto meta = IvfMeta(kVariants[0]);

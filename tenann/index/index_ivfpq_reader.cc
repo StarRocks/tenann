@@ -126,6 +126,7 @@ static void read_ArrayInvertedLists_sizes(IOReader* f, std::vector<size_t>& size
   } else if (list_type == fourcc("sprs")) {
     std::vector<size_t> idsizes;
     READVECTOR(idsizes);
+    FAISS_THROW_IF_NOT(idsizes.size() % 2 == 0);
     for (size_t j = 0; j < idsizes.size(); j += 2) {
       FAISS_THROW_IF_NOT(idsizes[j] < sizes.size());
       sizes[idsizes[j]] = idsizes[j + 1];
@@ -244,6 +245,7 @@ Index* read_ivf_rabitq_with_block_cache(IOReader* f, tenann::IndexCache* index_c
   read_index_header(index_pt.get(), f);
   int nt;
   READ1(nt);
+  FAISS_THROW_IF_NOT_FMT(nt >= 1, "invalid transform chain length %d", nt);
   for (int i = 0; i < nt; i++) {
     index_pt->chain.push_back(read_VectorTransform(f));
   }
@@ -462,6 +464,17 @@ BlockCacheInvertedListsIOHook::BlockCacheInvertedListsIOHook(tenann::IndexCache*
     : InvertedListsIOHook("ilbc", typeid(BlockCacheInvertedLists).name()),
       index_cache(index_cache) {}
 
+// Only the list sizes are read with the header. Without this check a list cut off with the end of
+// its file would be read later, from beyond that end.
+static void CheckListFits(const BlockCacheInvertedLists& lists, size_t list_no) {
+  const auto& l = lists.lists[list_no];
+  FAISS_THROW_IF_NOT_FMT(
+      lists.one_entry_size > lists.code_size && l.offset <= lists.totsize &&
+          l.size <= (lists.totsize - l.offset) / lists.one_entry_size,
+      "%s is cut off or corrupt: list %zd of %zd rows at %zd does not fit in %zd bytes",
+      lists.filename.c_str(), list_no, l.size, l.offset, lists.totsize);
+}
+
 // Original local-file version
 InvertedLists* BlockCacheInvertedListsIOHook::read_ArrayInvertedLists(
     IOReader* f, int /* io_flags */, size_t nlist, size_t code_size,
@@ -499,6 +512,7 @@ InvertedLists* BlockCacheInvertedListsIOHook::read_ArrayInvertedLists(
     BlockCacheInvertedLists::List& l = ails->lists[i];
     l.size = l.capacity = sizes[i];
     l.offset = o;
+    CheckListFits(*ails, i);
     o += l.size * ails->one_entry_size;
 
     size_t aligned_offset = (l.offset / ails->block_size) * ails->block_size;
@@ -541,6 +555,7 @@ InvertedLists* BlockCacheInvertedListsIOHook::read_ArrayInvertedLists(
     BlockCacheInvertedLists::List& l = ails->lists[i];
     l.size = l.capacity = sizes[i];
     l.offset = o;
+    CheckListFits(*ails, i);
     o += l.size * ails->one_entry_size;
 
     // No block alignment needed for remote FS reads

@@ -557,7 +557,20 @@ diff --git a/faiss/impl/ProductQuantizer.h b/faiss/impl/ProductQuantizer.h
 diff --git a/faiss/impl/RaBitQUtils.cpp b/faiss/impl/RaBitQUtils.cpp
 --- a/faiss/impl/RaBitQUtils.cpp
 +++ b/faiss/impl/RaBitQUtils.cpp
-@@ -84,7 +84,7 @@
+@@ -79,12 +79,20 @@
+     constexpr float epsilon = std::numeric_limits<float>::epsilon();
+     constexpr float kConstEpsilon =
+             1.9f; // Error bound constant from RaBitQ paper
++    // A row that is not finite, or too long for its squared length, is as far
++    // as can be from every query. Factors that are not a number would put it at
++    // distance 0, before every other row.
++    if (!std::isfinite(norm_L2sqr)) {
++        SignBitFactorsWithError farthest{};
++        farthest.or_minus_c_l2sqr = std::numeric_limits<float>::infinity();
++        return farthest;
++    }
+     const float inv_d_sqrt =
+             (d == 0) ? 1.0f : (1.0f / std::sqrt(static_cast<float>(d)));
  
      const float sqrt_norm_L2 = std::sqrt(norm_L2sqr);
      const float inv_norm_L2 =

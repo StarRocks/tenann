@@ -50,6 +50,30 @@ const float* FaissIvfRaBitQAnnSearcher::TransformQuery(PrimitiveSeqView query_ve
                                  transformed);
 }
 
+float FaissIvfRaBitQAnnSearcher::ProbeLists(const float** x, size_t nprobe, ProbedLists* probed,
+                                            std::vector<float>* scaled) const {
+  const auto* ivf = static_cast<const faiss::IndexIVFRaBitQ*>(faiss_ivf_);
+  const size_t lists = std::min(nprobe, ivf->nlist);
+  T_CHECK_GT(lists, 0);
+  probed->ids.resize(lists);
+  probed->distances.resize(lists);
+  ivf->quantizer->search(ANN_SEARCHER_QUERY_COUNT, *x, lists, probed->distances.data(),
+                         probed->ids.data());
+  ivf->invlists->prefetch_lists(probed->ids.data(), static_cast<int>(lists));
+  if (physical_metric_ != MetricType::kInnerProduct || probed->ids[0] < 0) return 1.0f;
+
+  // For the nearest list, whose rows are the likeliest results. A query of another length probes
+  // the same lists.
+  std::vector<float> centroid(ivf->d);
+  ivf->quantizer->reconstruct(probed->ids[0], centroid.data());
+  const float scale = rabitq::InnerProductQueryScale(ivf->d, *x, centroid.data());
+  scaled->assign(*x, *x + ivf->d);
+  for (float& v : *scaled) v *= scale;
+  for (float& v : probed->distances) v *= scale;
+  *x = scaled->data();
+  return scale;
+}
+
 void FaissIvfRaBitQAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k,
                                           int64_t* result_ids, const IdFilter* id_filter) {
   std::vector<float> distances(k);
@@ -87,7 +111,17 @@ void FaissIvfRaBitQAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t
     std::vector<float> normalized;
     std::vector<float> transformed;
     const float* xt = TransformQuery(query_vector, &normalized, &transformed);
-    ivf->search(ANN_SEARCHER_QUERY_COUNT, xt, k, distances, result_ids, &faiss_search_parameters);
+    ProbedLists probed;
+    std::vector<float> scaled;
+    const float scale = ProbeLists(&xt, search_params_.nprobe, &probed, &scaled);
+    ivf->search_preassigned(ANN_SEARCHER_QUERY_COUNT, xt, k, probed.ids.data(),
+                            probed.distances.data(), distances, result_ids, /*store_pairs=*/false,
+                            &faiss_search_parameters);
+    if (scale != 1.0f) {
+      for (int64_t i = 0; i < k; i++) {
+        if (result_ids[i] >= 0) distances[i] /= scale;
+      }
+    }
     FinalizeScores(result_ids, distances, k, physical_metric_);
   }
   CATCH_FAISS_ERROR
@@ -139,7 +173,12 @@ void FaissIvfRaBitQAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float
     std::vector<float> transformed;
     const float* xt = TransformQuery(query_vector, &normalized, &transformed);
     faiss::RangeSearchResult results(ANN_SEARCHER_QUERY_COUNT);
-    ivf->range_search(ANN_SEARCHER_QUERY_COUNT, xt, radius, &results, &faiss_search_parameters);
+    ProbedLists probed;
+    std::vector<float> scaled;
+    const float scale = ProbeLists(&xt, search_params_.nprobe, &probed, &scaled);
+    ivf->range_search_preassigned(ANN_SEARCHER_QUERY_COUNT, xt, radius * scale, probed.ids.data(),
+                                  probed.distances.data(), &results, /*store_pairs=*/false,
+                                  &faiss_search_parameters);
 
     // The best `limit` results, best first, ties broken by id as IVF-SQ does.
     const int64_t num_results = results.lims[1];
@@ -167,7 +206,7 @@ void FaissIvfRaBitQAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float
     }
     for (int64_t i = 0; i < num_preserved; ++i) {
       (*result_ids)[i] = results.labels[indices[i]];
-      (*result_distances)[i] = results.distances[indices[i]];
+      (*result_distances)[i] = results.distances[indices[i]] / scale;
     }
     FinalizeScores(result_ids->data(), result_distances->data(), result_distances->size(),
                    physical_metric_);

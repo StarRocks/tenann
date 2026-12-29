@@ -20,6 +20,8 @@
 // HNSW over RaBitQ codes: what is built and written, that a read gives back the same index, and
 // that the candidates are good enough for a caller that re-ranks them on the original vectors.
 
+#include <functional>
+
 #include "test/index/rabitq_test_util.h"
 
 namespace tenann {
@@ -220,6 +222,43 @@ TEST(HnswRaBitQTest, TheGraphCanComeFromPipnn) {
     EXPECT_GE(RerankRecall(SearchAll(searcher.get(), d, kK * kKFactor), d, v.metric, true),
               RerankRecall(inserted, d, v.metric, true) - 0.03);
   }
+}
+
+TEST(HnswRaBitQTest, TheLengthOfAnInnerProductQueryDoesNotMatter) {
+  ExpectSameResultsAtAnyQueryLength(HnswMeta(kVariants[1]));
+}
+
+TEST(HnswRaBitQTest, OnlyFiniteRowsAreFound) {
+  for (const Variant& v : kVariants) {
+    SCOPED_TRACE(v.name);
+    ExpectOnlyFiniteRowsAreFound(HnswMeta(v), v);
+  }
+}
+
+TEST(HnswRaBitQTest, ConcurrentSearchesAgree) {
+  ExpectConcurrentSearchesAgree(HnswMeta(kVariants[1]));
+  ExpectConcurrentSearchesAgree(HnswMeta(kVariants[2]));
+}
+
+// faiss searches with these fields as they come from the file.
+TEST(HnswRaBitQTest, CorruptCodesAreRefused) {
+  const auto meta = HnswMeta(kVariants[0]);
+  const auto d = MakeDataset(false, 500);
+  auto expect_refused = [&](const std::function<void(faiss::IndexRaBitQ*)>& corrupt) {
+    TempPath path("hnsw_corrupt");
+    auto built = Build(meta, d, false, path.str());
+    auto* transform = static_cast<faiss::IndexPreTransform*>(built->index_raw());
+    auto* hnsw = dynamic_cast<faiss::IndexHNSW*>(transform->index);
+    corrupt(dynamic_cast<faiss::IndexRaBitQ*>(hnsw->storage));
+    EXPECT_THROW(SearcherOn(meta, built), Error);
+  };
+  expect_refused([](auto* s) { s->rabitq.metric_type = faiss::METRIC_INNER_PRODUCT; });
+  expect_refused([](auto* s) { s->rabitq.metric_type = static_cast<faiss::MetricType>(77); });
+  expect_refused([](auto* s) { s->rabitq.code_size += 8; });
+  expect_refused([](auto* s) { s->code_size += 8; });
+  expect_refused([](auto* s) { s->codes.resize(s->codes.size() - 1); });
+  expect_refused([](auto* s) { s->center.resize(3); });
+  expect_refused([](auto* s) { s->rabitq.nb_bits = 0; });
 }
 
 // Wherever Flush() runs out of memory, on a thread that encodes rows too, it ends in an exception.

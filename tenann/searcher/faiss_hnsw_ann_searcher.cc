@@ -25,6 +25,7 @@
 
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
+#include "faiss/IndexRaBitQ.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/MetricType.h"
 #include "faiss/impl/DistanceComputer.h"
@@ -356,10 +357,17 @@ void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, i
       const float* xt = rabitq::ApplyChainToOne(
           *reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_), x,
           &transform_scratch);
+      std::vector<float> scaled;
+      const float scale = ScaleRaBitQQuery(&xt, &scaled);
       // search through the transformed vector
+      auto* scores = reinterpret_cast<float*>(result_distances);
       reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_)
-          ->search(ANN_SEARCHER_QUERY_COUNT, xt, k, reinterpret_cast<float*>(result_distances),
-                   result_ids, &faiss_search_parameters);
+          ->search(ANN_SEARCHER_QUERY_COUNT, xt, k, scores, result_ids, &faiss_search_parameters);
+      if (scale != 1.0f) {
+        for (int64_t i = 0; i < k; i++) {
+          if (result_ids[i] >= 0) scores[i] /= scale;
+        }
+      }
     } else {
       reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_)
           ->search(ANN_SEARCHER_QUERY_COUNT, x, k, reinterpret_cast<float*>(result_distances),
@@ -378,6 +386,16 @@ void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, i
     FinalizeScores(result_ids, reinterpret_cast<float*>(result_distances), k, physical_metric_);
   }
   CATCH_FAISS_ERROR
+}
+
+float FaissHnswAnnSearcher::ScaleRaBitQQuery(const float** x, std::vector<float>* scaled) const {
+  if (rabitq_center_ == nullptr || physical_metric_ != MetricType::kInnerProduct) return 1.0f;
+  const size_t dim = reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_)->d;
+  const float scale = rabitq::InnerProductQueryScale(dim, *x, rabitq_center_);
+  scaled->assign(*x, *x + dim);
+  for (float& v : *scaled) v *= scale;
+  *x = scaled->data();
+  return scale;
 }
 
 void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float range, int64_t limit,
@@ -441,10 +459,15 @@ void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float rang
       const float* xt = rabitq::ApplyChainToOne(
           *reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_), x,
           &transform_scratch);
+      std::vector<float> scaled;
+      const float scale = ScaleRaBitQQuery(&xt, &scaled);
       // Search with the transformed vector
       detail::IndexHnswRangeSearch(*reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_),
-                                   ANN_SEARCHER_QUERY_COUNT, xt, radius, limit, result_ids,
+                                   ANN_SEARCHER_QUERY_COUNT, xt, radius * scale, limit, result_ids,
                                    result_distances, &faiss_search_parameters);
+      if (scale != 1.0f) {
+        for (float& score : *result_distances) score /= scale;
+      }
     } else {
       // Search with the raw vector
       detail::IndexHnswRangeSearch(*reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_),
@@ -500,6 +523,20 @@ void FaissHnswAnnSearcher::OnIndexLoaded() {
       << "HNSW metric does not match its storage metric";
   physical_metric_ = FromFaissMetric(hnsw->storage->metric_type);
   ValidateLoadedMetric(static_cast<MetricType>(common_params_.metric_type), physical_metric_);
+  rabitq_center_ = nullptr;
+  if (const auto* rabitq = dynamic_cast<const faiss::IndexRaBitQ*>(hnsw->storage)) {
+    rabitq::CheckQuantizer(rabitq->rabitq, hnsw->d, hnsw->metric_type);
+    T_CHECK_EQ(rabitq->d, hnsw->d);
+    T_CHECK_EQ(rabitq->ntotal, hnsw->ntotal);
+    T_CHECK_EQ(rabitq->code_size, rabitq->rabitq.code_size);
+    T_CHECK_EQ(rabitq->codes.size(), rabitq->ntotal * rabitq->code_size)
+        << "the RaBitQ codes are not those of the rows";
+    if (rabitq->ntotal > 0) {
+      T_CHECK_EQ(rabitq->center.size(), static_cast<size_t>(rabitq->d))
+          << "the center of the RaBitQ codes is of another dimension";
+      rabitq_center_ = rabitq->center.data();
+    }
+  }
   cosine_l2_error_ = 0.0f;
   if (NeedsL2ToCosine(static_cast<MetricType>(common_params_.metric_type), physical_metric_)) {
     // An index that never got a row is untrained: it has no ranges, and no codes to correct.

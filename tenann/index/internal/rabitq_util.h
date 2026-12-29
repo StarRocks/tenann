@@ -25,9 +25,12 @@
 #include <memory>
 #include <vector>
 
+#include "faiss/MetricType.h"
+
 namespace faiss {
 struct HadamardRotation;
 struct IndexPreTransform;
+struct RaBitQuantizer;
 }  // namespace faiss
 
 namespace tenann {
@@ -56,12 +59,24 @@ void RotateOne(const faiss::HadamardRotation& rotation, const float* x, float* o
 const float* ApplyChainToOne(const faiss::IndexPreTransform& transform, const float* x,
                              std::vector<float>* scratch);
 
-/// Whether every component of the `dim`-dimensional row is finite.
+/// What to multiply a query by before an inner-product search over RaBitQ codes of the rows'
+/// differences to `center`. The estimates' error grows with the length of q - center, while the
+/// order of the rows is the same for a query of any length: this is the length at which that
+/// difference is smallest in proportion to the query. The scores come out multiplied as well.
+float InnerProductQueryScale(size_t dim, const float* query, const float* center);
+
+/// Throws unless the quantizer read from a file is one for `dim` dimensions and the index's metric
+/// with codes of the size it needs: faiss searches with these fields unchecked.
+void CheckQuantizer(const faiss::RaBitQuantizer& quantizer, size_t dim, faiss::MetricType metric);
+
+/// Whether the squared length of the `dim`-dimensional row is finite: no component is NaN or
+/// infinite, nor is the row too long to compute a distance to it. The codes of other rows put them
+/// farther from every query than any row.
 bool IsFiniteRow(const float* row, size_t dim);
 
-/// Mean of the rows whose components are all finite, accumulated in double; zero when there are
-/// none. Returns how many rows it averaged. A row with a NaN or an infinity would otherwise make
-/// the mean, and every code computed against it, meaningless.
+/// Mean of the rows that are finite in the sense of IsFiniteRow, accumulated in double; zero when
+/// there are none. Returns how many rows it averaged. Any other row would make the mean, and every
+/// code computed against it, meaningless.
 size_t FiniteMean(size_t n, size_t dim, const float* x, std::vector<float>* mean);
 
 /// Rotates rows [0, n) of `x` in batches of kEncodeBatchRows and passes each to

@@ -25,6 +25,7 @@
 
 #include "faiss/IndexPreTransform.h"
 #include "faiss/VectorTransform.h"
+#include "faiss/impl/RaBitQuantizer.h"
 #include "faiss/utils/distances.h"
 #include "tenann/common/logging.h"
 
@@ -102,11 +103,33 @@ const float* ApplyChainToOne(const faiss::IndexPreTransform& transform, const fl
   return in;
 }
 
-bool IsFiniteRow(const float* row, size_t dim) {
+float InnerProductQueryScale(size_t dim, const float* query, const float* center) {
+  // Below this cosine the center is about as far from the query at any length.
+  constexpr double kMinCosine = 0.1;
+  double qq = 0, cc = 0, qc = 0;
   for (size_t j = 0; j < dim; j++) {
-    if (!std::isfinite(row[j])) return false;
+    const double q = query[j], c = center[j];
+    qq += q * q;
+    cc += c * c;
+    qc += q * c;
   }
-  return true;
+  const double cosine = qc / std::sqrt(qq * cc);
+  const auto scale = static_cast<float>(std::sqrt(cc / qq) / std::max(cosine, kMinCosine));
+  // A query or center that is zero or not finite leaves the query as it is.
+  return std::isfinite(cosine) && std::isnormal(scale) ? scale : 1.0f;
+}
+
+void CheckQuantizer(const faiss::RaBitQuantizer& quantizer, size_t dim, faiss::MetricType metric) {
+  T_CHECK_EQ(quantizer.d, dim) << "the RaBitQ codes are of another dimension than the index";
+  T_CHECK_EQ(quantizer.metric_type, metric) << "the RaBitQ codes are for another metric";
+  T_CHECK(quantizer.nb_bits >= 1 && quantizer.nb_bits <= 9)
+      << "invalid RaBitQ bits " << static_cast<int>(quantizer.nb_bits);
+  T_CHECK_EQ(quantizer.code_size, quantizer.compute_code_size(dim, quantizer.nb_bits))
+      << "the RaBitQ codes are not of the size they need";
+}
+
+bool IsFiniteRow(const float* row, size_t dim) {
+  return std::isfinite(faiss::fvec_norm_L2sqr(row, dim));
 }
 
 size_t FiniteMean(size_t n, size_t dim, const float* x, std::vector<float>* mean) {

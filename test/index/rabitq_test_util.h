@@ -33,6 +33,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "faiss/IndexFlat.h"
@@ -131,6 +132,13 @@ inline Dataset MakeDataset(bool normalize, int rows = kRows, uint32_t seed = 7) 
 inline Dataset Scaled(Dataset d, float scale) {
   for (auto& v : d.base) v *= scale;
   for (auto& v : d.queries) v *= scale;
+  return d;
+}
+
+// The same data away from the origin, where the mean of embeddings usually lies.
+inline Dataset Shifted(Dataset d, float offset) {
+  for (auto& v : d.base) v += offset;
+  for (auto& v : d.queries) v += offset;
   return d;
 }
 
@@ -295,7 +303,10 @@ inline double RerankRecall(const Results& r, const Dataset& d, MetricType metric
   for (int q = 0; q < kQueries; q++) {
     const float* query = d.queries.data() + q * kDim;
     std::vector<std::pair<double, int64_t>> exact(rows);
-    for (int i = 0; i < rows; i++) exact[i] = {Score(metric, query, d.base.data() + i * kDim), i};
+    for (int i = 0; i < rows; i++) {
+      const double score = Score(metric, query, d.base.data() + i * kDim);
+      exact[i] = {std::isfinite(score) ? score : -INFINITY, i};
+    }
     std::partial_sort(exact.begin(), exact.begin() + kK, exact.end(), std::greater<>());
     std::vector<std::pair<double, int64_t>> reranked;
     for (int c = 0; c < candidates; c++) {
@@ -321,6 +332,86 @@ inline std::shared_ptr<AnnSearcher> SearcherOn(const IndexMeta& meta, IndexRef r
   auto searcher = AnnSearcherFactory::CreateSearcherFromMeta(meta);
   searcher->AttachIndexRef(std::move(ref));
   return searcher;
+}
+
+// By inner product the length of a query changes neither the results nor their order, only the
+// scores, in proportion. Powers of two, so that all of it holds exactly.
+inline void ExpectSameResultsAtAnyQueryLength(const IndexMeta& meta) {
+  const auto d = Shifted(MakeDataset(false), 5.0f);
+  TempPath path("query_length");
+  auto searcher = SearcherOn(meta, Build(meta, d, true, path.str()));
+  const auto expected = SearchAll(searcher.get(), d, kK * kKFactor);
+  EXPECT_GE(RerankRecall(expected, d, MetricType::kInnerProduct, true), 0.6);
+  std::vector<int64_t> range_ids;
+  std::vector<float> range_scores;
+  const float bound = expected.scores[kK];
+  searcher->RangeSearch(Query(d, 0), bound, -1, AnnSearcher::kDescending, &range_ids,
+                        &range_scores);
+  EXPECT_FALSE(range_ids.empty());
+  for (float factor : {0x1p-40f, 1.0f / 64, 64.0f, 0x1p40f}) {
+    auto scaled = d;
+    for (float& v : scaled.queries) v *= factor;
+    const auto results = SearchAll(searcher.get(), scaled, kK * kKFactor);
+    EXPECT_EQ(results.ids, expected.ids) << factor;
+    for (size_t i = 0; i < results.scores.size(); i++) {
+      if (results.ids[i] >= 0) ASSERT_EQ(results.scores[i], expected.scores[i] * factor) << factor;
+    }
+    std::vector<int64_t> ids;
+    std::vector<float> scores;
+    searcher->RangeSearch(Query(scaled, 0), bound * factor, -1, AnnSearcher::kDescending, &ids,
+                          &scores);
+    EXPECT_EQ(ids, range_ids) << factor;
+  }
+  // A query of length zero is searched as it is.
+  auto zero = d;
+  std::fill(zero.queries.begin(), zero.queries.end(), 0.0f);
+  EXPECT_NO_THROW(SearchAll(searcher.get(), zero, kK));
+}
+
+// Rows that are not finite, or too long for their squared length, are not found, and do not keep
+// the others from being found.
+inline void ExpectOnlyFiniteRowsAreFound(const IndexMeta& meta, const Variant& v) {
+  const auto clean = MakeDataset(v.normed);
+  auto d = clean;
+  std::vector<int64_t> bad;
+  for (int i = 0; i < kRows; i += 20) {
+    float* row = d.base.data() + i * kDim;
+    int kind = i / 20 % 3;
+    // By inner product an infinite row is every other row's best neighbour, in any HNSW graph.
+    if (kind == 1 && v.metric == MetricType::kInnerProduct) kind = 0;
+    if (kind == 0) row[i % kDim] = NAN;
+    if (kind == 1) row[i % kDim] = INFINITY;
+    if (kind == 2) {
+      if (v.metric != MetricType::kL2Distance) continue;  // it has a direction
+      for (int j = 0; j < kDim; j++) row[j] *= 1e25f;
+    }
+    bad.push_back(d.ids[i]);
+  }
+  TempPath path("not_finite"), clean_path("finite");
+  const auto results =
+      SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * kKFactor);
+  int found = 0;
+  for (int64_t id : results.ids) found += std::binary_search(bad.begin(), bad.end(), id);
+  EXPECT_EQ(found, 0);
+  const auto clean_results = SearchAll(
+      SearcherOn(meta, Build(meta, clean, true, clean_path.str())).get(), clean, kK * kKFactor);
+  EXPECT_GE(RerankRecall(results, d, v.metric, true),
+            RerankRecall(clean_results, clean, v.metric, true) - 0.05);
+}
+
+// One searcher answers many threads as it answers one.
+inline void ExpectConcurrentSearchesAgree(const IndexMeta& meta) {
+  const auto d = MakeDataset(false);
+  TempPath path("concurrent");
+  auto searcher = SearcherOn(meta, Build(meta, d, true, path.str()));
+  const auto expected = SearchAll(searcher.get(), d, kK * kKFactor);
+  std::vector<Results> results(8);
+  std::vector<std::thread> threads;
+  for (auto& r : results) {
+    threads.emplace_back([&] { r = SearchAll(searcher.get(), d, kK * kKFactor); });
+  }
+  for (auto& t : threads) t.join();
+  for (const auto& r : results) EXPECT_EQ(r, expected);
 }
 
 // Reads the index file as a remote reader would, and optionally supplies the memory faiss

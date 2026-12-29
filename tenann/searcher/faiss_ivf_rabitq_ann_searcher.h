@@ -57,6 +57,16 @@ class FaissIvfRaBitQAnnSearcher final : public AnnSearcher {
   const float* TransformQuery(PrimitiveSeqView query_vector, std::vector<float>* normalized,
                               std::vector<float>* transformed) const;
 
+  struct ProbedLists {
+    std::vector<int64_t> ids;
+    std::vector<float> distances;
+  };
+  // Finds the `nprobe` lists nearest to the transformed query *x. For inner product it then points
+  // *x to the query at the length that suits their codes best, kept in *scaled, and returns by what
+  // it, and so the scores, are multiplied; otherwise 1.
+  float ProbeLists(const float** x, size_t nprobe, ProbedLists* probed,
+                   std::vector<float>* scaled) const;
+
   FaissIvfRaBitQSearchParams search_params_;
   MetricType physical_metric_ = MetricType::kL2Distance;
   // Owned by the loaded index.

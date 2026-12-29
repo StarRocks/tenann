@@ -31,9 +31,10 @@ namespace tenann {
 ///   IndexPreTransform [L2Norm for unnormalized cosine rows, HadamardRotation]
 ///     -> IndexIVFRaBitQ (coarse quantizer: IndexFlat over the rotated space)
 ///
-/// Rows are buffered until the first Flush(), as for IVF-SQ. Flush() trains k-means in the
-/// original space, on at most max_points_per_centroid finite rows per list (as IndexIVF would),
-/// rotates the centroids into the coarse quantizer, then rotates and encodes the rows in batches.
+/// Rows are buffered until the first Flush(), as for IVF-SQ. Flush() trains the centroids, with
+/// k-means or e-means, in the original space, on at most max_points_per_centroid finite rows per
+/// list (as IndexIVF would), rotates them into the coarse quantizer, then rotates and encodes the
+/// rows in batches.
 /// It does not call IndexIVF::train: the RaBitQ encoder needs no training, and that would assign
 /// every row and compute every residual only to discard them. Rows added after the first Flush()
 /// are encoded into their lists directly.
