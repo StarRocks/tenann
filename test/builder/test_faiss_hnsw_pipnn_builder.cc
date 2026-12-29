@@ -927,10 +927,9 @@ TEST_F(FaissHnswPipnnBuilderTest, BuildersRunningAtOnceBuildTheFilesTheyBuildAlo
   }
 }
 
-// The AVX2 kernels through the builder, on a machine that would pick AVX-512 VNNI.
-TEST_F(FaissHnswPipnnBuilderTest, BuildsWithTheAvx2Kernels) {
-  if (pipnn::KernelsFor("avx2") == nullptr) GTEST_SKIP() << "this CPU has no AVX2";
-  ForcedKernels avx2("avx2");
+// The kernels of CPUs without VNNI through the builder, on a machine that would pick AVX-512 VNNI.
+// They write the same file.
+TEST_F(FaissHnswPipnnBuilderTest, BuildsWithTheKernelsForCpusWithoutVnni) {
   const uint32_t dim = 32;
   const size_t n = 12000, nq = 200;
   auto all = ClusteredVectors(n + nq, dim, 19);
@@ -940,12 +939,20 @@ TEST_F(FaissHnswPipnnBuilderTest, BuildsWithTheAvx2Kernels) {
   for (MetricType metric : {MetricType::kL2Distance, MetricType::kCosineSimilarity}) {
     const auto truth = ExactTopK(all, queries, dim, 10, metric);
     const auto meta = MakeMeta(dim, metric, kSQ8, &pipnn, "inner_product");
-    const auto path = TempPath("avx2");
-    const GraphBuildInfo info = Build(meta, all, dim, 5000, path);
-    EXPECT_EQ(info.method, Method::kPipnn) << info.ToString();
-    EXPECT_STREQ(info.kernel, "avx2");
-    EXPECT_GT(Recall(meta, path, queries, dim, 10, truth), 0.93f);
-    std::remove(path.c_str());
+    std::string avx2_file;
+    for (const char* level : {"avx2", "avx512bw"}) {
+      if (pipnn::KernelsFor(level) == nullptr) continue;
+      ForcedKernels forced(level);
+      const auto path = TempPath(level);
+      const GraphBuildInfo info = Build(meta, all, dim, 5000, path);
+      EXPECT_EQ(info.method, Method::kPipnn) << info.ToString();
+      EXPECT_STREQ(info.kernel, level);
+      EXPECT_GT(Recall(meta, path, queries, dim, 10, truth), 0.93f) << level;
+      const std::string file = ReadFile(path);
+      if (avx2_file.empty()) avx2_file = file;
+      EXPECT_TRUE(file == avx2_file) << level << " wrote another file than avx2";
+      std::remove(path.c_str());
+    }
   }
 }
 

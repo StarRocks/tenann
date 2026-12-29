@@ -86,7 +86,7 @@ struct GraphBuildInfo {
   int fanout = 0;
   /// As used: within 1..255.
   int candidates = 0;
-  /// "avx512vnni" (8-bit codes) or "avx2" (7-bit codes).
+  /// "avx512vnni" (8-bit codes), or "avx512bw" or "avx2" (7-bit codes, the same graph).
   const char* kernel = "";
   /// The median distance of two rows in code steps.
   double median_pair_steps = 0;
