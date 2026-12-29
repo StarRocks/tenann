@@ -25,6 +25,7 @@
 #include "faiss/VectorTransform.h"
 #include "tenann/common/logging.h"
 #include "tenann/index/index.h"
+#include "tenann/index/internal/ivf_training.h"
 #include "tenann/index/internal/metric_util.h"
 #include "tenann/index/internal/parallel_flat.h"
 #include "tenann/index/parameter_serde.h"
@@ -95,6 +96,12 @@ IndexRef FaissIvfSqIndexBuilder::InitIndex() {
   }
   CATCH_FAISS_ERROR
   CATCH_JSON_ERROR
+}
+
+void FaissIvfSqIndexBuilder::TrainIndex(idx_t n, const float* x) {
+  const bool cosine = common_params_.metric_type == MetricType::kCosineSimilarity;
+  centroid_training_stats_ =
+      TrainIvfIndex(GetFaissIndex(), n, x, index_writer_options_.emeans_epochs, cosine);
 }
 
 }  // namespace tenann

@@ -136,6 +136,7 @@ inline void FetchParameters(const IndexMeta& meta, FaissIvfSqSearchParams* out_p
 inline void FetchParameters(const IndexMeta& meta, IndexWriterOptions* out_params) {
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, write_index_cache);
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, hnsw_int8_build);
+  GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, emeans_epochs);
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, pipnn_fanout);
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, pipnn_candidates);
   GET_OPTIONAL_WRITE_INDEX_PARAM_TO(meta, *out_params, pipnn_min_rows);
