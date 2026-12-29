@@ -20,10 +20,11 @@
 #include "tenann/builder/faiss_ivf_rabitq_index_builder.h"
 
 #include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <vector>
 
 #include "faiss/Clustering.h"
-#include "faiss/IndexFlat.h"
 #include "faiss/IndexIVFRaBitQ.h"
 #include "faiss/IndexPreTransform.h"
 #include "faiss/VectorTransform.h"
@@ -33,11 +34,33 @@
 #include "tenann/index/index.h"
 #include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/metric_util.h"
+#include "tenann/index/internal/parallel_flat.h"
 #include "tenann/index/internal/rabitq_util.h"
 #include "tenann/index/parameter_serde.h"
 #include "tenann/util/runtime_profile_macros.h"
 
 namespace tenann {
+
+namespace {
+
+// The factor that brings unit centroids nearest to their rows: the mean inner product of a row and
+// its centroid, over an even selection of the n rows. One factor for all centroids changes neither
+// the list a row goes to nor the lists a query probes, as both compare inner products.
+float CentroidScale(const faiss::Index& centroids, size_t n, const float* x) {
+  constexpr size_t kMaxRows = 4096;
+  const size_t dim = centroids.d;
+  const size_t m = std::min(n, kMaxRows);
+  std::vector<float> rows(m * dim);
+  for (size_t i = 0; i < m; i++) std::copy_n(x + i * n / m * dim, dim, rows.data() + i * dim);
+  std::vector<float> products(m);
+  std::vector<faiss::idx_t> labels(m);
+  centroids.search(m, rows.data(), 1, products.data(), labels.data());
+  const double mean = std::accumulate(products.begin(), products.end(), 0.0) / m;
+  // Rows that are all zero, or point away from every centroid, leave the centroids as they are.
+  return std::isfinite(mean) && mean > 0 ? static_cast<float>(mean) : 1.0f;
+}
+
+}  // namespace
 
 FaissIvfRaBitQIndexBuilder::FaissIvfRaBitQIndexBuilder(const IndexMeta& meta)
     : FaissIndexBuilderWithBuffer(meta) {
@@ -53,7 +76,7 @@ IndexRef FaissIvfRaBitQIndexBuilder::InitIndex() {
     auto rotation = rabitq::MakeRotation(common_params_.dim);
     const int d_out = rotation->d_out;
 
-    auto quantizer = std::make_unique<faiss::IndexFlat>(d_out, faiss_metric);
+    auto quantizer = std::make_unique<ParallelSearchFlat>(d_out, faiss_metric);
     auto ivf = std::make_unique<faiss::IndexIVFRaBitQ>(
         quantizer.get(), d_out, index_params_.nlist, faiss_metric, /*own_invlists=*/true,
         static_cast<uint8_t>(index_params_.rabitq_nbits));
@@ -161,9 +184,15 @@ void FaissIvfRaBitQIndexBuilder::TrainCoarseQuantizer(idx_t n, const float* x) {
 
   // k-means in the original space, set up as IndexIVF::train_q1 would; a rotation keeps every
   // distance, so the lists are the same as in the rotated space, without the padded dimensions.
-  faiss::IndexFlat assigner(dim, ivf->metric_type);
+  ParallelSearchFlat assigner(dim, ivf->metric_type);
   faiss::Clustering clustering(dim, nlist, ivf->cp);
   clustering.train(rows.size(), sample.data(), assigner);
+  if (ivf->cp.spherical) {
+    // The centroids have unit length, the rows any. A code holds a row's difference to its
+    // centroid, which has to be small for the code to tell rows apart.
+    const float scale = CentroidScale(assigner, rows.size(), sample.data());
+    for (float& v : clustering.centroids) v *= scale;
+  }
   std::vector<float>().swap(sample);
 
   std::vector<float> rotated(nlist * rotation->d_out);

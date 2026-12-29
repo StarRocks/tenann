@@ -20,6 +20,7 @@
 // IVF-RaBitQ: what is built and written, that every way of reading it gives back the same index,
 // and that the candidates are good enough for a caller that re-ranks them on the original vectors.
 
+#include "tenann/index/internal/parallel_flat.h"
 #include "test/index/rabitq_test_util.h"
 
 namespace tenann {
@@ -69,6 +70,8 @@ TEST_P(IvfRaBitQTest, BuildWriteReadSearch) {
   EXPECT_TRUE(ivf->by_residual);
   EXPECT_EQ(ivf->quantizer->ntotal, kNlist);
   EXPECT_EQ(ivf->quantizer->d, kPadded);
+  // The assignment of the rows runs on every thread; the results are the same without it.
+  EXPECT_NE(dynamic_cast<const ParallelSearchFlat*>(ivf->quantizer), nullptr);
   EXPECT_EQ(ivf->ntotal, kRows);
   EXPECT_TRUE(transform->is_trained);
 
@@ -90,7 +93,13 @@ TEST_P(IvfRaBitQTest, BuildWriteReadSearch) {
   all_lists.search_params()["nprobe"] = kNlist;
   const double recall_all = RerankRecall(
       SearchAll(SearcherOn(all_lists, whole).get(), d, kK * kKFactor), d, v.metric, custom_ids);
-  EXPECT_NEAR(recall_all, ReferenceRecall(d, v, /*ivf=*/true), 0.03) << v.name;
+  const double reference = ReferenceRecall(d, v, /*ivf=*/true);
+  if (v.metric == MetricType::kInnerProduct) {
+    // faiss encodes against unit centroids, far from these rows; ours are brought near them.
+    EXPECT_GT(recall_all, reference + 0.03) << v.name;
+  } else {
+    EXPECT_NEAR(recall_all, reference, 0.03) << v.name;
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Variants, IvfRaBitQTest,
