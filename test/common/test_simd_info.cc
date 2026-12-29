@@ -112,15 +112,19 @@ TEST(SimdInfoTest, LevelNeverExceedsCpuCapability) {
   }
 }
 
-// The aarch64 build is fixed at the generic level, so NEON is what the kernels report
-// whether or not the CPU has SVE. The SVE package is a separate build.
+// The level is the one the package is built at, whether or not the CPU has more: NEON for the
+// plain package, and SVE for the one of build.sh --with-sve, which tenann_test_sve links.
 TEST(SimdInfoTest, LevelIsFixedAtBuildTimeNotChosenPerCpu) {
   if (LevelIsPinned()) {
     GTEST_SKIP() << "FAISS_SIMD_LEVEL pins the level explicitly";
   }
   const std::string level = SimdLevelName();
+#if defined(__ARM_FEATURE_SVE)
+  EXPECT_EQ(level, "ARM_SVE") << "the SVE package does not run its SVE kernels";
+#else
   EXPECT_TRUE(level == "ARM_NEON" || level == "NONE")
       << "fixed-level build reports " << level << "; expected the compiled-in level";
+#endif
 }
 #endif  // __aarch64__
 

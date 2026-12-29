@@ -17,11 +17,14 @@
 
 set(TENANN_TEST_SRC
     tenann_test.cc
+    alloc_failure_injector.cc
     faiss_test_base.cc
     builder/test_faiss_index_builder.cc
     builder/test_faiss_hnsw_index_builder.cc
+    builder/test_faiss_hnsw_pipnn_builder.cc
     builder/test_faiss_hnsw_quantized_builder.cc
     builder/test_hnsw_build_storage.cc
+    builder/test_failed_build.cc
     builder/test_faiss_ivf_pq_index_builder.cc
     builder/test_faiss_ivf_sq_index_builder.cc
     index/test_index.cc
@@ -35,6 +38,8 @@ set(TENANN_TEST_SRC
     index/test_ivf_rabitq.cc
     index/test_ivfpq_pq8_simd.cc
     index/test_sq8_fold.cc
+    index/test_pipnn_hnsw_build.cc
+    index/test_pipnn_int8_rows.cc
     common/test_logging.cc
     common/test_simd_info.cc
     searcher/test_faiss_hnsw_ann_searcher.cc
@@ -56,6 +61,10 @@ set(TENANN_TEST_SRC
     util/test_distance_util.cc
 )
 
+# Nor does the coverage report show the tests themselves.
+set_source_files_properties(${TENANN_TEST_SRC} PROPERTIES
+  COMPILE_OPTIONS "-fno-profile-arcs;-fno-test-coverage")
+
 add_executable(tenann_test ${TENANN_TEST_SRC})
 
 add_executable(tenann_test_avx2 ${TENANN_TEST_SRC})
@@ -65,6 +74,14 @@ endif()
 
 target_compile_options(tenann_test_avx2 PRIVATE ${FAISS_AVX2_CXX_FLAGS})
 target_link_libraries(tenann_test_avx2 tenann_avx2 GTest::gtest ${TENANN_AVX2_LINK_LIBS})
+
+add_executable(tenann_test_sve ${TENANN_TEST_SRC})
+if(NOT WITH_SVE STREQUAL "ON")
+  set_target_properties(tenann_test_sve PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
+target_compile_options(tenann_test_sve PRIVATE ${FAISS_SVE_CXX_FLAGS})
+target_link_libraries(tenann_test_sve tenann_sve GTest::gtest ${TENANN_SVE_LINK_LIBS})
 
 # add gtest lib
 set(GTest_DIR "${TENANN_THIRDPARTY}/installed/lib/cmake/GTest" CACHE PATH "gtest search path")
@@ -77,6 +94,9 @@ include(GoogleTest)
 gtest_discover_tests(tenann_test)
 if(WITH_AVX2 STREQUAL "ON")
   gtest_discover_tests(tenann_test_avx2 TEST_SUFFIX _avx2)
+endif()
+if(WITH_SVE STREQUAL "ON")
+  gtest_discover_tests(tenann_test_sve TEST_SUFFIX _sve)
 endif()
 
 add_custom_target(coverage

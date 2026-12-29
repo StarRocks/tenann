@@ -20,6 +20,7 @@ set(TENANN_SRC
     bench/evaluator.cc
     bench/range_search_evaluator.cc
     bench/topk_search_evaluator.cc
+    builder/graph_build_info.cc
     builder/index_builder.cc
     builder/faiss_index_builder.cc
     builder/faiss_index_builder_with_buffer.cc
@@ -35,6 +36,14 @@ set(TENANN_SRC
     index/internal/sq8_fold.cc
     index/internal/hnsw_build_storage.cc
     index/internal/rabitq_util.cc
+    index/internal/pipnn/hnsw_pipnn_build.cc
+    index/internal/pipnn/insert_layer.cc
+    index/internal/pipnn/int8_rows.cc
+    index/internal/pipnn/int8_rows_avx2.cc
+    index/internal/pipnn/int8_rows_avx512.cc
+    index/internal/pipnn/int8_rows_avx512bw.cc
+    index/internal/pipnn/partition.cc
+    index/internal/pipnn/pipnn_graph.cc
     index/internal/index_ivfpq.cc
     index/internal/parallel_flat.cc
     index/index_ivfpq_writer.cc
@@ -60,6 +69,15 @@ set(TENANN_SRC
     util/spinlock.cc
     util/threads.cc
 )
+
+# The coverage report leaves index/internal out (test/CMakeLists.txt). Counting there slows the
+# kernels down many times over, most of all where several threads count in one place.
+if(WITH_TESTS STREQUAL "ON")
+  set(TENANN_INTERNAL_SRC ${TENANN_SRC})
+  list(FILTER TENANN_INTERNAL_SRC INCLUDE REGEX "^index/internal/")
+  set_source_files_properties(${TENANN_INTERNAL_SRC} PROPERTIES
+    COMPILE_OPTIONS "-fno-profile-arcs;-fno-test-coverage")
+endif()
 
 # TenANN library target
 add_library(tenann STATIC ${TENANN_SRC})
