@@ -20,6 +20,7 @@
 #include "tenann/builder/faiss_ivf_rabitq_index_builder.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <numeric>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "tenann/common/logging.h"
 #include "tenann/index/index.h"
 #include "tenann/index/internal/faiss_index_util.h"
+#include "tenann/index/internal/ivf_training.h"
 #include "tenann/index/internal/metric_util.h"
 #include "tenann/index/internal/parallel_flat.h"
 #include "tenann/index/internal/rabitq_util.h"
@@ -46,15 +48,16 @@ namespace {
 // The factor that brings unit centroids nearest to their rows: the mean inner product of a row and
 // its centroid, over an even selection of the n rows. One factor for all centroids changes neither
 // the list a row goes to nor the lists a query probes, as both compare inner products.
-float CentroidScale(const faiss::Index& centroids, size_t n, const float* x) {
+float CentroidScale(size_t dim, const std::vector<float>& centroids, size_t n, const float* x) {
   constexpr size_t kMaxRows = 4096;
-  const size_t dim = centroids.d;
   const size_t m = std::min(n, kMaxRows);
   std::vector<float> rows(m * dim);
   for (size_t i = 0; i < m; i++) std::copy_n(x + i * n / m * dim, dim, rows.data() + i * dim);
   std::vector<float> products(m);
   std::vector<faiss::idx_t> labels(m);
-  centroids.search(m, rows.data(), 1, products.data(), labels.data());
+  ParallelSearchFlat index(dim, faiss::METRIC_INNER_PRODUCT);
+  index.add(centroids.size() / dim, centroids.data());
+  index.search(m, rows.data(), 1, products.data(), labels.data());
   const double mean = std::accumulate(products.begin(), products.end(), 0.0) / m;
   // Rows that are all zero, or point away from every centroid, leave the centroids as they are.
   return std::isfinite(mean) && mean > 0 ? static_cast<float>(mean) : 1.0f;
@@ -160,8 +163,8 @@ void FaissIvfRaBitQIndexBuilder::TrainCoarseQuantizer(idx_t n, const float* x) {
   const size_t dim = common_params_.dim;
   const size_t nlist = ivf->nlist;
 
-  // The rows k-means sees: the finite ones, at most max_points_per_centroid per list, picked at
-  // random as faiss' Clustering would, so only the sample is ever copied.
+  // The rows the centroids are trained on: the finite ones, at most max_points_per_centroid per
+  // list, picked at random as faiss' Clustering would, so only the sample is ever copied.
   std::vector<idx_t> rows;
   rows.reserve(n);
   for (idx_t i = 0; i < n; i++) {
@@ -182,21 +185,35 @@ void FaissIvfRaBitQIndexBuilder::TrainCoarseQuantizer(idx_t n, const float* x) {
   }
   if (normalize) faiss::fvec_renorm_L2(dim, rows.size(), sample.data());
 
-  // k-means in the original space, set up as IndexIVF::train_q1 would; a rotation keeps every
-  // distance, so the lists are the same as in the rotated space, without the padded dimensions.
-  ParallelSearchFlat assigner(dim, ivf->metric_type);
-  faiss::Clustering clustering(dim, nlist, ivf->cp);
-  clustering.train(rows.size(), sample.data(), assigner);
+  // Trained in the original space: a rotation keeps every distance, so the lists are the same as in
+  // the rotated space, without the padded dimensions. With e-means if the writer options ask for it
+  // and it can run, else with k-means, set up as IndexIVF::train_q1 would.
+  const auto start = std::chrono::steady_clock::now();
+  const bool cosine = common_params_.metric_type == MetricType::kCosineSimilarity;
+  const int epochs = index_writer_options_.emeans_epochs;
+  std::vector<float> centroids;
+  if (epochs > 0 && TrainEmeansCentroids(dim, nlist, rows.size(), sample.data(), epochs, cosine,
+                                         ivf->cp, &centroids)) {
+    centroid_training_stats_.trainer = CentroidTrainer::kEMeans;
+  } else {
+    ParallelSearchFlat assigner(dim, ivf->metric_type);
+    faiss::Clustering clustering(dim, nlist, ivf->cp);
+    clustering.train(rows.size(), sample.data(), assigner);
+    centroids.swap(clustering.centroids);
+    centroid_training_stats_.trainer = CentroidTrainer::kKMeans;
+  }
+  centroid_training_stats_.seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   if (ivf->cp.spherical) {
     // The centroids have unit length, the rows any. A code holds a row's difference to its
     // centroid, which has to be small for the code to tell rows apart.
-    const float scale = CentroidScale(assigner, rows.size(), sample.data());
-    for (float& v : clustering.centroids) v *= scale;
+    const float scale = CentroidScale(dim, centroids, rows.size(), sample.data());
+    for (float& v : centroids) v *= scale;
   }
   std::vector<float>().swap(sample);
 
   std::vector<float> rotated(nlist * rotation->d_out);
-  rotation->apply_noalloc(nlist, clustering.centroids.data(), rotated.data());
+  rotation->apply_noalloc(nlist, centroids.data(), rotated.data());
   ivf->quantizer->reset();
   ivf->quantizer->add(nlist, rotated.data());
   ivf->quantizer->is_trained = true;

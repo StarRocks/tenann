@@ -189,6 +189,29 @@ TEST(IvfRaBitQTest, SmallRowsAreFoundAsWell) {
   }
 }
 
+// Asked for, e-means trains centroids that are as good as k-means'.
+TEST(IvfRaBitQTest, CentroidsCanComeFromEmeans) {
+  for (const Variant& v : kVariants) {
+    SCOPED_TRACE(v.name);
+    const auto d = MakeDataset(v.normed);
+    double recall[2];
+    for (int epochs : {0, 3}) {
+      auto meta = IvfMeta(v);
+      if (epochs > 0) meta.index_writer_options()["emeans_epochs"] = epochs;
+      TempPath path(std::string("ivf_emeans_") + v.name);
+      auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+      builder->EnableCustomRowId().Open(path.str());
+      builder->Add({View(d.base.data(), kRows)}, d.ids.data()).Flush();
+      EXPECT_EQ(builder->centroid_training_stats().trainer,
+                epochs > 0 ? CentroidTrainer::kEMeans : CentroidTrainer::kKMeans);
+      auto results = SearchAll(SearcherOn(meta, builder->index_ref()).get(), d, kK * kKFactor);
+      builder->Close();
+      recall[epochs > 0] = RerankRecall(results, d, v.metric, true);
+    }
+    EXPECT_GE(recall[1], recall[0] - 0.05);
+  }
+}
+
 // Wherever Flush() runs out of memory, on a thread that adds rows to their lists too, it ends in an
 // exception.
 TEST(IvfRaBitQTest, NoMemoryEndsInAnException) { ExpectNoMemoryThrows(IvfMeta(kVariants[2])); }
