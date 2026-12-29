@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "tenann/builder/centroid_training_stats.h"
 #include "tenann/builder/graph_build_info.h"
 #include "tenann/builder/memory_accountant.h"
 #include "tenann/common/seq_view.h"
@@ -114,6 +115,10 @@ class IndexBuilder {
 
   RuntimeProfile* profile();
 
+  /// How an IVF index got its coarse centroids (k-means, or e-means when the writer option
+  /// emeans_epochs asked for it and it could run) and how long that took. Valid after Flush().
+  const CentroidTrainingStats& centroid_training_stats() const;
+
   /// How the last Flush() built the graph of the index: by insertion or in one batch, why a
   /// requested batch build was skipped, and how long the steps took. Meant for the caller's log.
   virtual GraphBuildInfo graph_build_info() const { return GraphBuildInfo(); }
@@ -136,6 +141,7 @@ class IndexBuilder {
 
   /* statistics */
   std::unique_ptr<RuntimeProfile> profile_ = nullptr;
+  CentroidTrainingStats centroid_training_stats_;
 };
 
 }  // namespace tenann

@@ -191,6 +191,9 @@ struct IndexWriterOptions {
   // HNSW Flat and PQ: build-time distances (L2 or inner product) on an 8-bit copy of the rows; the
   // stored vectors stay float.
   DEFINE_OPTIONAL_PARAM(bool, hnsw_int8_build, true);
+  // IVF: when positive, train the coarse centroids with this many passes of e-means instead of
+  // faiss k-means (spherical e-means for cosine). The file format and search are the same.
+  DEFINE_OPTIONAL_PARAM(int, emeans_epochs, 0);
   // HNSW: build the graph over all rows in one batch (PiPNN) instead of row by row. Requested by
   // giving both pipnn_fanout and pipnn_candidates above 0; see FaissHnswIndexBuilder for when it
   // applies.

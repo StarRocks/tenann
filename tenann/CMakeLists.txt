@@ -34,6 +34,8 @@ set(TENANN_SRC
     factory/ann_searcher_factory.cc
     index/internal/metric_util.cc
     index/internal/sq8_fold.cc
+    index/internal/sq_fold_kernels_arm.cc
+    index/internal/sq_fold_kernels_x86.cc
     index/internal/hnsw_build_storage.cc
     index/internal/rabitq_util.cc
     index/internal/pipnn/hnsw_pipnn_build.cc
@@ -45,6 +47,8 @@ set(TENANN_SRC
     index/internal/pipnn/partition.cc
     index/internal/pipnn/pipnn_graph.cc
     index/internal/index_ivfpq.cc
+    index/internal/emeans.cc
+    index/internal/ivf_training.cc
     index/internal/parallel_flat.cc
     index/index_ivfpq_writer.cc
     index/index_ivfpq_reader.cc

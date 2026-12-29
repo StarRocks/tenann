@@ -53,6 +53,9 @@ class FaissIndexBuilderWithBuffer : public FaissIndexBuilder {
   void AddWithRowIdsAndNullFlags(const TypedSliceIterator<float>& input_row_iterator, const idx_t* row_ids,
                                  const uint8_t* null_flags) override;
 
+  // Trains the index on the rows buffered up to the first Flush().
+  virtual void TrainIndex(idx_t n, const float* x);
+
   // Drain data_buffer_ / id_buffer_ into the underlying index if the buffered
   // row count has grown past flush_threshold_rows_ and the index is already
   // trained. No-op for untrained indexes — training in Flush() needs the

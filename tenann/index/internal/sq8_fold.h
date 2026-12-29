@@ -37,7 +37,8 @@ namespace tenann {
 // Between two codes, as graph construction asks, both are decoded in registers.
 //
 // Swaps the storage of an HNSW index over QT_8bit or QT_4bit codes and inner product or L2 (under an IDMap or a
-// PreTransform too) for one whose distance computer does that, AVX-512 where the CPU has it, AVX2 otherwise.
+// PreTransform too) for one whose distance computer does that: on x86 with AVX-512 where the CPU has it, AVX2
+// otherwise; on arm64 with the byte dot products where the CPU has them, NEON otherwise.
 // The codes are moved, not copied. Anything else is left as it is. Call it before the index can be searched
 // by another thread: it replaces the storage object.
 void FoldSq8Storage(faiss::Index* index);
