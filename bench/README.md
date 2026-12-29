@@ -24,6 +24,8 @@ The run ends with `PASS`, `WARN` or `FAIL` and the path of `summary.md`; the exi
 
 - Third-party libraries built once (`thirdparty/build-thirdparty.sh`). The bench uses
   `~/tenann/thirdparty/installed`, or `--thirdparty` / `$TENANN_THIRDPARTY`.
+- An x86 machine with AVX2, or an ARM one. On ARM the bench measures the SVE package if the third-party
+  install was built with `FAISS_OPT_LEVEL_OVERRIDE=sve`, and the plain package otherwise.
 - A compiler that `build.sh` accepts with `TENANN_GCC_HOME=/usr`.
 - For the Cohere datasets, `cohere1m.f32` and `cohere1m_q.f32` (raw float32 rows, 768 dims) in
   `~/tenann-bench-data`, or `--data-dir` / `$TENANN_BENCH_DATA`. They come from the VectorDBBench

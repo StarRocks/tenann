@@ -5,8 +5,8 @@ A version is a git ref or a worktree path. A worktree with uncommitted changes i
 exact source that was built.
 
 Flavors:
-  rel   Release, no tests: the library StarRocks links (libtenann-bundle-avx2.a). Perf numbers only
-        come from this flavor; WITH_TESTS=ON adds gcov instrumentation to the library itself.
+  rel   Release, no tests: the library StarRocks links (see Target). Perf numbers only come from this
+        flavor; WITH_TESTS=ON adds gcov instrumentation to the library itself.
   ut    Release with tests: runs tenann_test.
   asan  ASAN + UBSAN with tests: runs tenann_test and the matrix under sanitizers.
 """
@@ -14,9 +14,12 @@ import glob
 import hashlib
 import json
 import os
+import platform
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+
+import env as envmod
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(HERE)
@@ -89,11 +92,28 @@ def thirdparty_key(tp):
     return h.hexdigest()[:8]
 
 
+class Target:
+    """What build.sh and package.sh are asked for on this machine, and the libraries they leave: AVX2 on
+    x86; on ARM the SVE package if the third-party install was built for it, otherwise the plain one."""
+
+    def __init__(self, tp):
+        if platform.machine() not in ('aarch64', 'arm64'):
+            self.flags, self.lib, self.bundle = ['--with-avx2'], 'libtenann_avx2.a', 'libtenann-bundle-avx2.a'
+            self.faiss = 'libfaiss.a'
+        elif os.path.exists(os.path.join(tp, 'lib', 'libfaiss_sve.a')):
+            self.flags, self.lib, self.bundle = ['--with-sve'], 'libtenann_sve.a', 'libtenann-bundle.a'
+            self.faiss = 'libfaiss_sve.a'
+        else:
+            self.flags, self.lib, self.bundle = [], 'libtenann.a', 'libtenann-bundle.a'
+            self.faiss = 'libfaiss.a'
+
+
 class Builder:
     def __init__(self, cache_dir, thirdparty, jobs=12, gcc_home='/usr'):
         self.cache = cache_dir
         self.tp = thirdparty
         self.tp_key = thirdparty_key(thirdparty)
+        self.target = Target(thirdparty)
         self.jobs = jobs
         self.gcc_home = gcc_home
         os.makedirs(os.path.join(cache_dir, 'builds'), exist_ok=True)
@@ -113,13 +133,14 @@ class Builder:
         sh('git -C %s archive %s | tar -x -C %s' % (src.repo, src.tree, d), log=log)
         os.symlink(self.tp, os.path.join(d, 'thirdparty', 'installed'))
         env = dict(os.environ, TENANN_GCC_HOME=self.gcc_home)
-        flags = ['--with-avx2', '-j', str(self.jobs)]
+        flags = self.target.flags + ['-j', str(self.jobs)]
         if flavor in ('ut', 'asan'):
             flags.append('--with-tests')
         if flavor == 'asan':
             env['CXXFLAGS'] = SANITIZE
             env['LDFLAGS'] = SANITIZE
-        sh(['bash', 'build.sh'] + flags, cwd=d, env=env, log=log)
+            env['ASAN_OPTIONS'] = envmod.asan_options()  # the build runs tenann_test to list the tests
+        sh(envmod.asan_command(['bash', 'build.sh'] + flags, env), cwd=d, env=env, log=log)
         if flavor == 'rel':
             sh(['bash', 'package.sh'], cwd=d, env=env, log=log)
             sh('rm -rf tenann-v*', cwd=d)  # release tarball and its staging dir; only output/ is used
@@ -152,12 +173,12 @@ class Builder:
         cflags = ['-std=gnu++17', '-fopenmp', '-g', '-I' + d, '-I' + os.path.join(self.tp, 'include')] + defs
         if flavor == 'asan':
             cflags += ['-O1'] + SANITIZE.split()
-            lib = os.path.join(d, 'output', 'lib', 'libtenann_avx2.a')
+            lib = os.path.join(d, 'output', 'lib', self.target.lib)
             blas = os.path.realpath(os.path.join(self.tp, 'lib', 'libopenblas.a'))
-            libs = [lib, os.path.join(self.tp, 'lib', 'libfaiss.a'), blas, fmt, '--coverage']
+            libs = [lib, os.path.join(self.tp, 'lib', self.target.faiss), blas, fmt, '--coverage']
         else:
             cflags += ['-O2']
-            libs = [os.path.join(d, 'output', 'lib', 'libtenann-bundle-avx2.a'), fmt, '-static-libstdc++',
+            libs = [os.path.join(d, 'output', 'lib', self.target.bundle), fmt, '-static-libstdc++',
                     '-static-libgcc']
         srcs = sorted(glob.glob(os.path.join(BENCH, 'src', '*.cc')))
         objs = [os.path.join(out_dir, os.path.basename(s) + '.o') for s in srcs]
