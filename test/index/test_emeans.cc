@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <random>
 #include <string>
@@ -32,6 +33,7 @@
 #include "faiss/utils/distances.h"
 #include "gtest/gtest.h"
 #include "tenann/index/internal/emeans.h"
+#include "test/alloc_failure_injector.h"
 
 namespace tenann {
 
@@ -267,6 +269,51 @@ TEST_F(EmeansTest, SaysWhyItCannotRun) {
     double mean = 0;
     for (size_t i = 0; i < 200; i++) mean += x[i * d + t];
     EXPECT_NEAR(centroids[t], mean / 200, 1e-4);
+  }
+}
+
+// Whichever allocation fails, the training ends in std::bad_alloc and not the process, with the
+// caller's centroids untouched, or does without the memory (std::stable_sort can). The next
+// training is as good as the first.
+TEST_F(EmeansTest, NoMemoryEndsInAnException) {
+  const int d = 16, k = 100;
+  const size_t n = 4000;
+  omp_set_num_threads(4);
+  for (bool spherical : {false, true}) {
+    SCOPED_TRACE(spherical);
+    auto x = Blobs(n, d, 80, 0.3f, 5);
+    if (spherical) faiss::fvec_renorm_L2(d, n, x.data());
+    EmeansOptions options;
+    options.spherical = spherical;
+    EmeansStats stats;
+    const auto expected = Emeans(x, d, k, spherical, &stats);
+    ASSERT_GT(stats.last_pass_splits, 0u);  // the closing handover allocates too
+
+    const std::vector<float> untouched = {42};
+    std::vector<float> centroids;
+    std::string reason;
+    AllocFailureInjector::Arm(0);
+    TrainEmeans(d, k, n, x.data(), options, &centroids, &reason);
+    const long total = AllocFailureInjector::Disarm();
+    int thrown = 0;
+    // The buffers at the start and the handover at the end one by one, the passes in between not.
+    for (long at = 1; at <= total; at += at < 60 || at > total - 40 ? 1 : 11) {
+      centroids = untouched;
+      reason.clear();
+      bool threw = false;
+      AllocFailureInjector::Arm(at);
+      try {
+        TrainEmeans(d, k, n, x.data(), options, &centroids, &reason);
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      AllocFailureInjector::Disarm();
+      EXPECT_TRUE(AllocFailureInjector::fired()) << "allocation " << at;
+      thrown += threw;
+      EXPECT_EQ(centroids, threw ? untouched : expected) << "allocation " << at;
+    }
+    EXPECT_GT(thrown, 100);
+    EXPECT_EQ(Emeans(x, d, k, spherical), expected);
   }
 }
 
