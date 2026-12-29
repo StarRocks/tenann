@@ -181,6 +181,80 @@ diff --git a/faiss/IndexHNSW.cpp b/faiss/IndexHNSW.cpp
  }
  
  /**************************************************************
+diff --git a/faiss/IndexIVFRaBitQ.cpp b/faiss/IndexIVFRaBitQ.cpp
+--- a/faiss/IndexIVFRaBitQ.cpp
++++ b/faiss/IndexIVFRaBitQ.cpp
+@@ -116,38 +116,44 @@
+     FAISS_THROW_IF_NOT(is_trained);
+ 
+     DirectMapAdd dm_add(direct_map, n, xids);
++    std::exception_ptr ex;
+ 
+ #pragma omp parallel
+     {
+-        std::vector<uint8_t> one_code(code_size);
+-        std::vector<float> centroid(d);
+-
+-        int nt = omp_get_num_threads();
+-        int rank = omp_get_thread_num();
+-
+-        // each thread takes care of a subset of lists
+-        for (idx_t i = 0; i < n; i++) {
+-            int64_t list_no = precomputed_idx[i];
+-            if (list_no >= 0 && list_no % nt == rank) {
+-                int64_t id = xids ? xids[i] : ntotal + i;
+-
+-                const float* xi = x + i * d;
+-
+-                // both by_residual and !by_residual lead to the same code
+-                quantizer->reconstruct(list_no, centroid.data());
+-                rabitq.compute_codes_core(
+-                        xi, one_code.data(), 1, centroid.data());
+-
+-                size_t ofs = invlists->add_entry(
+-                        list_no, id, one_code.data(), inverted_list_context);
+-
+-                dm_add.add(i, list_no, ofs);
+-
+-            } else if (rank == 0 && list_no == -1) {
+-                dm_add.add(i, -1, 0);
++        try {
++            std::vector<uint8_t> one_code(code_size);
++            std::vector<float> centroid(d);
++
++            int nt = omp_get_num_threads();
++            int rank = omp_get_thread_num();
++
++            // each thread takes care of a subset of lists
++            for (idx_t i = 0; i < n; i++) {
++                int64_t list_no = precomputed_idx[i];
++                if (list_no >= 0 && list_no % nt == rank) {
++                    int64_t id = xids ? xids[i] : ntotal + i;
++
++                    const float* xi = x + i * d;
++
++                    // both by_residual and !by_residual lead to the same code
++                    quantizer->reconstruct(list_no, centroid.data());
++                    rabitq.compute_codes_core(
++                            xi, one_code.data(), 1, centroid.data());
++
++                    size_t ofs = invlists->add_entry(
++                            list_no, id, one_code.data(), inverted_list_context);
++
++                    dm_add.add(i, list_no, ofs);
++
++                } else if (rank == 0 && list_no == -1) {
++                    dm_add.add(i, -1, 0);
++                }
+             }
++        } catch (...) {
++            omp_capture_exception(ex);
+         }
+     }
++    omp_rethrow_if_exception(ex);
+ 
+     ntotal += n;
+ }
 diff --git a/faiss/impl/AuxIndexStructures.cpp b/faiss/impl/AuxIndexStructures.cpp
 --- a/faiss/impl/AuxIndexStructures.cpp
 +++ b/faiss/impl/AuxIndexStructures.cpp
@@ -480,6 +554,41 @@ diff --git a/faiss/impl/ProductQuantizer.h b/faiss/impl/ProductQuantizer.h
      void search_sdc(
              const uint8_t* qcodes,
              size_t nq,
+diff --git a/faiss/impl/RaBitQUtils.cpp b/faiss/impl/RaBitQUtils.cpp
+--- a/faiss/impl/RaBitQUtils.cpp
++++ b/faiss/impl/RaBitQUtils.cpp
+@@ -84,7 +84,7 @@
+ 
+     const float sqrt_norm_L2 = std::sqrt(norm_L2sqr);
+     const float inv_norm_L2 =
+-            (norm_L2sqr < epsilon) ? 1.0f : (1.0f / sqrt_norm_L2);
++            (norm_L2sqr == 0) ? 1.0f : (1.0f / sqrt_norm_L2);
+ 
+     const float normalized_dp = dp_oO * inv_norm_L2 * inv_d_sqrt;
+     const float inv_dp_oO =
+diff --git a/faiss/impl/RaBitQuantizer.cpp b/faiss/impl/RaBitQuantizer.cpp
+--- a/faiss/impl/RaBitQuantizer.cpp
++++ b/faiss/impl/RaBitQuantizer.cpp
+@@ -116,7 +116,7 @@
+ 
+         // Step 1: Compute 1-bit quantization and base factors
+         // Store residual for potential ex-bits quantization
+-        std::vector<float> residual(d);
++        std::vector<float> residual(ex_bits > 0 ? d : 0);
+ 
+         // Use shared utilities for computing factors
+         SignBitFactorsWithError factors_data =
+@@ -144,7 +144,9 @@
+             const float centroid_val =
+                     (centroid_in == nullptr) ? 0.0f : centroid_in[j];
+             const float or_minus_c = x_val - centroid_val;
+-            residual[j] = or_minus_c;
++            if (ex_bits > 0) {
++                residual[j] = or_minus_c;
++            }
+ 
+             const bool xb = (or_minus_c > 0.0f);
+ 
 diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
 --- a/faiss/impl/index_read.cpp
 +++ b/faiss/impl/index_read.cpp

@@ -173,6 +173,26 @@ TEST(IvfRaBitQTest, TrainingSkipsNonFiniteRows) {
   EXPECT_EQ(ivf->ntotal, kRows);
 }
 
+// The codes of rows less than 3e-4 away from their centroid are as good as any other's.
+TEST(IvfRaBitQTest, SmallRowsAreFoundAsWell) {
+  for (const Variant& v : {kVariants[0], kVariants[1]}) {
+    const auto meta = IvfMeta(v);
+    const auto d = MakeDataset(false);
+    const auto small = Scaled(d, 1e-6f);
+    TempPath path("ivf_scale"), small_path("ivf_scale_small");
+    auto results = SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * 3);
+    auto small_results = SearchAll(
+        SearcherOn(meta, Build(meta, small, true, small_path.str())).get(), small, kK * 3);
+    EXPECT_GE(RerankRecall(small_results, small, v.metric, true),
+              RerankRecall(results, d, v.metric, true) - 0.03)
+        << v.name;
+  }
+}
+
+// Wherever Flush() runs out of memory, on a thread that adds rows to their lists too, it ends in an
+// exception.
+TEST(IvfRaBitQTest, NoMemoryEndsInAnException) { ExpectNoMemoryThrows(IvfMeta(kVariants[2])); }
+
 TEST(IvfRaBitQTest, FewerRowsThanListsFailTheFlush) {
   const auto meta = IvfMeta(kVariants[0]);
   const auto d = MakeDataset(false, 10);

@@ -175,6 +175,56 @@ TEST(HnswRaBitQTest, TheCentreIgnoresNonFiniteRows) {
             RerankRecall(clean_results, clean, MetricType::kL2Distance, true) - 0.03);
 }
 
+// The codes of rows less than 3e-4 away from the mean are as good as any other's.
+TEST(HnswRaBitQTest, SmallRowsAreFoundAsWell) {
+  for (const Variant& v : {kVariants[0], kVariants[1]}) {
+    const auto meta = HnswMeta(v);
+    const auto d = MakeDataset(false);
+    const auto small = Scaled(d, 1e-6f);
+    TempPath path("hnsw_scale"), small_path("hnsw_scale_small");
+    auto results = SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * 3);
+    auto small_results = SearchAll(
+        SearcherOn(meta, Build(meta, small, true, small_path.str())).get(), small, kK * 3);
+    EXPECT_GE(RerankRecall(small_results, small, v.metric, true),
+              RerankRecall(results, d, v.metric, true) - 0.03)
+        << v.name;
+  }
+}
+
+// A PiPNN graph is as good under RaBitQ codes as one built by insertion. By inner product these
+// rows fall apart into groups, and PiPNN leaves them to insertion.
+TEST(HnswRaBitQTest, TheGraphCanComeFromPipnn) {
+  for (const Variant& v : kVariants) {
+    if (v.metric == MetricType::kInnerProduct) continue;
+    SCOPED_TRACE(v.name);
+    const auto d = MakeDataset(v.normed, 6000);
+    auto meta = HnswMeta(v);
+    TempPath path(std::string("hnsw_insertion_") + v.name);
+    const auto inserted =
+        SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * kKFactor);
+
+    auto pipnn_meta = meta;
+    pipnn_meta.index_writer_options()["pipnn_fanout"] = 48;
+    pipnn_meta.index_writer_options()["pipnn_candidates"] = 48;
+    TempPath pipnn_path(std::string("hnsw_pipnn_") + v.name);
+    auto builder = IndexFactory::CreateBuilderFromMeta(pipnn_meta);
+    builder->EnableCustomRowId().Open(pipnn_path.str());
+    builder->Add({View(d.base.data(), 6000)}, d.ids.data()).Flush();
+    const auto info = builder->graph_build_info();
+    builder->Close();
+    if (info.pipnn_skip == GraphBuildInfo::PipnnSkip::kCpu)
+      GTEST_SKIP() << "NOT TESTED: no PiPNN on this CPU";
+    EXPECT_EQ(info.method, GraphBuildInfo::Method::kPipnn) << info.ToString();
+    auto searcher = AnnSearcherFactory::CreateSearcherFromMeta(meta);
+    searcher->ReadIndex(pipnn_path.str());
+    EXPECT_GE(RerankRecall(SearchAll(searcher.get(), d, kK * kKFactor), d, v.metric, true),
+              RerankRecall(inserted, d, v.metric, true) - 0.03);
+  }
+}
+
+// Wherever Flush() runs out of memory, on a thread that encodes rows too, it ends in an exception.
+TEST(HnswRaBitQTest, NoMemoryEndsInAnException) { ExpectNoMemoryThrows(HnswMeta(kVariants[2])); }
+
 TEST(HnswRaBitQTest, OnlyOneBitPerDimensionIsAccepted) {
   auto meta = HnswMeta(kVariants[0]);
   meta.index_params()["rabitq_nbits"] = 2;

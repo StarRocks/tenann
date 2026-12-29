@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <omp.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -52,6 +53,7 @@
 #include "tenann/searcher/id_filter.h"
 #include "tenann/store/index_file_reader.h"
 #include "tenann/store/index_meta.h"
+#include "test/alloc_failure_injector.h"
 
 namespace tenann {
 namespace rabitq_test {
@@ -122,6 +124,13 @@ inline Dataset MakeDataset(bool normalize, int rows = kRows, uint32_t seed = 7) 
   }
   d.ids.resize(rows);
   for (int i = 0; i < rows; i++) d.ids[i] = kIdBase + kIdStep * i;
+  return d;
+}
+
+// The same data in another unit: distances keep their order.
+inline Dataset Scaled(Dataset d, float scale) {
+  for (auto& v : d.base) v *= scale;
+  for (auto& v : d.queries) v *= scale;
   return d;
 }
 
@@ -208,6 +217,52 @@ inline IndexRef Build(const IndexMeta& meta, const Dataset& d, bool custom_ids,
   auto ref = builder->index_ref();
   builder->Close();
   return ref;
+}
+
+// Fails one allocation of a Flush(), all over it on 4 threads and at each of its last 40 on one,
+// where every Flush() makes the same allocations: it throws and the process goes on.
+inline void ExpectNoMemoryThrows(const IndexMeta& meta) {
+  const int threads = omp_get_max_threads();
+  omp_set_num_threads(4);
+  const auto d = MakeDataset(false);
+  TempPath path("no_memory");
+  // Returns the allocations of a Flush() whose k-th one fails; none does for 0.
+  auto flush = [&](long k) {
+    auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+    builder->EnableCustomRowId().Open(path.str());
+    builder->Add({View(d.base.data(), kRows)}, d.ids.data());
+    AllocFailureInjector::Arm(k);
+    try {
+      builder->Flush();
+    } catch (...) {
+      AllocFailureInjector::Disarm();
+      throw;
+    }
+    const long count = AllocFailureInjector::Disarm();
+    builder->Close();
+    return count;
+  };
+  const long total = flush(0);
+  int thrown = 0, failed = 0;
+  auto fail_at = [&](long k) {
+    try {
+      flush(k);
+    } catch (const Error&) {
+      thrown++;
+    } catch (const std::exception&) {
+      thrown++;
+    }
+    failed += AllocFailureInjector::fired();
+  };
+  for (int i = 1; i <= 40; i++) fail_at(total * i / 41);
+  omp_set_num_threads(1);
+  const long serial_total = flush(0);
+  for (int i = 0; i < 40; i++) fail_at(serial_total - i);
+  omp_set_num_threads(4);
+  EXPECT_GT(failed, 70);
+  EXPECT_GT(thrown, failed * 3 / 4);
+  EXPECT_NO_THROW(flush(0));
+  omp_set_num_threads(threads);
 }
 
 struct Results {
