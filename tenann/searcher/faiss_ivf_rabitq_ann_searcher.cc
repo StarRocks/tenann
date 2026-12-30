@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <queue>
 
 #include "faiss/IndexIVFRaBitQ.h"
@@ -41,23 +42,24 @@ FaissIvfRaBitQAnnSearcher::FaissIvfRaBitQAnnSearcher(const IndexMeta& meta) : An
 
 FaissIvfRaBitQAnnSearcher::~FaissIvfRaBitQAnnSearcher() = default;
 
-const float* FaissIvfRaBitQAnnSearcher::TransformQuery(PrimitiveSeqView query_vector,
-                                                       std::vector<float>* normalized,
-                                                       std::vector<float>* transformed) const {
+std::vector<float> FaissIvfRaBitQAnnSearcher::TransformQuery(PrimitiveSeqView query_vector) const {
+  std::vector<float> normalized;
   const float* x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data),
-                                      query_vector.size, normalized);
-  return rabitq::ApplyChainToOne(*static_cast<const faiss::IndexPreTransform*>(faiss_transform_), x,
-                                 transformed);
+                                      query_vector.size, &normalized);
+  const float* xt = static_cast<const faiss::IndexPreTransform*>(faiss_transform_)
+                        ->apply_chain(ANN_SEARCHER_QUERY_COUNT, x);
+  std::unique_ptr<const float[]> del(xt == x ? nullptr : xt);
+  return {xt, xt + static_cast<const faiss::IndexIVFRaBitQ*>(faiss_ivf_)->d};
 }
 
-float FaissIvfRaBitQAnnSearcher::ProbeLists(const float** x, size_t nprobe, ProbedLists* probed,
-                                            std::vector<float>* scaled) const {
+float FaissIvfRaBitQAnnSearcher::ProbeLists(std::vector<float>* x, size_t nprobe,
+                                            ProbedLists* probed) const {
   const auto* ivf = static_cast<const faiss::IndexIVFRaBitQ*>(faiss_ivf_);
   const size_t lists = std::min(nprobe, ivf->nlist);
   T_CHECK_GT(lists, 0);
   probed->ids.resize(lists);
   probed->distances.resize(lists);
-  ivf->quantizer->search(ANN_SEARCHER_QUERY_COUNT, *x, lists, probed->distances.data(),
+  ivf->quantizer->search(ANN_SEARCHER_QUERY_COUNT, x->data(), lists, probed->distances.data(),
                          probed->ids.data());
   ivf->invlists->prefetch_lists(probed->ids.data(), static_cast<int>(lists));
   if (physical_metric_ != MetricType::kInnerProduct || probed->ids[0] < 0) return 1.0f;
@@ -66,11 +68,9 @@ float FaissIvfRaBitQAnnSearcher::ProbeLists(const float** x, size_t nprobe, Prob
   // the same lists.
   std::vector<float> centroid(ivf->d);
   ivf->quantizer->reconstruct(probed->ids[0], centroid.data());
-  const float scale = rabitq::InnerProductQueryScale(ivf->d, *x, centroid.data());
-  scaled->assign(*x, *x + ivf->d);
-  for (float& v : *scaled) v *= scale;
+  const float scale = rabitq::InnerProductQueryScale(ivf->d, x->data(), centroid.data());
+  for (float& v : *x) v *= scale;
   for (float& v : probed->distances) v *= scale;
-  *x = scaled->data();
   return scale;
 }
 
@@ -108,13 +108,10 @@ void FaissIvfRaBitQAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t
     }
     VLOG(VERBOSE_DEBUG) << "nprobe: " << faiss_search_parameters.nprobe;
 
-    std::vector<float> normalized;
-    std::vector<float> transformed;
-    const float* xt = TransformQuery(query_vector, &normalized, &transformed);
+    std::vector<float> xt = TransformQuery(query_vector);
     ProbedLists probed;
-    std::vector<float> scaled;
-    const float scale = ProbeLists(&xt, search_params_.nprobe, &probed, &scaled);
-    ivf->search_preassigned(ANN_SEARCHER_QUERY_COUNT, xt, k, probed.ids.data(),
+    const float scale = ProbeLists(&xt, search_params_.nprobe, &probed);
+    ivf->search_preassigned(ANN_SEARCHER_QUERY_COUNT, xt.data(), k, probed.ids.data(),
                             probed.distances.data(), distances, result_ids, /*store_pairs=*/false,
                             &faiss_search_parameters);
     if (scale != 1.0f) {
@@ -169,16 +166,13 @@ void FaissIvfRaBitQAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float
       faiss_search_parameters.sel = id_filter_adapter.get();
     }
 
-    std::vector<float> normalized;
-    std::vector<float> transformed;
-    const float* xt = TransformQuery(query_vector, &normalized, &transformed);
+    std::vector<float> xt = TransformQuery(query_vector);
     faiss::RangeSearchResult results(ANN_SEARCHER_QUERY_COUNT);
     ProbedLists probed;
-    std::vector<float> scaled;
-    const float scale = ProbeLists(&xt, search_params_.nprobe, &probed, &scaled);
-    ivf->range_search_preassigned(ANN_SEARCHER_QUERY_COUNT, xt, radius * scale, probed.ids.data(),
-                                  probed.distances.data(), &results, /*store_pairs=*/false,
-                                  &faiss_search_parameters);
+    const float scale = ProbeLists(&xt, search_params_.nprobe, &probed);
+    ivf->range_search_preassigned(ANN_SEARCHER_QUERY_COUNT, xt.data(), radius * scale,
+                                  probed.ids.data(), probed.distances.data(), &results,
+                                  /*store_pairs=*/false, &faiss_search_parameters);
 
     // The best `limit` results, best first, ties broken by id as IVF-SQ does.
     const int64_t num_results = results.lims[1];

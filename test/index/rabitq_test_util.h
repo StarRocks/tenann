@@ -17,7 +17,7 @@
  * under the License.
  */
 
-// Shared by the RaBitQ tests: a clustered dataset whose dimension is not a power of two, exact
+// Shared by the RaBitQ tests: a clustered dataset whose dimension the rotation has to pad, exact
 // re-ranking as CD does it, and references built with faiss alone.
 
 #pragma once
@@ -59,8 +59,8 @@
 namespace tenann {
 namespace rabitq_test {
 
-constexpr int kDim = 100;  // not a power of two: the rotation pads it to 128
-constexpr int kPadded = 128;
+constexpr int kDim = 600;  // the rotation pads it to a multiple of 256, two blocks: 512 + 256
+constexpr int kPadded = 768;
 constexpr size_t kCodeSize = kPadded / 8 + 2 * sizeof(float);  // sign bits + two factors
 constexpr int kRows = 4000;
 constexpr int kQueries = 100;

@@ -139,7 +139,7 @@ constexpr int kRaBitQQueryBits = 4;
  * - kSQ4:  4-bit scalar quantization (ScalarQuantizer::QT_4bit).
  * - kSQ8:  8-bit scalar quantization (ScalarQuantizer::QT_8bit).
  * - kPQ:   Product quantization with m_pq sub-quantizers and nbits_pq bits each.
- * - kRaBitQ: RaBitQ, rabitq_nbits per dimension of the Hadamard-rotated rows.
+ * - kRaBitQ: RaBitQ, rabitq_nbits per dimension of the rotated rows.
  */
 enum class ScalarQuantizerType : int {
   kFlat = 0,

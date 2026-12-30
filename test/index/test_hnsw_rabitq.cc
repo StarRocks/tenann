@@ -48,7 +48,7 @@ TEST_P(HnswRaBitQTest, BuildWriteReadSearch) {
   if (normalizes) {
     EXPECT_NE(dynamic_cast<const faiss::NormalizationTransform*>(transform->chain[0]), nullptr);
   }
-  const auto* rotation = dynamic_cast<const faiss::HadamardRotation*>(transform->chain.back());
+  const auto* rotation = dynamic_cast<const faiss::BlockHadamardRotation*>(transform->chain.back());
   ASSERT_NE(rotation, nullptr);
   EXPECT_EQ(rotation->d_in, kDim);
   EXPECT_EQ(rotation->d_out, kPadded);
@@ -134,7 +134,7 @@ TEST(HnswRaBitQTest, AnEmptyIndexIsWrittenReadAndSearched) {
     auto [_, transform, hnsw] =
         faiss_util::UnpackHnsw(static_cast<faiss::Index*>(searcher->index_ref()->index_raw()));
     ASSERT_NE(transform, nullptr);
-    EXPECT_NE(dynamic_cast<const faiss::HadamardRotation*>(transform->chain.back()), nullptr);
+    EXPECT_NE(dynamic_cast<const faiss::BlockHadamardRotation*>(transform->chain.back()), nullptr);
     EXPECT_NE(dynamic_cast<const faiss::IndexRaBitQ*>(hnsw->storage), nullptr);
     EXPECT_EQ(hnsw->ntotal, 0);
 
@@ -161,7 +161,7 @@ TEST(HnswRaBitQTest, TheCentreIgnoresNonFiniteRows) {
   std::vector<float> mean;
   EXPECT_EQ(rabitq::FiniteMean(kRows, kDim, d.base.data(), &mean), static_cast<size_t>(kRows - 2));
   std::vector<float> expected(kPadded);
-  rabitq::RotateOne(*rabitq::MakeRotation(kDim), mean.data(), expected.data());
+  rabitq::MakeRotation(kDim)->apply_noalloc(1, mean.data(), expected.data());
   ASSERT_EQ(storage->center.size(), expected.size());
   for (int j = 0; j < kPadded; j++) {
     ASSERT_TRUE(std::isfinite(storage->center[j]));

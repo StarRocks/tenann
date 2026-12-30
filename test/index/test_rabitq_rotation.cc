@@ -19,45 +19,138 @@
 
 // The rotation RaBitQ codes are computed in, and the helpers the builders encode with.
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "faiss/IndexFlat.h"
 #include "faiss/IndexPreTransform.h"
 #include "faiss/VectorTransform.h"
+#include "faiss/clone_index.h"
+#include "faiss/impl/FaissException.h"
+#include "faiss/impl/io.h"
+#include "faiss/index_io.h"
 #include "gtest/gtest.h"
 #include "tenann/index/internal/rabitq_util.h"
 
 namespace tenann {
 
-TEST(RaBitQRotationTest, OneQueryRotatesAsFaissDoesBitForBit) {
-  for (int dim : {100, 128, 768}) {
-    auto rotation = rabitq::MakeRotation(dim);
-    const int p = rotation->d_out;
-    EXPECT_EQ(p & (p - 1), 0) << "dim " << dim;
-    EXPECT_GE(p, dim);
-    std::mt19937 rng(dim);
-    std::normal_distribution<float> normal;
-    std::vector<float> x(dim), ours(p), theirs(p);
-    for (auto& v : x) v = normal(rng);
-    rabitq::RotateOne(*rotation, x.data(), ours.data());
-    rotation->apply_noalloc(1, x.data(), theirs.data());
-    EXPECT_EQ(std::memcmp(ours.data(), theirs.data(), p * sizeof(float)), 0) << "dim " << dim;
+namespace {
 
-    // The whole chain, with the normalization a cosine index puts in front.
-    faiss::IndexFlatL2 sink(p);
-    faiss::IndexPreTransform chain(rotation.release(), &sink);
-    chain.own_fields = false;
-    chain.prepend_transform(new faiss::NormalizationTransform(dim, 2.0));
-    std::vector<float> scratch;
-    const float* ours_chain = rabitq::ApplyChainToOne(chain, x.data(), &scratch);
-    std::unique_ptr<const float[]> theirs_chain(chain.apply_chain(1, x.data()));
-    EXPECT_EQ(std::memcmp(ours_chain, theirs_chain.get(), p * sizeof(float)), 0) << "dim " << dim;
-    for (auto* vt : chain.chain) delete vt;
-    chain.chain.clear();
+std::vector<float> RandomRows(int n, int dim) {
+  std::mt19937 rng(dim);
+  std::normal_distribution<float> normal;
+  std::vector<float> x(static_cast<size_t>(n) * dim);
+  for (auto& v : x) v = normal(rng);
+  return x;
+}
+
+double Dot(const float* a, const float* b, int dim) {
+  return std::inner_product(a, a + dim, b, 0.0, std::plus<>(),
+                            [](double p, double q) { return p * q; });
+}
+
+}  // namespace
+
+TEST(RaBitQRotationTest, InnerProductsAreKeptInAnyDimension) {
+  constexpr int kRows = 20;
+  for (auto [dim, padded] : std::vector<std::pair<int, int>>{{1, 128},
+                                                             {100, 128},
+                                                             {128, 128},
+                                                             {129, 256},
+                                                             {384, 512},
+                                                             {768, 768},
+                                                             {960, 1024},
+                                                             {1536, 1536}}) {
+    auto rotation = rabitq::MakeRotation(dim);
+    ASSERT_EQ(rotation->d_in, dim);
+    ASSERT_EQ(rotation->d_out, padded);
+    const auto x = RandomRows(kRows, dim);
+    std::vector<float> y(static_cast<size_t>(kRows) * padded);
+    rotation->apply_noalloc(kRows, x.data(), y.data());
+    for (int i = 0; i < kRows; i++) {
+      for (int j = 0; j <= i; j++) {
+        const double before = Dot(&x[i * dim], &x[j * dim], dim);
+        EXPECT_NEAR(Dot(&y[i * padded], &y[j * padded], padded), before, 1e-5 * (dim + 1))
+            << dim << " " << i << " " << j;
+      }
+      // A row rotates alone as it does among others.
+      std::vector<float> one(padded);
+      rotation->apply_noalloc(1, &x[i * dim], one.data());
+      EXPECT_EQ(std::memcmp(one.data(), &y[i * padded], padded * sizeof(float)), 0) << dim;
+    }
+  }
+}
+
+// What a single coordinate holds ends up all over the vector, in every block, wherever it was: rows
+// that vary in a few coordinates only need this for one bit per dimension to tell them apart.
+TEST(RaBitQRotationTest, EveryCoordinateSpreadsOverAllBlocks) {
+  for (int dim : {768, 1536}) {  // each a block of two thirds and one of a third
+    auto rotation = rabitq::MakeRotation(dim);
+    std::vector<float> x(dim), y(dim);
+    for (int i = 0; i < dim; i++) {
+      x[i] = 1;
+      rotation->apply_noalloc(1, x.data(), y.data());
+      x[i] = 0;
+      const double first_block = Dot(y.data(), y.data(), dim / 3 * 2);
+      EXPECT_GT(first_block, 0.4) << dim << " " << i;
+      EXPECT_LT(first_block, 0.9) << dim << " " << i;
+      for (float v : y) ASSERT_LT(std::abs(v), 8 / std::sqrt(dim)) << dim << " " << i;
+    }
+  }
+}
+
+// The file keeps the seed alone, so what is made of it can't change: the codes of existing files
+// would no longer match their queries.
+TEST(RaBitQRotationTest, TheRotationOfASeedNeverChanges) {
+  std::vector<float> x(600), y(768);
+  std::iota(x.begin(), x.end(), 1.0f);
+  rabitq::MakeRotation(600)->apply_noalloc(1, x.data(), y.data());
+  const std::vector<std::pair<int, float>> expected = {{0, -419.6237f},  {1, 205.5775f},
+                                                       {100, 85.4981f},  {511, 539.4125f},
+                                                       {512, 342.8829f}, {767, -511.3499f}};
+  for (auto [i, v] : expected) EXPECT_NEAR(y[i], v, 1e-2) << i;
+}
+
+TEST(RaBitQRotationTest, SurvivesTheFileAndCloning) {
+  const int dim = 600;
+  auto rotation = rabitq::MakeRotation(dim);
+  const int padded = rotation->d_out;
+  const auto x = RandomRows(1, dim);
+  std::vector<float> expected(padded);
+  rotation->apply_noalloc(1, x.data(), expected.data());
+
+  faiss::IndexPreTransform index(rotation.release(), new faiss::IndexFlatL2(padded));
+  index.own_fields = true;
+  faiss::VectorIOWriter writer;
+  faiss::write_index(&index, &writer);
+  faiss::VectorIOReader reader;
+  reader.data = writer.data;
+  std::unique_ptr<faiss::Index> read(faiss::read_index(&reader));
+  std::unique_ptr<faiss::Index> cloned(faiss::clone_index(&index));
+  for (const auto* copy : {read.get(), cloned.get()}) {
+    const auto* pt = dynamic_cast<const faiss::IndexPreTransform*>(copy);
+    ASSERT_NE(pt, nullptr);
+    std::unique_ptr<const float[]> y(pt->apply_chain(1, x.data()));
+    EXPECT_EQ(std::memcmp(y.get(), expected.data(), padded * sizeof(float)), 0);
+  }
+
+  // The rotation's fourcc, seed, input and output dimensions.
+  const char fourcc[] = "HRbl";
+  auto at = std::search(writer.data.begin(), writer.data.end(), fourcc, fourcc + 4);
+  ASSERT_NE(at, writer.data.end());
+  for (int wrong : {-256, 0, 512, 767, 1024}) {
+    faiss::VectorIOReader corrupt;
+    corrupt.data = writer.data;
+    std::memcpy(corrupt.data.data() + (at - writer.data.begin()) + 12, &wrong, sizeof(wrong));
+    EXPECT_THROW(delete faiss::read_index(&corrupt), faiss::FaissException) << wrong;
   }
 }
 

@@ -459,7 +459,7 @@ void FaissHnswIndexBuilder::EncodeIntoRaBitQStorage() {
     std::vector<float> mean;
     rabitq::FiniteMean(n, dim, rows->get_xb(), &mean);
     storage->center.resize(d_out);
-    rabitq::RotateOne(*rotation, mean.data(), storage->center.data());
+    rotation->apply_noalloc(1, mean.data(), storage->center.data());
     storage->is_trained = true;
     const size_t code_size = storage->code_size;
     storage->codes.resize(static_cast<size_t>(n) * code_size);

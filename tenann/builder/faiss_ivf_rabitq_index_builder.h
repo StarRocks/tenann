@@ -24,11 +24,11 @@
 
 namespace tenann {
 
-/// Builds a faiss IVF-RaBitQ index: rows are rotated (Hadamard, padded to a power-of-two
-/// dimension) and each is encoded by its residual to its list's centroid, one bit per rotated
+/// Builds a faiss IVF-RaBitQ index: rows are rotated (padded to 128 or a multiple of 256
+/// dimensions) and each is encoded by its residual to its list's centroid, one bit per rotated
 /// dimension. The index is
 ///
-///   IndexPreTransform [L2Norm for unnormalized cosine rows, HadamardRotation]
+///   IndexPreTransform [L2Norm for unnormalized cosine rows, BlockHadamardRotation]
 ///     -> IndexIVFRaBitQ (coarse quantizer: IndexFlat over the rotated space)
 ///
 /// Rows are buffered until the first Flush(), as for IVF-SQ. Flush() trains the centroids, with

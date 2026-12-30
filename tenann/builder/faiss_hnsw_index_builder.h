@@ -55,8 +55,8 @@ class HnswBuildStorage;
 ///   than the distances a search uses.
 /// - SQ encodes the rows, then builds its graph on the codes in one batch at
 ///   Flush(), as faiss does: those are the distances its search uses.
-/// - RaBitQ builds its graph on the rows, as PQ does. At Flush() the rows are rotated (Hadamard,
-///   padded to a power-of-two dimension) and encoded against the mean of the finite rows; the
+/// - RaBitQ builds its graph on the rows, as PQ does. At Flush() the rows are rotated (padded to
+///   128 or a multiple of 256 dimensions) and encoded against the mean of the finite rows; the
 ///   RaBitQ storage takes the rows' place and the rotation joins the index's transform chain. A
 ///   rotation keeps every distance, so the graph holds in the rotated space.
 /// Rows added after the first Flush() go through the parent

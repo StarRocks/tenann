@@ -21,9 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
-#include "faiss/IndexPreTransform.h"
 #include "faiss/VectorTransform.h"
 #include "faiss/impl/RaBitQuantizer.h"
 #include "faiss/utils/distances.h"
@@ -32,75 +30,9 @@
 namespace tenann {
 namespace rabitq {
 
-namespace {
-
-// The unnormalized Walsh-Hadamard butterfly, as faiss runs it.
-void FwhtInPlace(float* buf, size_t n) {
-  for (size_t step = 1; step < n; step *= 2) {
-    for (size_t i = 0; i < n; i += step * 2) {
-      for (size_t j = i; j < i + step; j++) {
-        const float a = buf[j];
-        const float b = buf[j + step];
-        buf[j] = a + b;
-        buf[j + step] = a - b;
-      }
-    }
-  }
-}
-
-}  // namespace
-
-std::unique_ptr<faiss::HadamardRotation> MakeRotation(int dim) {
+std::unique_ptr<faiss::BlockHadamardRotation> MakeRotation(int dim) {
   T_CHECK_GT(dim, 0);
-  return std::make_unique<faiss::HadamardRotation>(dim, kRotationSeed);
-}
-
-void RotateOne(const faiss::HadamardRotation& rotation, const float* x, float* out) {
-  T_CHECK(rotation.is_trained) << "the Hadamard rotation has no signs";
-  const size_t d = rotation.d_in;
-  const size_t p = rotation.d_out;
-  T_CHECK_EQ(rotation.signs1.size(), p);
-  T_CHECK_EQ(rotation.signs2.size(), p);
-  T_CHECK_EQ(rotation.signs3.size(), p);
-  // Each unnormalized transform scales the norm by sqrt(p); faiss scales once at the end.
-  const float total_scale = 1.0f / (p * std::sqrt(static_cast<float>(p)));
-  for (size_t j = 0; j < d; j++) out[j] = x[j] * rotation.signs1[j];
-  for (size_t j = d; j < p; j++) out[j] = 0.0f;
-  FwhtInPlace(out, p);
-  for (size_t j = 0; j < p; j++) out[j] *= rotation.signs2[j];
-  FwhtInPlace(out, p);
-  for (size_t j = 0; j < p; j++) out[j] *= rotation.signs3[j];
-  FwhtInPlace(out, p);
-  for (size_t j = 0; j < p; j++) out[j] *= total_scale;
-}
-
-const float* ApplyChainToOne(const faiss::IndexPreTransform& transform, const float* x,
-                             std::vector<float>* scratch) {
-  const float* in = x;
-  // Two halves of the scratch take turns as input and output.
-  size_t width = 0;
-  for (const auto* vt : transform.chain) {
-    width = std::max<size_t>(width, std::max(vt->d_in, vt->d_out));
-  }
-  scratch->resize(2 * width);
-  float* buffers[2] = {scratch->data(), scratch->data() + width};
-  int next = 0;
-  for (const auto* vt : transform.chain) {
-    float* out = buffers[next];
-    next ^= 1;
-    if (const auto* hr = dynamic_cast<const faiss::HadamardRotation*>(vt)) {
-      RotateOne(*hr, in, out);
-    } else if (const auto* nt = dynamic_cast<const faiss::NormalizationTransform*>(vt);
-               nt != nullptr && nt->norm == 2.0f) {
-      // What NormalizationTransform::apply_noalloc does.
-      std::memcpy(out, in, sizeof(float) * vt->d_in);
-      faiss::fvec_renorm_L2(vt->d_in, 1, out);
-    } else {
-      vt->apply_noalloc(1, in, out);
-    }
-    in = out;
-  }
-  return in;
+  return std::make_unique<faiss::BlockHadamardRotation>(dim, kRotationSeed);
 }
 
 float InnerProductQueryScale(size_t dim, const float* query, const float* center) {
@@ -148,7 +80,7 @@ size_t FiniteMean(size_t n, size_t dim, const float* x, std::vector<float>* mean
   return count;
 }
 
-void ForEachRotatedBatch(const faiss::HadamardRotation& rotation, size_t n, const float* x,
+void ForEachRotatedBatch(const faiss::BlockHadamardRotation& rotation, size_t n, const float* x,
                          const std::function<void(size_t, size_t, const float*)>& fn) {
   if (n == 0) return;
   const size_t d = rotation.d_in;

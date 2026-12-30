@@ -65,7 +65,7 @@ TEST_P(IvfRaBitQTest, BuildWriteReadSearch) {
       faiss_util::CheckAndUnpackIvfRaBitQ(static_cast<faiss::Index*>(built->index_raw()));
   const bool normalizes = v.metric == MetricType::kCosineSimilarity && !v.normed;
   ASSERT_EQ(transform->chain.size(), normalizes ? 2u : 1u);
-  const auto* rotation = dynamic_cast<const faiss::HadamardRotation*>(transform->chain.back());
+  const auto* rotation = dynamic_cast<const faiss::BlockHadamardRotation*>(transform->chain.back());
   ASSERT_NE(rotation, nullptr);
   EXPECT_EQ(rotation->d_out, kPadded);
   EXPECT_EQ(transform->d, kDim);

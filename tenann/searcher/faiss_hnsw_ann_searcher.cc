@@ -352,11 +352,9 @@ void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, i
     const float* x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data),
                                         query_vector.size, &query_scratch);
     if (faiss_transform_ != nullptr) {
-      // One query: transformed here, outside any OpenMP region (faiss' Hadamard rotation has one).
-      std::vector<float> transform_scratch;
-      const float* xt = rabitq::ApplyChainToOne(
-          *reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_), x,
-          &transform_scratch);
+      const float* xt = reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_)
+                            ->apply_chain(ANN_SEARCHER_QUERY_COUNT, x);
+      std::unique_ptr<const float[]> del(xt == x ? nullptr : xt);
       std::vector<float> scaled;
       const float scale = ScaleRaBitQQuery(&xt, &scaled);
       // search through the transformed vector
@@ -455,10 +453,9 @@ void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float rang
     const float* x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data),
                                         query_vector.size, &query_scratch);
     if (faiss_transform_ != nullptr) {
-      std::vector<float> transform_scratch;
-      const float* xt = rabitq::ApplyChainToOne(
-          *reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_), x,
-          &transform_scratch);
+      const float* xt = reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_)
+                            ->apply_chain(ANN_SEARCHER_QUERY_COUNT, x);
+      std::unique_ptr<const float[]> del(xt == x ? nullptr : xt);
       std::vector<float> scaled;
       const float scale = ScaleRaBitQQuery(&xt, &scaled);
       // Search with the transformed vector

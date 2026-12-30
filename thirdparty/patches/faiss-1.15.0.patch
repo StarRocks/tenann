@@ -255,6 +255,240 @@ diff --git a/faiss/IndexIVFRaBitQ.cpp b/faiss/IndexIVFRaBitQ.cpp
  
      ntotal += n;
  }
+diff --git a/faiss/VectorTransform.cpp b/faiss/VectorTransform.cpp
+--- a/faiss/VectorTransform.cpp
++++ b/faiss/VectorTransform.cpp
+@@ -9,11 +9,16 @@
+ 
+ #include <faiss/VectorTransform.h>
+ 
++#include <omp.h>
++
++#include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <limits>
+ #include <memory>
++#include <numeric>
+ 
+ #include <faiss/IndexPQ.h>
+ #include <faiss/impl/FaissAssert.h>
+@@ -525,6 +530,155 @@
+             seed == hr->seed, "HadamardRotation seeds must match");
+ }
+ 
++/*********************************************
++ * BlockHadamardRotation
++ *********************************************/
++
++namespace {
++
++constexpr int kBlockRounds = 3;
++
++// fwht_inplace for n a multiple of 8, with its first three steps in one pass:
++// loops over 1, 2 or 4 elements don't vectorize.
++void fwht_block(float* x, size_t n) {
++    for (size_t i = 0; i < n; i += 8) {
++        float* v = x + i;
++        float t[8], u[8];
++        for (int j = 0; j < 4; j++) {
++            t[j] = v[j] + v[j + 4];
++            t[j + 4] = v[j] - v[j + 4];
++        }
++        for (int j = 0; j < 2; j++) {
++            u[j] = t[j] + t[j + 2];
++            u[j + 2] = t[j] - t[j + 2];
++            u[j + 4] = t[j + 4] + t[j + 6];
++            u[j + 6] = t[j + 4] - t[j + 6];
++        }
++        for (int j = 0; j < 8; j += 2) {
++            v[j] = u[j] + u[j + 1];
++            v[j + 1] = u[j] - u[j + 1];
++        }
++    }
++    for (size_t step = 8; step < n; step *= 2) {
++        for (size_t i = 0; i < n; i += step * 2) {
++            float* lo = x + i;
++            float* hi = lo + step;
++            for (size_t j = 0; j < step; j++) {
++                const float a = lo[j];
++                const float b = hi[j];
++                lo[j] = a + b;
++                hi[j] = a - b;
++            }
++        }
++    }
++}
++
++// Calls fn(offset, size) for the power-of-2 blocks of p, largest first.
++template <class Fn>
++void for_each_block(size_t p, Fn fn) {
++    size_t offset = 0;
++    for (size_t size = size_t(1) << 31; size > 0; size /= 2) {
++        if (p & size) {
++            fn(offset, size);
++            offset += size;
++        }
++    }
++}
++
++} // namespace
++
++int BlockHadamardRotation::padded_dimension(int d) {
++    FAISS_THROW_IF_NOT_FMT(
++            d > 0 && d <= std::numeric_limits<int>::max() - 256,
++            "invalid dimension %d for a BlockHadamardRotation",
++            d);
++    return d <= 128 ? 128 : (d + 255) / 256 * 256;
++}
++
++BlockHadamardRotation::BlockHadamardRotation(int d, uint32_t seed_in)
++        : VectorTransform(d, padded_dimension(d)) {
++    init(seed_in);
++}
++
++void BlockHadamardRotation::init(uint32_t seed_in) {
++    seed = seed_in;
++    const size_t p = d_out;
++    factors.resize(kBlockRounds * p);
++    SplitMix64RandomGenerator rng(seed);
++    for (int round = 0; round < kBlockRounds; round++) {
++        float* f = factors.data() + round * p;
++        for_each_block(p, [&](size_t offset, size_t size) {
++            const float scale = 1.0f / std::sqrt(static_cast<float>(size));
++            for (size_t j = offset; j < offset + size; j++) {
++                f[j] = rng.rand_int(2) == 0 ? -scale : scale;
++            }
++        });
++    }
++    // A stride near the golden ratio takes neighbors far apart; coprime to p,
++    // it reaches every coordinate once.
++    size_t stride = (p * 618034 / 1000000) | 1;
++    while (std::gcd(stride, p) != 1) {
++        stride += 2;
++    }
++    permutation.resize(p);
++    for (size_t j = 0; j < p; j++) {
++        permutation[j] = static_cast<int>(j * stride % p);
++    }
++    is_trained = true;
++}
++
++void BlockHadamardRotation::train(idx_t, const float*) {
++    init(seed != 0 ? seed : 12345);
++}
++
++void BlockHadamardRotation::apply_noalloc(idx_t n, const float* x, float* xt)
++        const {
++    FAISS_THROW_IF_NOT_MSG(is_trained, "Transformation not trained yet");
++    const size_t d = d_in;
++    const size_t p = d_out;
++    FAISS_THROW_IF_NOT_MSG(
++            factors.size() == kBlockRounds * p && permutation.size() == p,
++            "the factors must match the output dimension");
++    // Allocated here: an exception must not leave the parallel region.
++    const int nt = static_cast<int>(
++            std::min<idx_t>(std::max<idx_t>(n, 1), omp_get_max_threads()));
++    std::vector<float> scratch(nt * p);
++
++#pragma omp parallel for num_threads(nt) if (nt > 1)
++    for (idx_t i = 0; i < n; i++) {
++        const float* xi = x + i * d;
++        float* cur = xt + i * p;
++        float* next = scratch.data() + omp_get_thread_num() * p;
++        for (size_t j = 0; j < d; j++) {
++            cur[j] = xi[j] * factors[j];
++        }
++        std::fill(cur + d, cur + p, 0.0f);
++        for (int round = 0;; round++) {
++            for_each_block(p, [cur](size_t offset, size_t size) {
++                fwht_block(cur + offset, size);
++            });
++            if (round + 1 == kBlockRounds) {
++                break; // an even number of swaps: cur is in xt
++            }
++            const float* f = factors.data() + (round + 1) * p;
++            const int* from = permutation.data();
++            for (size_t j = 0; j < p; j++) {
++                next[j] = cur[from[j]] * f[j];
++            }
++            std::swap(cur, next);
++        }
++    }
++}
++
++void BlockHadamardRotation::check_identical(
++        const VectorTransform& other) const {
++    auto* hr = dynamic_cast<const BlockHadamardRotation*>(&other);
++    FAISS_THROW_IF_NOT_MSG(hr, "failed to cast to BlockHadamardRotation");
++    FAISS_THROW_IF_NOT_MSG(
++            d_in == hr->d_in && d_out == hr->d_out && seed == hr->seed,
++            "BlockHadamardRotation dimensions and seeds must match");
++}
++
+ /*********************************************
+  * PCAMatrix
+  *********************************************/
+diff --git a/faiss/VectorTransform.h b/faiss/VectorTransform.h
+--- a/faiss/VectorTransform.h
++++ b/faiss/VectorTransform.h
+@@ -149,6 +149,43 @@
+     HadamardRotation() {}
+ };
+ 
++/** Pseudo-random rotation in O(d log d) time that needs no power of 2: d_out is
++ * d_in padded with zeros to 128 or a multiple of 256.
++ *
++ * Three rounds of random sign-flip + Fast Walsh-Hadamard Transform of each
++ * power-of-2 block of the vector, largest first (768 is 512 + 256). Between
++ * rounds a fixed permutation spreads every block over all of them. This is the
++ * FHT/block rotation of https://github.com/VectorDB-NTU/RaBitQ-Library, with
++ * other random signs.
++ */
++struct BlockHadamardRotation : VectorTransform {
++    uint32_t seed{};
++
++    /// For each round what a coordinate is multiplied by before the
++    /// transform: a random sign over the square root of its block's size.
++    std::vector<float> factors;
++
++    /// The permutation: coordinate i takes the value of permutation[i].
++    std::vector<int> permutation;
++
++    explicit BlockHadamardRotation(int d, uint32_t seed = 12345);
++
++    /// 1-bit codes are compared 256 bits at a time: the bits up to the next
++    /// multiple cost no time and make the codes more accurate.
++    static int padded_dimension(int d);
++
++    void init(uint32_t seed_in);
++
++    void train(idx_t n, const float* x) override;
++
++    /// Runs on the calling thread alone for n = 1.
++    void apply_noalloc(idx_t n, const float* x, float* xt) const override;
++
++    void check_identical(const VectorTransform& other) const override;
++
++    BlockHadamardRotation() {}
++};
++
+ /** Applies a principal component analysis on a set of vectors,
+  *  with optionally whitening and random rotation. */
+ struct PCAMatrix : LinearTransform {
+diff --git a/faiss/clone_index.cpp b/faiss/clone_index.cpp
+--- a/faiss/clone_index.cpp
++++ b/faiss/clone_index.cpp
+@@ -80,6 +80,7 @@
+     TRYCLONE(ITQMatrix, vt)
+     TRYCLONE(RandomRotationMatrix, vt)
+     TRYCLONE(HadamardRotation, vt)
++    TRYCLONE(BlockHadamardRotation, vt)
+     TRYCLONE(LinearTransform, vt) {
+         FAISS_THROW_MSG("clone not supported for this type of VectorTransform");
+     }
 diff --git a/faiss/impl/AuxIndexStructures.cpp b/faiss/impl/AuxIndexStructures.cpp
 --- a/faiss/impl/AuxIndexStructures.cpp
 +++ b/faiss/impl/AuxIndexStructures.cpp
@@ -658,7 +892,36 @@ diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
      }
  
      return false;
-@@ -2585,7 +2631,7 @@
+@@ -381,6 +427,10 @@
+         auto hr = std::make_unique<HadamardRotation>();
+         READ1(hr->seed);
+         vt = std::move(hr);
++    } else if (h == fourcc("HRbl")) {
++        auto bhr = std::make_unique<BlockHadamardRotation>();
++        READ1(bhr->seed);
++        vt = std::move(bhr);
+     } else {
+         FAISS_THROW_FMT(
+                 "fourcc %ud (\"%s\") not recognized in %s",
+@@ -446,6 +496,17 @@
+                 "HadamardRotation d_out exceeds deserialization byte limit");
+         hr->init(hr->seed);
+     }
++    if (h == fourcc("HRbl")) {
++        FAISS_THROW_IF_NOT_FMT(
++                vt->d_out == BlockHadamardRotation::padded_dimension(vt->d_in),
++                "invalid BlockHadamardRotation d_out %d for d_in %d",
++                vt->d_out,
++                vt->d_in);
++        auto* bhr = dynamic_cast<BlockHadamardRotation*>(vt.get());
++        FAISS_THROW_IF_NOT_MSG(
++                bhr, "dynamic_cast to BlockHadamardRotation failed");
++        bhr->init(bhr->seed);
++    }
+     if (h == fourcc("RmDT")) {
+         auto* rdt = dynamic_cast<RemapDimensionsTransform*>(vt.get());
+         FAISS_THROW_IF_NOT_MSG(
+@@ -2585,7 +2646,7 @@
              FAISS_THROW_IF_NOT_MSG(
                      storage_pq,
                      "dynamic_cast to IndexPQ failed for HNSW storage");
@@ -667,7 +930,7 @@ diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
          }
          idx = std::move(idxhnsw);
      } else if (
-@@ -2838,7 +2884,7 @@
+@@ -2838,7 +2899,7 @@
          auto idxq = std::make_unique<IndexRaBitQ>();
          read_index_header(*idxq, f);
          read_RaBitQuantizer(idxq->rabitq, f, idxq->d, false);
@@ -676,7 +939,7 @@ diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
          READVECTOR(idxq->center);
          READ1(idxq->qb);
          // qb=0: Not quantized - direct distance computation on given float32s.
-@@ -2857,7 +2903,7 @@
+@@ -2857,7 +2918,7 @@
          read_index_header(*idxq, f);
          read_RaBitQuantizer(
                  idxq->rabitq, f, idxq->d, true); // Reads nb_bits from file
@@ -685,6 +948,22 @@ diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
          READVECTOR(idxq->center);
          READ1(idxq->qb);
          // qb=0: Not quantized - direct distance computation on given float32s.
+diff --git a/faiss/impl/index_write.cpp b/faiss/impl/index_write.cpp
+--- a/faiss/impl/index_write.cpp
++++ b/faiss/impl/index_write.cpp
+@@ -116,6 +116,12 @@
+         uint32_t h = fourcc("HRot");
+         WRITE1(h);
+         WRITE1(hr->seed);
++    } else if (
++            const BlockHadamardRotation* bhr =
++                    dynamic_cast<const BlockHadamardRotation*>(vt)) {
++        uint32_t h = fourcc("HRbl");
++        WRITE1(h);
++        WRITE1(bhr->seed);
+     } else if (
+             const LinearTransform* lt =
+                     dynamic_cast<const LinearTransform*>(vt)) {
 diff --git a/faiss/impl/io.h b/faiss/impl/io.h
 --- a/faiss/impl/io.h
 +++ b/faiss/impl/io.h

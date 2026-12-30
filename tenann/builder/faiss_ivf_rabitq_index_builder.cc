@@ -158,7 +158,7 @@ void FaissIvfRaBitQIndexBuilder::TrainCoarseQuantizer(idx_t n, const float* x) {
   auto* index_pt = static_cast<faiss::IndexPreTransform*>(GetFaissIndex());
   auto* ivf = dynamic_cast<faiss::IndexIVFRaBitQ*>(index_pt->index);
   T_CHECK_NOTNULL(ivf);
-  const auto* rotation = dynamic_cast<const faiss::HadamardRotation*>(index_pt->chain.back());
+  const auto* rotation = dynamic_cast<const faiss::BlockHadamardRotation*>(index_pt->chain.back());
   T_CHECK_NOTNULL(rotation);
   const bool normalize = index_pt->chain.size() > 1;
   const size_t dim = common_params_.dim;

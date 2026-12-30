@@ -66,17 +66,16 @@ IndexType Index::index_type() const { return index_type_; }
 
 namespace {
 
-// The transform chain: the objects, and the sign vectors a Hadamard rotation keeps (three of the
-// padded dimension).
+// The transform chain: the objects, and the factors and the permutation a rotation keeps.
 size_t TransformChainBytes(const faiss::IndexPreTransform* transform) {
   if (transform == nullptr) return 0;
   size_t bytes = sizeof(*transform);
   bytes += transform->chain.capacity() * sizeof(faiss::VectorTransform*);
   for (const auto* vt : transform->chain) {
     bytes += sizeof(*vt);
-    if (const auto* hr = dynamic_cast<const faiss::HadamardRotation*>(vt)) {
-      bytes +=
-          (hr->signs1.capacity() + hr->signs2.capacity() + hr->signs3.capacity()) * sizeof(float);
+    if (const auto* rotation = dynamic_cast<const faiss::BlockHadamardRotation*>(vt)) {
+      bytes += rotation->factors.capacity() * sizeof(float) +
+               rotation->permutation.capacity() * sizeof(int);
     }
   }
   return bytes;
