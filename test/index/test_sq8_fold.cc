@@ -19,6 +19,8 @@
 
 #include "tenann/index/internal/sq8_fold.h"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -298,10 +300,15 @@ void ExpectAddsAfterTheFoldAsStock(faiss::MetricType metric, faiss::ScalarQuanti
 // way.
 TEST(Sq8FoldTest, AddsAfterTheFoldAsStock) {
   if (!CpuCanFold()) GTEST_SKIP() << "no kernels for this CPU";
+  // Two graphs built by several threads differ even over the same distances: one thread, so that only the fold can
+  // make a difference.
+  const int threads = omp_get_max_threads();
+  omp_set_num_threads(1);
   for (auto qtype : {faiss::ScalarQuantizer::QT_8bit, faiss::ScalarQuantizer::QT_4bit}) {
     ExpectAddsAfterTheFoldAsStock(faiss::METRIC_INNER_PRODUCT, qtype);
     ExpectAddsAfterTheFoldAsStock(faiss::METRIC_L2, qtype);
   }
+  omp_set_num_threads(threads);
 }
 
 void ExpectCodeToCodeMatchesStock(faiss::ScalarQuantizer::QuantizerType qtype, faiss::MetricType metric, int d) {
