@@ -51,12 +51,12 @@ class HnswQuantizer {
 
   /// See FaissHnswIndexBuilder::GetMinTrainRows().
   virtual size_t MinTrainRows() const { return 0; }
-  /// Whether the graph is built comparing codes; otherwise it is built on the float rows.
+  /// Whether the graph is built comparing codes. Otherwise it is built on the float rows, and the
+  /// codes then take their place. If true, Train() must not return a transform: insertion hands the
+  /// rows to the storage's add() as they are, not to Encode().
   virtual bool BuildsGraphOnCodes() const { return false; }
   /// Whether rows can be inserted into an index that holds codes.
   virtual bool CanInsertIntoCodes() const { return true; }
-  /// Whether Flush() can be called again after Train() or Encode() threw.
-  virtual bool CanRetryEncoding() const { return false; }
 
   /// The empty index: an IndexHNSW under the L2Norm transform and the IDMap it needs. It may come
   /// without a storage.
@@ -67,7 +67,7 @@ class HnswQuantizer {
   /// trained.
   virtual HnswCodes Train(std::unique_ptr<faiss::Index> storage, faiss::idx_t n,
                           const float* rows) const = 0;
-  /// Encodes |n| > 0 rows into what Train() returned.
+  /// Encodes the |n| > 0 rows into what Train() returned. Called once, with all of them.
   virtual void Encode(HnswCodes* codes, faiss::idx_t n, const float* rows) const;
 
  protected:

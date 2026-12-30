@@ -24,13 +24,15 @@
 #include <vector>
 
 #include "faiss/IndexHNSW.h"
+#include "faiss/IndexIDMap.h"
 #include "faiss/IndexPQ.h"
+#include "faiss/IndexPreTransform.h"
 #include "faiss/IndexRaBitQ.h"
 #include "faiss/IndexScalarQuantizer.h"
+#include "faiss/VectorTransform.h"
 #include "faiss/index_factory.h"
 #include "tenann/common/logging.h"
 #include "tenann/index/internal/faiss_index_util.h"
-#include "tenann/index/internal/hnsw_layers.h"
 #include "tenann/index/internal/rabitq_util.h"
 #include "tenann/index/internal/sq8_fold.h"
 
@@ -94,33 +96,55 @@ class PqQuantizer final : public HnswQuantizer {
   HnswCodes Train(std::unique_ptr<faiss::Index> storage, faiss::idx_t n,
                   const float* rows) const override {
     if (n > 0) {
-      // As IndexHNSWPQ::train: the codebook, and the code-to-code table that later inserts compare
-      // with.
-      auto* pq = dynamic_cast<faiss::IndexPQ*>(storage.get());
-      T_CHECK_NOTNULL(pq);
-      pq->train(n, rows);
-      pq->pq.compute_sdc_table(pq->metric_type);
+      // faiss trains a PQ under an HNSW through the HNSW: it adds the code-to-code table that later
+      // inserts compare with. This one only borrows the storage.
+      T_CHECK_NOTNULL(dynamic_cast<faiss::IndexPQ*>(storage.get()));
+      faiss::IndexHNSWPQ trainer;
+      trainer.storage = storage.get();
+      trainer.train(n, rows);
     }
     return {std::move(storage), nullptr};
   }
 };
 
+// Puts |hnsw| under an L2Norm transform and an IDMap, as faiss' index factory does.
+std::unique_ptr<faiss::Index> WrapHnsw(std::unique_ptr<faiss::IndexHNSW> hnsw, bool l2_norm,
+                                       bool id_map) {
+  std::unique_ptr<faiss::Index> index = std::move(hnsw);
+  if (l2_norm) {
+    auto norm = std::make_unique<faiss::NormalizationTransform>(index->d);
+    auto wrapped = std::make_unique<faiss::IndexPreTransform>(index.get());
+    wrapped->own_fields = true;
+    index.release();
+    wrapped->prepend_transform(norm.get());
+    norm.release();
+    index = std::move(wrapped);
+  }
+  if (id_map) {
+    auto wrapped = std::make_unique<faiss::IndexIDMap>(index.get());
+    wrapped->own_fields = true;
+    index.release();
+    index = std::move(wrapped);
+  }
+  return index;
+}
+
+// The graph is built on the float rows, whose place the codes then take. Inserting a row compares
+// stored rows with each other, and faiss can only estimate the distance of a query to a RaBitQ
+// code, not that of two codes. The graph stays right: the codes are those of the rotated rows, and
+// a rotation keeps every distance. The float rows never reach the file.
 class RaBitQQuantizer final : public HnswQuantizer {
  public:
   using HnswQuantizer::HnswQuantizer;
 
-  // Inserting a row compares stored vectors with each other, which RaBitQ codes can't do.
   bool CanInsertIntoCodes() const override { return false; }
-  bool CanRetryEncoding() const override { return true; }
 
-  // A plain IndexHNSW, which faiss has no factory string for. Its storage is made by Train(), once
-  // the rows' mean is known.
+  // A plain IndexHNSW, which faiss has no factory string for. Its storage is made by Train().
   std::unique_ptr<faiss::Index> CreateIndex(bool use_custom_row_id) const override {
     auto hnsw = std::make_unique<faiss::IndexHNSW>(common_params_.dim, index_params_.M, metric_);
     hnsw->own_fields = true;
-    const bool l2_norm = common_params_.metric_type == MetricType::kCosineSimilarity &&
-                         !common_params_.is_vector_normed;
-    return HnswLayers::Wrap(std::move(hnsw), l2_norm, use_custom_row_id);
+    return WrapHnsw(std::move(hnsw), faiss_util::HnswNormalizesRows(common_params_),
+                    use_custom_row_id);
   }
 
   // The codes are those of the rotated rows (padded to 128 or a multiple of 256 dimensions) against

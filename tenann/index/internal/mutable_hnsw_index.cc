@@ -17,7 +17,7 @@
  * under the License.
  */
 
-#include "tenann/index/internal/hnsw_layers.h"
+#include "tenann/index/internal/mutable_hnsw_index.h"
 
 #include <tuple>
 #include <utility>
@@ -27,43 +27,37 @@
 
 namespace tenann {
 
-std::unique_ptr<faiss::Index> HnswLayers::Wrap(std::unique_ptr<faiss::IndexHNSW> hnsw, bool l2_norm,
-                                               bool id_map) {
-  std::unique_ptr<faiss::Index> index = std::move(hnsw);
-  if (l2_norm) {
-    auto norm = std::make_unique<faiss::NormalizationTransform>(index->d);
-    auto wrapped = std::make_unique<faiss::IndexPreTransform>(index.get());
-    wrapped->own_fields = true;
-    index.release();
-    wrapped->prepend_transform(norm.get());
-    norm.release();
-    index = std::move(wrapped);
-  }
-  if (id_map) {
-    auto wrapped = std::make_unique<faiss::IndexIDMap>(index.get());
-    wrapped->own_fields = true;
-    index.release();
-    index = std::move(wrapped);
-  }
-  return index;
-}
-
-HnswLayers::HnswLayers(faiss::Index* index, const VectorIndexCommonParams* common_params)
+MutableHnswIndex::MutableHnswIndex(faiss::Index* index,
+                                   const VectorIndexCommonParams* common_params)
     : root_(index) {
   std::tie(id_map_, transform_, hnsw_) =
       faiss_util::CheckAndUnpackHnswMutable(index, common_params);
 }
 
-bool HnswLayers::only_normalizes() const {
+bool MutableHnswIndex::only_normalizes() const {
   return transform_ != nullptr && transform_->chain.size() == 1 &&
          dynamic_cast<const faiss::NormalizationTransform*>(transform_->chain[0]) != nullptr;
 }
 
-void HnswLayers::ReserveRowIds(size_t n) {
+void MutableHnswIndex::ReserveRowIds(size_t n) {
   if (id_map_ != nullptr) id_map_->id_map.reserve(id_map_->id_map.size() + n);
 }
 
-void HnswLayers::RowsAdded(const std::vector<faiss::idx_t>& row_ids, size_t first, size_t n) {
+void MutableHnswIndex::AddRows(faiss::idx_t n, const float* rows,
+                               const std::vector<faiss::idx_t>& row_ids, size_t first) {
+  hnsw_->add(n, rows);
+  UpdateOuterIndexes(n, row_ids, first);
+}
+
+void MutableHnswIndex::AdoptGraph(faiss::idx_t n, faiss::HNSW&& graph,
+                                  const std::vector<faiss::idx_t>& row_ids) {
+  hnsw_->ntotal = hnsw_->storage->ntotal;
+  hnsw_->hnsw = std::move(graph);
+  UpdateOuterIndexes(n, row_ids, 0);
+}
+
+void MutableHnswIndex::UpdateOuterIndexes(faiss::idx_t n, const std::vector<faiss::idx_t>& row_ids,
+                                          size_t first) {
   if (transform_ != nullptr) transform_->ntotal = hnsw_->ntotal;
   if (id_map_ != nullptr) {
     const auto begin = row_ids.begin() + first;
@@ -72,8 +66,9 @@ void HnswLayers::RowsAdded(const std::vector<faiss::idx_t>& row_ids, size_t firs
   }
 }
 
-void HnswLayers::ReplaceStorage(std::unique_ptr<faiss::Index> storage,
-                                std::unique_ptr<faiss::VectorTransform> transform, bool trained) {
+void MutableHnswIndex::ReplaceStorage(std::unique_ptr<faiss::Index> storage,
+                                      std::unique_ptr<faiss::VectorTransform> transform,
+                                      bool trained) {
   std::unique_ptr<faiss::IndexPreTransform> added;
   if (transform != nullptr) {
     if (transform_ == nullptr) added = std::make_unique<faiss::IndexPreTransform>();
@@ -83,7 +78,7 @@ void HnswLayers::ReplaceStorage(std::unique_ptr<faiss::Index> storage,
 
   // No throw from here on.
   if (added != nullptr) {
-    added->d = hnsw_->d;
+    added->d = hnsw_->d;  // still that of the rows; the storage may have padded them
     added->metric_type = hnsw_->metric_type;
     added->ntotal = hnsw_->ntotal;
     added->own_fields = true;

@@ -37,8 +37,8 @@ set(TENANN_SRC
     index/internal/sq_fold_kernels_arm.cc
     index/internal/sq_fold_kernels_x86.cc
     index/internal/hnsw_build_storage.cc
-    index/internal/hnsw_layers.cc
     index/internal/hnsw_quantizer.cc
+    index/internal/mutable_hnsw_index.cc
     index/internal/rabitq_util.cc
     index/internal/pipnn/hnsw_pipnn_build.cc
     index/internal/pipnn/insert_layer.cc

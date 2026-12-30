@@ -34,8 +34,8 @@ struct Index;
 namespace tenann {
 
 class HnswBuildStorage;
-class HnswLayers;
 class HnswQuantizer;
+class MutableHnswIndex;
 struct HnswCodes;
 
 /// Index builder for the faiss HNSW family, including HNSWFlat (no
@@ -57,10 +57,11 @@ struct HnswCodes;
 ///   than the distances a search uses.
 /// - SQ encodes the rows, then builds its graph on the codes in one batch at
 ///   Flush(), as faiss does: those are the distances its search uses.
-/// - RaBitQ builds its graph on the rows, as PQ does. At Flush() the rows are rotated (padded to
-///   128 or a multiple of 256 dimensions) and encoded against the mean of the finite rows; the
-///   RaBitQ storage takes the rows' place and the rotation joins the index's transform chain. A
-///   rotation keeps every distance, so the graph holds in the rotated space.
+/// - RaBitQ builds its graph on the rows too, as its codes can't be compared with each other. At
+///   Flush() the rows are rotated (padded to 128 or a multiple of 256 dimensions) and encoded
+///   against the mean of the finite rows; the RaBitQ storage takes the rows' place and the rotation
+///   joins the index's transform chain. A rotation keeps every distance, so the graph holds in the
+///   rotated space.
 /// Rows added after the first Flush() go through the parent
 /// (FaissIndexBuilderWithBuffer), straight into the quantized storage. RaBitQ refuses them:
 /// inserting a row compares stored vectors with each other, which RaBitQ codes can't do.
@@ -122,15 +123,15 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   // Puts a graph built over the staged rows in place; the rows join the storage.
   void AdoptGraph(faiss::HNSW* graph);
   // After a graph build on the float rows: has the quantizer encode them and puts the codes in
-  // their place. Nothing to do for Flat.
-  void EncodeRows();
+  // their place. The graph stays. Nothing to do for Flat.
+  void ReplaceRowsWithCodes();
   // For a quantizer whose graph is built on the codes: trains it on the staged rows and builds the
   // graph while the rows are encoded, or takes |graph| when PiPNN built it already.
   void BuildOnCodes(faiss::HNSW* graph);
   // Hands the codes to the index and frees the float rows. The index counts as trained when it
   // holds rows (untrained otherwise, as the buffered path leaves it).
-  void InstallCodes(HnswLayers* layers, HnswCodes codes, bool trained);
-  void CheckRowIds(const HnswLayers& layers, idx_t num_rows) const;
+  void InstallCodes(MutableHnswIndex* index, HnswCodes codes, bool trained);
+  void CheckRowIds(const MutableHnswIndex& index, idx_t num_rows) const;
   void CheckGraphIntact() const;
   // An index of codes that rows can't be inserted into takes rows only before the first Flush().
   void CheckCanAddRows() const;
@@ -155,8 +156,9 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   bool staged_rows_normalized_ = false;
   GraphBuildInfo graph_build_info_;
   std::vector<idx_t> staged_ids_;
-  // Set while a graph build mutates the index; still set afterwards only if that build threw,
-  // leaving the graph, storage and IDMap out of step, so the index must not be added to or written.
+  // Set while a step runs that can't be done again; still set afterwards only if it threw. The
+  // graph, storage and IDMap may be out of step then, or the storage for the codes is gone, so the
+  // index must not be added to or written.
   bool graph_broken_ = false;
 };
 
