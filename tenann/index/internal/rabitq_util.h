@@ -46,8 +46,8 @@ constexpr size_t kEncodeBatchRows = 64 * 1024;
 /// The rotation RaBitQ codes are computed in: three rounds of random sign flips and a fast
 /// Walsh-Hadamard transform of each power-of-two block (768 is 512 + 256), with a fixed permutation
 /// across the blocks between rounds. `dim` is padded with zeros to 128 or a multiple of 256: 1-bit
-/// codes are compared 256 bits at a time, and what is padded makes them more accurate. Codes of
-/// more bits per dimension gain next to nothing from it; a file may hold any multiple of 64.
+/// codes are compared 256 bits at a time, and what is padded makes them more accurate. 4-bit
+/// codes gained next to nothing from it at 384 dimensions; a file may hold any multiple of 64.
 std::unique_ptr<faiss::BlockHadamardRotation> MakeRotation(int dim);
 
 /// What to multiply a query by before an inner-product search over RaBitQ codes of the rows'
@@ -67,8 +67,8 @@ bool IsFiniteRow(const float* row, size_t dim);
 
 /// The length above which a row must not count in full in a mean the codes depend on: one row a
 /// million times longer than the others would move the mean away from all of them. Four times the
-/// 90th percentile of the lengths of the finite rows, over an even selection of the n rows: rows of
-/// embeddings all lie below it. Infinite when that is zero or there is no such row.
+/// 90th percentile of the lengths of the finite rows that are not zero: rows of embeddings all lie
+/// below it. Infinite when there is no such row.
 double LongRowLimit(size_t n, size_t dim, const float* x);
 
 /// Mean of the rows that are finite in the sense of IsFiniteRow, accumulated in double; zero when

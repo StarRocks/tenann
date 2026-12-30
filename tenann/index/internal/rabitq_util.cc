@@ -67,18 +67,16 @@ bool IsFiniteRow(const float* row, size_t dim) {
 }
 
 double LongRowLimit(size_t n, size_t dim, const float* x) {
-  constexpr size_t kMaxRows = 4096;
-  const size_t m = std::min(n, kMaxRows);
-  std::vector<double> lengths;
-  lengths.reserve(m);
-  for (size_t i = 0; i < m; i++) {
-    const float squared = faiss::fvec_norm_L2sqr(x + i * n / m * dim, dim);
-    if (std::isfinite(squared)) lengths.push_back(std::sqrt(static_cast<double>(squared)));
+  std::vector<float> squares;
+  squares.reserve(n);
+  for (size_t i = 0; i < n; i++) {
+    const float squared = faiss::fvec_norm_L2sqr(x + i * dim, dim);
+    if (std::isfinite(squared) && squared > 0) squares.push_back(squared);
   }
-  if (lengths.empty()) return std::numeric_limits<double>::infinity();
-  const auto nth = lengths.begin() + (lengths.size() - 1) * 9 / 10;
-  std::nth_element(lengths.begin(), nth, lengths.end());
-  return *nth > 0 ? 4 * *nth : std::numeric_limits<double>::infinity();
+  if (squares.empty()) return std::numeric_limits<double>::infinity();
+  const auto nth = squares.begin() + (squares.size() - 1) * 9 / 10;
+  std::nth_element(squares.begin(), nth, squares.end());
+  return 4 * std::sqrt(static_cast<double>(*nth));
 }
 
 size_t FiniteMean(size_t n, size_t dim, const float* x, std::vector<float>* mean) {

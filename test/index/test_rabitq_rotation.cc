@@ -192,6 +192,16 @@ TEST(RaBitQRotationTest, MeanSkipsNonFiniteRows) {
   const double limit = 4 * std::sqrt(2.0);
   EXPECT_NEAR(mean[0], (99 + 0.6 * limit) / 100, 1e-5);
   EXPECT_NEAR(mean[1], (99 - 0.8 * limit) / 100, 1e-5);
+  // The limit does not depend on the order of the rows, nor on how many are zero.
+  constexpr int kMany = 8192;
+  std::vector<float> mixed(2 * kMany, 0.0f);
+  for (int first : {0, 1}) {
+    for (float small : {0.0f, 0.01f}) {
+      for (int i = 0; i < kMany; i++) mixed[2 * i] = i % 2 == first ? 1.0f : small;
+      EXPECT_FLOAT_EQ(rabitq::LongRowLimit(kMany, 2, mixed.data()), 4.0f) << first << " " << small;
+    }
+  }
+  EXPECT_TRUE(std::isinf(rabitq::LongRowLimit(1, 2, std::vector<float>(2, 0.0f).data())));
   EXPECT_EQ(rabitq::FiniteMean(0, 2, rows.data(), &mean), 0u);
   EXPECT_EQ(mean, std::vector<float>(2, 0.0f));
 }
