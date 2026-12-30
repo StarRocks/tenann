@@ -29,24 +29,15 @@
 #include <stdexcept>
 
 #include "faiss/IndexHNSW.h"
-#include "faiss/IndexIDMap.h"
-#include "faiss/IndexPQ.h"
-#include "faiss/IndexPreTransform.h"
-#include "faiss/IndexRaBitQ.h"
-#include "faiss/IndexScalarQuantizer.h"
-#include "faiss/VectorTransform.h"
-#include "faiss/index_factory.h"
 #include "faiss/utils/distances.h"
-#include "faiss_hnsw_index_builder.h"
 #include "tenann/common/logging.h"
 #include "tenann/common/typed_seq_view.h"
 #include "tenann/index/index.h"
-#include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/hnsw_build_storage.h"
+#include "tenann/index/internal/hnsw_layers.h"
+#include "tenann/index/internal/hnsw_quantizer.h"
 #include "tenann/index/internal/metric_util.h"
 #include "tenann/index/internal/pipnn/hnsw_pipnn_build.h"
-#include "tenann/index/internal/rabitq_util.h"
-#include "tenann/index/internal/sq8_fold.h"
 #include "tenann/index/parameter_serde.h"
 #include "tenann/util/runtime_profile.h"
 #include "tenann/util/runtime_profile_macros.h"
@@ -54,94 +45,54 @@
 namespace tenann {
 
 namespace {
+
 double Seconds() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+template <typename Params>
+Params Fetch(const IndexMeta& meta) {
+  Params params;
+  FetchParameters(meta, &params);
+  return params;
+}
+
+// Lends |storage| to the HNSW: it has its own back when this goes, also when a build throws.
+class LentStorage {
+ public:
+  LentStorage(faiss::IndexHNSW* hnsw, faiss::Index* storage) : hnsw_(hnsw), own_(hnsw->storage) {
+    hnsw_->storage = storage;
+  }
+  ~LentStorage() { hnsw_->storage = own_; }
+  T_FORBID_COPY_AND_ASSIGN(LentStorage);
+
+ private:
+  faiss::IndexHNSW* hnsw_;
+  faiss::Index* own_;
+};
+
 }  // namespace
 
 FaissHnswIndexBuilder::FaissHnswIndexBuilder(const IndexMeta& meta)
-    : FaissIndexBuilderWithBuffer(meta) {
-  FetchParameters(meta, &index_params_);
-  FetchParameters(meta, &search_params_);
-
-  auto q = index_params_.quantizer;
-  T_CHECK(q == static_cast<int>(ScalarQuantizerType::kFlat) ||
-          q == static_cast<int>(ScalarQuantizerType::kSQ4) ||
-          q == static_cast<int>(ScalarQuantizerType::kSQ8) ||
-          q == static_cast<int>(ScalarQuantizerType::kPQ) ||
-          q == static_cast<int>(ScalarQuantizerType::kRaBitQ))
-      << "invalid HNSW quantizer value: " << q;
-
-  if (q == static_cast<int>(ScalarQuantizerType::kPQ)) {
-    T_CHECK_GE(index_params_.nbits_pq, 4);
-    T_CHECK_LE(index_params_.nbits_pq, 16);
-    T_CHECK_GT(index_params_.m_pq, 0);
-    T_CHECK_EQ(common_params_.dim % index_params_.m_pq, 0)
-        << "HNSW+PQ requires dim (" << common_params_.dim << ") to be divisible by m_pq ("
-        << index_params_.m_pq << ")";
-    faiss_util::EstimateHnswPqSdcBytes(index_params_.m_pq, index_params_.nbits_pq);
-  }
-}
+    : FaissIndexBuilderWithBuffer(meta),
+      index_params_(Fetch<FaissHnswIndexParams>(meta)),
+      search_params_(Fetch<FaissHnswSearchParams>(meta)),
+      quantizer_(
+          HnswQuantizer::Create(common_params_, index_params_, ToFaissMetric(physical_metric_))) {}
 
 FaissHnswIndexBuilder::~FaissHnswIndexBuilder() {}
 
-size_t FaissHnswIndexBuilder::GetMinTrainRows() const {
-  switch (static_cast<ScalarQuantizerType>(index_params_.quantizer)) {
-    case ScalarQuantizerType::kPQ:
-      // faiss' recommendation: at least 100 training rows per centroid; the
-      // PQ codebook has 2^nbits_pq centroids.
-      T_CHECK_LT(static_cast<size_t>(index_params_.nbits_pq), std::numeric_limits<size_t>::digits);
-      T_CHECK_LE(static_cast<size_t>(1) << index_params_.nbits_pq,
-                 std::numeric_limits<size_t>::max() / 100);
-      return (static_cast<size_t>(1) << index_params_.nbits_pq) * 100;
-    case ScalarQuantizerType::kSQ4:
-    case ScalarQuantizerType::kSQ8:
-      return 1;
-    case ScalarQuantizerType::kRaBitQ:
-    case ScalarQuantizerType::kFlat:
-    default:
-      return 0;
-  }
-}
+size_t FaissHnswIndexBuilder::GetMinTrainRows() const { return quantizer_->MinTrainRows(); }
 
 IndexRef FaissHnswIndexBuilder::InitIndex() {
   try {
-    const int q = index_params_.quantizer;
-    // create faiss index factory string
-    auto factory_string =
-        faiss_util::GetHnswRepr(common_params_, index_params_, use_custom_row_id_);
     const auto faiss_metric = ToFaissMetric(physical_metric_);
-
-    // create faiss index
-    auto index = std::unique_ptr<faiss::Index>(
-        faiss::index_factory(common_params_.dim, factory_string.c_str(), faiss_metric));
-    auto [id_map, transform, index_hnsw] =
-        faiss_util::CheckAndUnpackHnswMutable(index.get(), &common_params_);
-    const bool rabitq = q == static_cast<int>(ScalarQuantizerType::kRaBitQ);
-    if (rabitq) {
-      // The factory made an IndexHNSWFlat. A plain IndexHNSW takes its place and its storage, so
-      // that the index serializes as a plain HNSW over whatever storage it ends up with.
-      auto plain =
-          std::make_unique<faiss::IndexHNSW>(common_params_.dim, index_params_.M, faiss_metric);
-      plain->own_fields = true;
-      plain->storage = index_hnsw->storage;
-      index_hnsw->storage = nullptr;
-      index_hnsw->own_fields = false;
-      faiss::IndexHNSW* replaced = index_hnsw;
-      index_hnsw = plain.get();
-      if (transform != nullptr) {
-        transform->index = plain.release();
-        delete replaced;
-      } else if (id_map != nullptr) {
-        id_map->index = plain.release();
-        delete replaced;
-      } else {
-        index.reset(plain.release());
-      }
-    }
+    auto index = quantizer_->CreateIndex(use_custom_row_id_);
+    HnswLayers layers(index.get(), &common_params_);
+    faiss::IndexHNSW* index_hnsw = layers.hnsw();
     T_CHECK_EQ(index_hnsw->metric_type, faiss_metric)
         << "faiss HNSW factory ignored the requested metric";
-    T_CHECK_EQ(index_hnsw->storage->metric_type, faiss_metric)
+    T_CHECK(index_hnsw->storage == nullptr || index_hnsw->storage->metric_type == faiss_metric)
         << "faiss HNSW storage ignored the requested metric";
 
     // set index parameters
@@ -155,52 +106,33 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
                         << ", check_relative_distance: "
                         << index_hnsw->hnsw.check_relative_distance;
 
-    // Swap in the build storage. For Flat it serializes as the IndexFlat it replaces; an SQ/PQ
-    // storage is set aside, untrained, until Flush encodes the rows into it. A transform other than
-    // the L2Norm that GetHnswRepr adds keeps the generic path.
+    // Swap in the build storage. For Flat it serializes as the IndexFlat it replaces; otherwise the
+    // codes take its place at Flush. A transform other than the L2Norm that GetHnswRepr adds keeps
+    // the generic path.
     build_storage_ = nullptr;
-    quantized_storage_.reset();
-    graph_on_codes_ = false;
-    rabitq_ = rabitq;
+    untrained_storage_.reset();
     normalize_rows_ = false;
     unit_rows_ = false;
     pipnn_pending_ = false;
     staged_rows_normalized_ = false;
     staged_ids_.clear();
     graph_broken_ = false;
-    const bool l2norm_only =
-        transform == nullptr ||
-        (transform->chain.size() == 1 &&
-         dynamic_cast<const faiss::NormalizationTransform*>(transform->chain[0]) != nullptr);
-    const bool flat = q == static_cast<int>(ScalarQuantizerType::kFlat);
-    const faiss::Index* storage = index_hnsw->storage;
-    const bool stageable =
-        flat || rabitq ? dynamic_cast<const faiss::IndexFlat*>(storage) != nullptr
-                       : dynamic_cast<const faiss::IndexScalarQuantizer*>(storage) != nullptr ||
-                             dynamic_cast<const faiss::IndexPQ*>(storage) != nullptr;
-    if (stageable && l2norm_only && index_hnsw->own_fields) {
-      normalize_rows_ = transform != nullptr;
-      graph_on_codes_ = dynamic_cast<const faiss::IndexScalarQuantizer*>(storage) != nullptr;
+    if ((!layers.has_transform() || layers.only_normalizes()) && index_hnsw->own_fields) {
+      normalize_rows_ = layers.has_transform();
       unit_rows_ =
           normalize_rows_ || (common_params_.metric_type == MetricType::kCosineSimilarity &&
                               common_params_.is_vector_normed);
       auto build_storage = std::make_unique<HnswBuildStorage>(
           common_params_.dim, faiss_metric, memory_accountant_,
-          index_writer_options_.hnsw_int8_build && !graph_on_codes_, unit_rows_);
-      if (flat || rabitq) {
-        // RaBitQ: the storage is made at Flush(), once the rows' mean is known.
-        delete index_hnsw->storage;
-      } else {
-        quantized_storage_.reset(index_hnsw->storage);
-        // PQ: the float rows need no training; the HNSW adds to them before the quantizer is
-        // trained.
-        index_hnsw->is_trained = !graph_on_codes_;
-      }
-      index_hnsw->storage = build_storage.release();
-      build_storage_ = static_cast<HnswBuildStorage*>(index_hnsw->storage);
+          index_writer_options_.hnsw_int8_build && !quantizer_->BuildsGraphOnCodes(), unit_rows_);
+      untrained_storage_.reset(index_hnsw->storage);
+      build_storage_ = build_storage.release();
+      index_hnsw->storage = build_storage_;
+      // The float rows need no training: the HNSW adds to them before the quantizer is trained.
+      index_hnsw->is_trained = !quantizer_->BuildsGraphOnCodes();
     }
-    T_CHECK(!rabitq || build_storage_ != nullptr)
-        << "HNSW RaBitQ stages its rows; a transform other than L2Norm is not supported";
+    T_CHECK(index_hnsw->storage != nullptr)
+        << "this HNSW quantizer stages its rows; a transform other than L2Norm is not supported";
 
     graph_build_info_ = GraphBuildInfo();
     graph_build_info_.pipnn_requested = index_writer_options_.pipnn_requested;
@@ -256,8 +188,8 @@ IndexBuilder& FaissHnswIndexBuilder::Flush() {
       // Also when Add() built every row already, at a flush threshold.
       info.method = GraphBuildInfo::Method::kInsertion;
     }
-    if (graph_on_codes_) {
-      BuildOnQuantizedStorage(graph.get());
+    if (quantizer_->BuildsGraphOnCodes()) {
+      BuildOnCodes(graph.get());
     } else {
       if (by_pipnn) {
         AdoptGraph(graph.get());
@@ -266,11 +198,7 @@ IndexBuilder& FaissHnswIndexBuilder::Flush() {
       }
       build_storage_->FinishBuild();
       std::vector<idx_t>().swap(staged_ids_);
-      if (quantized_storage_ != nullptr) {
-        EncodeIntoQuantizedStorage();
-      } else if (rabitq_) {
-        EncodeIntoRaBitQStorage();
-      }
+      EncodeRows();
     }
     info.build_seconds = Seconds() - t0;
   }
@@ -312,15 +240,15 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
   pipnn::HnswPipnnStats stats;
   const double t0 = Seconds();
   try {
-    auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
+    HnswLayers layers(GetFaissIndex());
     const pipnn::Int8Kernels* kernels = pipnn::BestKernels();
-    if (kernels == nullptr || index_hnsw->ntotal != 0) {
+    if (kernels == nullptr || layers.hnsw()->ntotal != 0) {
       info.pipnn_skip = kernels == nullptr ? GraphBuildInfo::PipnnSkip::kCpu
                                            : GraphBuildInfo::PipnnSkip::kNotFirstBuild;
       return false;
     }
     // Room for the row ids now: once the graph is built nothing may fail before the index has it.
-    if (id_map != nullptr) id_map->id_map.reserve(id_map->id_map.size() + staged_ids_.size());
+    layers.ReserveRowIds(staged_ids_.size());
 
     pipnn::HnswPipnnParams params;
     // Within range, then the nearest multiple of 3, as the partition is 3 ways at its second level.
@@ -334,15 +262,12 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
     info.candidates = params.candidates;
     info.kernel = kernels->name;
 
-    float* rows = build_storage_->staged_data();
-    if (normalize_rows_ && !staged_rows_normalized_) {
-      faiss::fvec_renorm_L2(common_params_.dim, n, rows);
-      staged_rows_normalized_ = true;
-    }
+    NormalizeStaged(n);
+    staged_rows_normalized_ = normalize_rows_;
     // An empty graph with the index's degrees, efConstruction and level generator.
-    *graph = std::make_unique<faiss::HNSW>(index_hnsw->hnsw);
-    switch (pipnn::BuildHnswGraph(*kernels, rows, n, common_params_.dim, params, graph->get(),
-                                  &stats)) {
+    *graph = std::make_unique<faiss::HNSW>(layers.hnsw()->hnsw);
+    switch (pipnn::BuildHnswGraph(*kernels, build_storage_->staged_data(), n, common_params_.dim,
+                                  params, graph->get(), &stats)) {
       case pipnn::HnswPipnnResult::kBuilt:
         break;
       case pipnn::HnswPipnnResult::kUnencodableRows:
@@ -396,10 +321,10 @@ bool FaissHnswIndexBuilder::BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* gr
 }
 
 void FaissHnswIndexBuilder::AdoptGraph(faiss::HNSW* graph) {
-  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
+  HnswLayers layers(GetFaissIndex());
+  faiss::IndexHNSW* index_hnsw = layers.hnsw();
   const idx_t n = build_storage_->num_staged();
-  T_CHECK(id_map == nullptr || static_cast<idx_t>(staged_ids_.size()) == n)
-      << "rows of an index with custom row ids must be added with their row ids";
+  CheckRowIds(layers, n);
   // What IndexHNSW::add does around its insertions: the rows join the storage, in place, and the
   // wrappers' bookkeeping follows. The storage's 8-bit copy, kept until now for an insertion build
   // the batch build could still fall back to, is not filled.
@@ -408,162 +333,58 @@ void FaissHnswIndexBuilder::AdoptGraph(faiss::HNSW* graph) {
   build_storage_->add(n, build_storage_->staged_data());
   index_hnsw->ntotal = build_storage_->ntotal;
   index_hnsw->hnsw = std::move(*graph);
-  if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
-  if (id_map != nullptr) {
-    id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
-    id_map->ntotal = index_hnsw->ntotal;
-  }
+  layers.RowsAdded(staged_ids_, 0, n);
   graph_broken_ = false;
   staged_ids_.clear();
   staged_rows_normalized_ = false;
 }
 
-void FaissHnswIndexBuilder::EncodeIntoQuantizedStorage() {
-  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
-  HnswBuildStorage* rows = build_storage_;
-  const idx_t n = rows->ntotal;
-  graph_broken_ = true;
-  index_hnsw->storage = quantized_storage_.get();
-  try {
-    if (n > 0) {
-      // IndexHNSWPQ::train trains the storage and the code-to-code table that later inserts compare
-      // with; then the rows, normalized already for cosine, are encoded.
-      index_hnsw->train(n, rows->get_xb());
-      index_hnsw->storage->add(n, rows->get_xb());
-    }
-    TakeQuantizedStorage(n > 0);
-  } catch (...) {
-    // The index owns the float rows again; the quantized storage stays ours.
-    index_hnsw->storage = rows;
-    throw;
+void FaissHnswIndexBuilder::EncodeRows() {
+  HnswLayers layers(GetFaissIndex());
+  const idx_t n = build_storage_->ntotal;
+  const float* rows = build_storage_->get_xb();
+  // The index keeps the float rows and their graph until the codes are complete.
+  graph_broken_ = !quantizer_->CanRetryEncoding();
+  HnswCodes codes = quantizer_->Train(std::move(untrained_storage_), n, rows);
+  if (codes.storage != nullptr) {
+    if (n > 0) quantizer_->Encode(&codes, n, rows);
+    InstallCodes(&layers, std::move(codes), n > 0);
   }
   graph_broken_ = false;
 }
 
-void FaissHnswIndexBuilder::EncodeIntoRaBitQStorage() {
-  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
-  HnswBuildStorage* rows = build_storage_;
-  const idx_t n = rows->ntotal;
-  const size_t dim = common_params_.dim;
-
-  // Everything that can fail happens before the index is touched: it still holds the float rows
-  // and its graph if this throws.
-  auto rotation = rabitq::MakeRotation(common_params_.dim);
-  const int d_out = rotation->d_out;
-  auto storage = std::make_unique<faiss::IndexRaBitQ>(d_out, index_hnsw->metric_type,
-                                                      index_params_.rabitq_nbits);
-  storage->qb = kRaBitQQueryBits;
-  if (n > 0) {
-    // The rows are normalized already for cosine. A rotation is linear, so the mean of the rotated
-    // rows is the rotated mean.
-    std::vector<float> mean;
-    rabitq::FiniteMean(n, dim, rows->get_xb(), &mean);
-    storage->center.resize(d_out);
-    rotation->apply_noalloc(1, mean.data(), storage->center.data());
-    storage->is_trained = true;
-    const size_t code_size = storage->code_size;
-    storage->codes.resize(static_cast<size_t>(n) * code_size);
-    rabitq::ForEachRotatedBatch(
-        *rotation, n, rows->get_xb(), [&](size_t first, size_t num_rows, const float* rotated) {
-          storage->sa_encode(num_rows, rotated, storage->codes.data() + first * code_size);
-        });
-    storage->ntotal = n;
-  } else {
-    // No rows, no mean: the storage stays untrained, as an empty quantized HNSW does.
-    storage->is_trained = false;
-  }
-  std::unique_ptr<faiss::IndexPreTransform> new_transform;
-  if (transform == nullptr) {
-    new_transform = std::make_unique<faiss::IndexPreTransform>();
-    new_transform->chain.reserve(1);
-  } else {
-    transform->chain.reserve(transform->chain.size() + 1);
-  }
-
-  // No throw from here on.
-  const bool trained = n > 0;
-  index_hnsw->storage = storage.release();
-  index_hnsw->d = d_out;
-  index_hnsw->is_trained = trained;
-  build_storage_ = nullptr;
-  delete rows;
-  if (transform != nullptr) {
-    transform->chain.push_back(rotation.release());
-    transform->is_trained = trained;
-  } else {
-    faiss::IndexPreTransform* pt = new_transform.release();
-    pt->d = common_params_.dim;
-    pt->metric_type = index_hnsw->metric_type;
-    pt->ntotal = index_hnsw->ntotal;
-    pt->is_trained = trained;
-    pt->own_fields = true;
-    pt->index = index_hnsw;
-    pt->chain.push_back(rotation.release());
-    if (id_map != nullptr) {
-      id_map->index = pt;
-    } else {
-      index_ref_->SetIndexRaw(pt);
-    }
-  }
-  if (id_map != nullptr) id_map->is_trained = trained;
-}
-
-void FaissHnswIndexBuilder::BuildOnQuantizedStorage(faiss::HNSW* graph) {
-  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
-  HnswBuildStorage* rows = build_storage_;
-  const idx_t n = rows->num_staged();
-  T_CHECK(id_map == nullptr || static_cast<idx_t>(staged_ids_.size()) == n)
-      << "rows of an index with custom row ids must be added with their row ids";
-  float* x = rows->staged_data();
-  if (normalize_rows_ && !staged_rows_normalized_) faiss::fvec_renorm_L2(common_params_.dim, n, x);
+void FaissHnswIndexBuilder::BuildOnCodes(faiss::HNSW* graph) {
+  HnswLayers layers(GetFaissIndex());
+  faiss::IndexHNSW* index_hnsw = layers.hnsw();
+  const idx_t n = build_storage_->num_staged();
+  CheckRowIds(layers, n);
+  NormalizeStaged(n);
   staged_rows_normalized_ = false;
+  const float* rows = build_storage_->staged_data();
   graph_broken_ = true;
-  index_hnsw->storage = quantized_storage_.get();
-  try {
-    if (n > 0) {
-      // As faiss builds IndexHNSWSQ: train the quantizer, then add, which encodes the rows and
-      // inserts them comparing codes.
-      index_hnsw->train(n, x);
-      // Compare codes through the folded kernels during the graph build too.
-      if (faiss::IndexScalarQuantizer* folded =
-              MakeFoldedSq(dynamic_cast<faiss::IndexScalarQuantizer*>(quantized_storage_.get()))) {
-        quantized_storage_.reset(folded);
-        index_hnsw->storage = folded;
-      }
-      if (graph != nullptr) {
-        // PiPNN built the graph already: the rows are encoded only.
-        index_hnsw->storage->add(n, x);
-        index_hnsw->ntotal = index_hnsw->storage->ntotal;
-        index_hnsw->hnsw = std::move(*graph);
-      } else {
-        index_hnsw->add(n, x);
-      }
+  HnswCodes codes = quantizer_->Train(std::move(untrained_storage_), n, rows);
+  {
+    LentStorage lent(index_hnsw, codes.storage.get());
+    if (n > 0 && graph != nullptr) {
+      quantizer_->Encode(&codes, n, rows);
+      index_hnsw->ntotal = codes.storage->ntotal;
+      index_hnsw->hnsw = std::move(*graph);
+    } else if (n > 0) {
+      // Encodes the rows, then inserts them comparing codes.
+      index_hnsw->is_trained = true;
+      index_hnsw->add(n, rows);
     }
-    if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
-    if (id_map != nullptr) {
-      id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin(), staged_ids_.end());
-      id_map->ntotal = index_hnsw->ntotal;
-    }
-    TakeQuantizedStorage(n > 0);
-  } catch (...) {
-    // As above: until TakeQuantizedStorage() is through, the quantized storage has its owner here.
-    index_hnsw->storage = rows;
-    throw;
+    layers.RowsAdded(staged_ids_, 0, n);
   }
+  InstallCodes(&layers, std::move(codes), n > 0);
   std::vector<idx_t>().swap(staged_ids_);
   graph_broken_ = false;
 }
 
-void FaissHnswIndexBuilder::TakeQuantizedStorage(bool trained) {
-  // The one step that can throw: from here on the storage changes hands.
-  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
-  HnswBuildStorage* rows = build_storage_;
-  index_hnsw->storage = quantized_storage_.release();
+void FaissHnswIndexBuilder::InstallCodes(HnswLayers* layers, HnswCodes codes, bool trained) {
+  layers->ReplaceStorage(std::move(codes.storage), std::move(codes.transform), trained);
   build_storage_ = nullptr;
-  delete rows;
-  index_hnsw->is_trained = trained;
-  if (transform != nullptr) transform->is_trained = trained;
-  if (id_map != nullptr) id_map->is_trained = trained;
+  index_ref_->SetIndexRaw(layers->root());
 }
 
 void FaissHnswIndexBuilder::AddRaw(const TypedSliceIterator<float>& input_row_iterator) {
@@ -601,13 +422,18 @@ void FaissHnswIndexBuilder::AddWithRowIdsAndNullFlags(
   });
 }
 
+void FaissHnswIndexBuilder::CheckRowIds(const HnswLayers& layers, idx_t num_rows) const {
+  T_CHECK(!layers.has_row_ids() || static_cast<idx_t>(staged_ids_.size()) == num_rows)
+      << "rows of an index with custom row ids must be added with their row ids";
+}
+
 void FaissHnswIndexBuilder::CheckGraphIntact() const {
   T_LOG_IF(ERROR, graph_broken_)
       << "an earlier HNSW graph build failed part way; the index can't be added to or written";
 }
 
 void FaissHnswIndexBuilder::CheckCanAddRows() const {
-  T_LOG_IF(ERROR, rabitq_ && build_storage_ == nullptr)
+  T_LOG_IF(ERROR, !quantizer_->CanInsertIntoCodes() && build_storage_ == nullptr)
       << "rows can't be added to an HNSW RaBitQ index after its first Flush: inserting a row into "
          "the graph compares stored vectors with each other, which RaBitQ codes can't do";
 }
@@ -621,9 +447,16 @@ void FaissHnswIndexBuilder::StageRow(const float* row, const idx_t* row_id) {
   memcpy(dst, row, common_params_.dim * sizeof(float));
   if (row_id != nullptr) staged_ids_.push_back(*row_id);
   // While a PiPNN build is pending the rows wait for Flush(), which builds over all of them.
-  if (!graph_on_codes_ && !pipnn_pending_ && flush_threshold_rows_ > 0 &&
+  if (!quantizer_->BuildsGraphOnCodes() && !pipnn_pending_ && flush_threshold_rows_ > 0 &&
       static_cast<size_t>(build_storage_->num_staged()) >= flush_threshold_rows_) {
     BuildStaged();
+  }
+}
+
+void FaissHnswIndexBuilder::NormalizeStaged(idx_t n) {
+  // What faiss's NormalizationTransform does to the rows it adds, over the whole batch at once.
+  if (normalize_rows_ && !staged_rows_normalized_) {
+    faiss::fvec_renorm_L2(common_params_.dim, n, build_storage_->staged_data());
   }
 }
 
@@ -638,28 +471,18 @@ void FaissHnswIndexBuilder::StageRow(const float* row, const idx_t* row_id) {
 void FaissHnswIndexBuilder::BuildStaged(bool held_back) {
   const idx_t total = build_storage_->num_staged();
   if (total == 0) return;
-  auto [id_map, transform, index_hnsw] = faiss_util::UnpackHnswMutable(GetFaissIndex());
-  T_CHECK(id_map == nullptr || static_cast<idx_t>(staged_ids_.size()) == total)
-      << "rows of an index with custom row ids must be added with their row ids";
+  HnswLayers layers(GetFaissIndex());
+  CheckRowIds(layers, total);
   const idx_t batch =
       held_back && flush_threshold_rows_ > 0 ? static_cast<idx_t>(flush_threshold_rows_) : total;
   for (idx_t done = 0; done < total;) {
     const idx_t n = std::min(batch, total - done);
-    float* rows = build_storage_->staged_data();
-    if (normalize_rows_ && !staged_rows_normalized_) {
-      // What faiss's NormalizationTransform does to the rows it adds, over the whole batch at once.
-      faiss::fvec_renorm_L2(common_params_.dim, n, rows);
-    }
+    NormalizeStaged(n);
     // faiss has advanced the storage and the HNSW's ntotal before it inserts the vertices, and none
     // of this can be undone, so a throw from here on leaves the index broken for good.
     graph_broken_ = true;
-    index_hnsw->add(n, rows);
-    if (transform != nullptr) transform->ntotal = index_hnsw->ntotal;
-    if (id_map != nullptr) {
-      id_map->id_map.insert(id_map->id_map.end(), staged_ids_.begin() + done,
-                            staged_ids_.begin() + done + n);
-      id_map->ntotal = index_hnsw->ntotal;
-    }
+    layers.hnsw()->add(n, build_storage_->staged_data());
+    layers.RowsAdded(staged_ids_, done, n);
     graph_broken_ = false;
     done += n;
   }

@@ -1193,6 +1193,11 @@ TEST_F(HnswBuildStorageTest, QuantizedEmptyFlushTrainsLater) {
     builder->EnableCustomRowId();
     builder->Open(path);
     builder->Flush();
+    {
+      std::unique_ptr<faiss::Index> empty(faiss::read_index(path.c_str()));
+      const auto [id_map, transform, hnsw] = faiss_util::UnpackHnswMutable(empty.get());
+      EXPECT_FALSE(id_map->is_trained || hnsw->is_trained || hnsw->storage->is_trained);
+    }
     std::vector<int64_t> ids(n);
     std::iota(ids.begin(), ids.end(), 0);
     builder->Add({View(data, 0, n, dim)}, ids.data());

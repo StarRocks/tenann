@@ -112,9 +112,9 @@ inline std::string GetHnswRepr(const VectorIndexCommonParams& common_params,
       oss << "np";
       break;
     case ScalarQuantizerType::kFlat:
-    // faiss has no HNSW for RaBitQ storage: the builder builds it as Flat and puts the RaBitQ
-    // storage in at Flush.
+      break;
     case ScalarQuantizerType::kRaBitQ:
+      T_CHECK(false) << "faiss has no factory string for an HNSW over RaBitQ codes";
       break;
     default:
       T_CHECK(false) << "invalid HNSW quantizer value: " << index_params.quantizer;
