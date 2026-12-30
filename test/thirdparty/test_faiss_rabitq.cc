@@ -26,8 +26,11 @@
 #include <random>
 #include <vector>
 
+#include "faiss/IndexFlat.h"
 #include "faiss/IndexHNSW.h"
+#include "faiss/IndexIVFRaBitQ.h"
 #include "faiss/IndexRaBitQ.h"
+#include "faiss/impl/IDSelector.h"
 #include "faiss/impl/RaBitQUtils.h"
 #include "faiss/impl/RaBitQuantizer.h"
 #include "faiss/impl/RaBitQuantizerMultiBit.h"
@@ -211,6 +214,42 @@ TEST(FaissRaBitQTest, HnswReadsAllBitsOnlyOfRowsThatCanBeResults) {
       // One distance by a bit for each row met, and another by all of them for some.
       EXPECT_LT(distances[0], distances[1] * 1.6) << metric << " bits " << bits;
       EXPECT_GT(distances[0], distances[1] * 1.0) << metric << " bits " << bits;
+    }
+  }
+}
+
+// A scan runs a few rows behind what it fetches: none is left out or met twice in a list of any
+// length, whichever rows a filter passes.
+TEST(FaissRaBitQTest, AnIvfScanMeetsEveryRowOnce) {
+  constexpr int kMaxRows = 40;
+  std::mt19937 rng(11);
+  const auto rows = Row(&rng, kMaxRows * kDim), query = Row(&rng, kDim);
+  const std::vector<float> centroid(kDim);
+  for (int bits : {1, 2, 8}) {
+    for (int n = 0; n <= kMaxRows; n++) {
+      faiss::IndexFlatL2 quantizer(kDim);
+      quantizer.add(1, centroid.data());
+      faiss::IndexIVFRaBitQ index(&quantizer, kDim, 1, faiss::METRIC_L2, /*own_invlists=*/true,
+                                  bits);
+      index.is_trained = true;
+      index.add(n, rows.data());
+      for (int step : {1, 2, 3, 50}) {
+        std::vector<faiss::idx_t> passing;
+        for (int i = step - 1; i < n; i += step) passing.push_back(i);
+        faiss::IDSelectorBatch selector(passing.size(), passing.data());
+        for (int query_bits : {0, 4}) {
+          faiss::IVFRaBitQSearchParameters params;
+          params.qb = query_bits;
+          if (step > 1) params.sel = &selector;
+          // More results than rows: all of them.
+          std::vector<faiss::idx_t> ids(kMaxRows + 10);
+          std::vector<float> distances(ids.size());
+          index.search(1, query.data(), ids.size(), distances.data(), ids.data(), &params);
+          ids.erase(std::find(ids.begin(), ids.end(), -1), ids.end());
+          std::sort(ids.begin(), ids.end());
+          ASSERT_EQ(ids, passing) << bits << " bits, " << n << " rows, every " << step;
+        }
+      }
     }
   }
 }
