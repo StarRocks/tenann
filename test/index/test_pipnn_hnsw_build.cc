@@ -468,8 +468,8 @@ TEST_P(PipnnHnswBuildTest, BuildsTheSameGraphWhateverTheThreadCount) {
 
 // The graph of a build, pinned down link for link: rows with repeats, a pool under and a pool over
 // the level-0 degree, several levels. The hashes were recorded when the code range came to hold
-// every row. A change that means to alter the graph replaces them. The 7-bit kernels build one
-// graph.
+// every row. A change that means to alter the graph replaces them. The kernels are exact, so levels
+// with codes of as many bits build the same graph.
 TEST_P(PipnnHnswBuildTest, TheGraphIsPinnedDown) {
   const size_t n = 12000, d = 24;
   const int M = 8;
@@ -518,7 +518,7 @@ TEST(PipnnHnswBuildLevelsTest, The7BitKernelsBuildTheSameGraph) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Levels, PipnnHnswBuildTest,
-                         ::testing::Values("avx512vnni", "avx512bw", "avx2"));
+                         ::testing::Values("avx512vnni", "avx512bw", "avx2", "dotprod"));
 
 class PipnnHnswBuildBestKernelsTest : public ::testing::Test {
  protected:

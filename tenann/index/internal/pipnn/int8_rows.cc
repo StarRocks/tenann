@@ -20,6 +20,8 @@
 #include <limits>
 #include <string>
 
+#include "tenann/index/internal/arm_dotprod.h"
+
 namespace tenann {
 namespace pipnn {
 
@@ -30,7 +32,7 @@ int g_forced = 0;
 const Int8Kernels* g_forced_kernels = nullptr;
 
 const Int8Kernels* DetectKernels() {
-  for (const char* level : {"avx512vnni", "avx512bw", "avx2"}) {
+  for (const char* level : {"avx512vnni", "avx512bw", "avx2", "dotprod"}) {
     if (const Int8Kernels* k = KernelsFor(level)) return k;
   }
   return nullptr;
@@ -53,6 +55,9 @@ const Int8Kernels* KernelsFor(const char* level) {
   if (name == "avx512vnni" && __builtin_cpu_supports("avx512vnni")) {
     return internal::Avx512VnniKernels();
   }
+#elif defined(__aarch64__)
+  if (std::string(level) == "dotprod")
+    return CpuHasDotprod() ? internal::DotprodKernels() : nullptr;
 #endif
   (void)level;
   return nullptr;

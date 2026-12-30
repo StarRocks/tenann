@@ -63,8 +63,9 @@ class HnswBuildStorage;
 /// index and its file are the same faiss HNSW either way. Rows then stay staged past the flush
 /// threshold until that Flush(), which falls back to insertion, in the batches Add() would have
 /// built, when PiPNN does not apply: fewer rows than pipnn_min_rows (4096 at least), inner
-/// product rows of uneven lengths, a CPU without AVX2 and FMA, rows that can't be encoded, or no
-/// memory for the batch build. graph_build_info() tells which it was.
+/// product rows of uneven lengths, a CPU without AVX2 and FMA (on arm64, without the byte dot
+/// products of Armv8.2), rows that can't be encoded, or no memory for the batch build.
+/// graph_build_info() tells which it was.
 class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
  public:
   explicit FaissHnswIndexBuilder(const IndexMeta& meta);

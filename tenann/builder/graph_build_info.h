@@ -39,7 +39,7 @@ struct GraphBuildInfo {
     kTooFewRows,
     /// Rows of a cosine index that are not known to be unit rows.
     kMetric,
-    /// No AVX2 and FMA.
+    /// No AVX2 and FMA; on arm64, no byte dot products (Armv8.2).
     kCpu,
     /// A storage the builder can't stage rows in, more than 32768 dimensions, or more rows than a
     /// 32-bit row id counts.
@@ -86,7 +86,8 @@ struct GraphBuildInfo {
   int fanout = 0;
   /// As used: within 1..255.
   int candidates = 0;
-  /// "avx512vnni" (8-bit codes), or "avx512bw" or "avx2" (7-bit codes, the same graph).
+  /// "avx512vnni" or, on arm64, "dotprod" (8-bit codes), or "avx512bw" or "avx2" (7-bit codes, the
+  /// same graph).
   const char* kernel = "";
   /// The median distance of two rows in code steps.
   double median_pair_steps = 0;
