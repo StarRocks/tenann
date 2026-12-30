@@ -636,54 +636,21 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
  
  #pragma omp critical
      {
-@@ -891,13 +921,96 @@
+@@ -891,13 +921,64 @@
      }
  }
  
-+// How search_from_candidates_fixVT gets the distances of up to 4 neighbors, as
-+// in faiss 1.15.1 (#5526): add_result(id, distance) is called for each.
-+struct DefaultCandidateDistanceEvaluator {
-+    DistanceComputer& qdis;
-+
-+    template <typename GetThreshold, typename AddResult>
-+    size_t evaluate(
-+            const storage_idx_t* ids,
-+            int count,
-+            GetThreshold&& /* get_threshold */,
-+            AddResult&& add_result) {
-+        if (count == 4) {
-+            float dis[4];
-+            qdis.distances_batch_4(
-+                    ids[0],
-+                    ids[1],
-+                    ids[2],
-+                    ids[3],
-+                    dis[0],
-+                    dis[1],
-+                    dis[2],
-+                    dis[3]);
-+            for (int i = 0; i < 4; i++) {
-+                add_result(ids[i], dis[i]);
-+            }
-+        } else {
-+            for (int i = 0; i < count; i++) {
-+                add_result(ids[i], qdis(ids[i]));
-+            }
-+        }
-+        return count;
-+    }
-+};
-+
 +// For RaBitQ codes: the distance by the first bit of each dimension and, if the
 +// codes have more, the one by all of them only when, within the error bound of
-+// the first, the row can still be a result.
++// the first, the row can still be a result, as in faiss 1.15.1 (#5526).
++// add_result(id, distance) is called for each of up to 4 neighbors.
 +struct RaBitQCandidateDistanceEvaluator {
 +    RaBitQDistanceComputer& qdis;
 +    const bool is_similarity;
 +
 +    template <typename GetThreshold, typename AddResult>
 +    size_t evaluate(
-+            const storage_idx_t* ids,
++            const size_t* ids,
 +            int count,
 +            GetThreshold&& get_threshold,
 +            AddResult&& add_result) {
@@ -694,7 +661,7 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
 +                sizeof(rabitq_utils::SignBitFactorsWithError);
 +        for (int i = 0; i < count; i++) {
 +            const uint8_t* code =
-+                    qdis.codes + static_cast<size_t>(ids[i]) * qdis.code_size;
++                    qdis.codes + ids[i] * qdis.code_size;
 +            for (size_t b = 0; b < first_part; b += 64) {
 +                prefetch_L1(code + b);
 +            }
@@ -702,7 +669,7 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
 +        }
 +        for (int i = 0; i < count; i++) {
 +            const uint8_t* code =
-+                    qdis.codes + static_cast<size_t>(ids[i]) * qdis.code_size;
++                    qdis.codes + ids[i] * qdis.code_size;
 +            const auto* factors = reinterpret_cast<
 +                    const rabitq_utils::SignBitFactorsWithError*>(
 +                    code + (qdis.d + 7) / 8);
@@ -725,27 +692,28 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
 +
  /** Templated body of `search_from_candidates` — instantiated once per
 - * VisitedTable subclass × comparator.
-+ * VisitedTable subclass × comparator × distance evaluator.
++ * VisitedTable subclass × comparator, and for the RaBitQ evaluator in the place
++ * of the distance computer.
   */
 -template <typename VTType, class C>
-+template <typename VTType, class C, class Evaluator>
++template <typename VTType, class C, class Distances>
  int search_from_candidates_fixVT(
          const HNSW& hnsw,
 -        DistanceComputer& qdis,
-+        Evaluator& evaluator,
++        Distances& qdis,
          ResultHandler& res,
          MinimaxHeapT<HC_for<C>>& candidates,
          VTType& vt,
-@@ -964,7 +1077,7 @@
-         }
+@@ -905,6 +986,8 @@
+         int level,
+         int nres_in,
+         const SearchParameters* params) {
++    constexpr bool kIsRaBitQ =
++            std::is_same_v<Distances, RaBitQCandidateDistanceEvaluator>;
+     int nres = nres_in;
+     int ndis = 0;
  
-         int counter = 0;
--        size_t saved_j[4];
-+        storage_idx_t saved_j[4];
- 
-         threshold = res.threshold;
- 
-@@ -987,32 +1100,18 @@
+@@ -987,32 +1070,46 @@
              counter += vt.set(v1) ? 1 : 0;
  
              if (counter == 4) {
@@ -759,45 +727,70 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
 -                        dis[1],
 -                        dis[2],
 -                        dis[3]);
--
++                if constexpr (kIsRaBitQ) {
++                    ndis += qdis.evaluate(
++                            saved_j,
++                            counter,
++                            [&] { return threshold; },
++                            add_to_heap);
++                    counter = 0;
++                } else {
++                    float dis[4];
++                    qdis.distances_batch_4(
++                            saved_j[0],
++                            saved_j[1],
++                            saved_j[2],
++                            saved_j[3],
++                            dis[0],
++                            dis[1],
++                            dis[2],
++                            dis[3]);
+ 
 -                for (size_t id4 = 0; id4 < 4; id4++) {
 -                    add_to_heap(saved_j[id4], dis[id4]);
 -                }
--
++                    for (size_t id4 = 0; id4 < 4; id4++) {
++                        add_to_heap(saved_j[id4], dis[id4]);
++                    }
+ 
 -                ndis += 4;
--
-+                ndis += evaluator.evaluate(
-+                        saved_j,
-+                        counter,
-+                        [&] { return threshold; },
-+                        add_to_heap);
-                 counter = 0;
++                    ndis += 4;
+ 
+-                counter = 0;
++                    counter = 0;
++                }
              }
          }
  
 -        for (int icnt = 0; icnt < counter; icnt++) {
 -            float dis = qdis(saved_j[icnt]);
 -            add_to_heap(saved_j[icnt], dis);
--
--            ndis += 1;
-+        if (counter > 0) {
-+            ndis += evaluator.evaluate(
++        if constexpr (kIsRaBitQ) {
++            ndis += qdis.evaluate(
 +                    saved_j, counter, [&] { return threshold; }, add_to_heap);
++        } else {
++            for (int icnt = 0; icnt < counter; icnt++) {
++                float dis = qdis(saved_j[icnt]);
++                add_to_heap(saved_j[icnt], dis);
+ 
+-            ndis += 1;
++                ndis += 1;
++            }
          }
  
          nstep++;
-@@ -1033,8 +1132,8 @@
+@@ -1033,8 +1130,8 @@
      return nres;
  }
  
 -/// Dispatches the VisitedTable concrete type for a given C, then calls
 -/// the templated `search_from_candidates_fixVT<VTType, C>`.
-+/// Dispatches the distance evaluator and the VisitedTable concrete type for a
-+/// given C, then calls the templated `search_from_candidates_fixVT`.
++/// Dispatches the VisitedTable concrete type for a given C, and RaBitQ codes,
++/// then calls the templated `search_from_candidates_fixVT`.
  template <class C>
  int search_from_candidates_dispatch(
          const HNSW& hnsw,
-@@ -1046,23 +1145,31 @@
+@@ -1046,23 +1143,31 @@
          int level,
          int nres_in,
          const SearchParameters* params) {
@@ -812,11 +805,11 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
 -                level,
 -                nres_in,
 -                params);
-+    auto with_evaluator = [&](auto evaluator) -> int {
++    auto with_distances = [&](auto& distances) -> int {
 +        auto call = [&]<typename VTType>(VTType& vt_concrete) -> int {
 +            return search_from_candidates_fixVT<VTType, C>(
 +                    hnsw,
-+                    evaluator,
++                    distances,
 +                    res,
 +                    candidates,
 +                    vt_concrete,
@@ -835,12 +828,12 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
 -        return call(*vtv);
 +    auto* rabitq = dynamic_cast<RaBitQDistanceComputer*>(&qdis);
 +    if (rabitq != nullptr) {
-+        return with_evaluator(RaBitQCandidateDistanceEvaluator{
-+                *rabitq, hnsw.is_similarity});
++        RaBitQCandidateDistanceEvaluator evaluator{*rabitq, hnsw.is_similarity};
++        return with_distances(evaluator);
      }
 -    VisitedTableSet& vts = dynamic_cast<VisitedTableSet&>(vt);
 -    return call(vts);
-+    return with_evaluator(DefaultCandidateDistanceEvaluator{qdis});
++    return with_distances(qdis);
  }
  
  } // namespace
