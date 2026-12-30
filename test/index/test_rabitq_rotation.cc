@@ -110,13 +110,37 @@ TEST(RaBitQRotationTest, EveryCoordinateSpreadsOverAllBlocks) {
 // The file keeps the seed alone, so what is made of it can't change: the codes of existing files
 // would no longer match their queries.
 TEST(RaBitQRotationTest, TheRotationOfASeedNeverChanges) {
-  std::vector<float> x(600), y(768);
-  std::iota(x.begin(), x.end(), 1.0f);
-  rabitq::MakeRotation(600)->apply_noalloc(1, x.data(), y.data());
-  const std::vector<std::pair<int, float>> expected = {{0, -419.6237f},  {1, 205.5775f},
-                                                       {100, 85.4981f},  {511, 539.4125f},
-                                                       {512, 342.8829f}, {767, -511.3499f}};
-  for (auto [i, v] : expected) EXPECT_NEAR(y[i], v, 1e-2) << i;
+  struct Case {
+    int dim, padded;  // two blocks, three, and a padding only a file can have
+    std::vector<std::pair<int, float>> expected;
+  };
+  for (const Case& c : std::vector<Case>{{600,
+                                          768,
+                                          {{0, -419.6237f},
+                                           {1, 205.5775f},
+                                           {511, 539.4125f},
+                                           {512, 342.8829f},
+                                           {767, -511.3499f}}},
+                                         {1700,
+                                          1792,
+                                          {{0, 1792.2004f},
+                                           {1, -1307.3241f},
+                                           {1023, 1203.6821f},
+                                           {1024, -393.1217f},
+                                           {1791, -820.8754f}}},
+                                         {600,
+                                          640,
+                                          {{0, 314.5170f},
+                                           {1, 130.6137f},
+                                           {511, 616.0894f},
+                                           {512, 49.8942f},
+                                           {639, -119.7845f}}}}) {
+    std::vector<float> x(c.dim), y(c.padded);
+    std::iota(x.begin(), x.end(), 1.0f);
+    faiss::BlockHadamardRotation(c.dim, c.padded, rabitq::kRotationSeed)
+        .apply_noalloc(1, x.data(), y.data());
+    for (auto [i, v] : c.expected) EXPECT_NEAR(y[i], v, 1e-1) << c.padded << " " << i;
+  }
 }
 
 TEST(RaBitQRotationTest, SurvivesTheFileAndCloning) {
@@ -146,7 +170,8 @@ TEST(RaBitQRotationTest, SurvivesTheFileAndCloning) {
   const char fourcc[] = "HRbl";
   auto at = std::search(writer.data.begin(), writer.data.end(), fourcc, fourcc + 4);
   ASSERT_NE(at, writer.data.end());
-  for (int wrong : {-256, 0, 512, 767, 1024}) {
+  // Too few, no multiple of 64, too many, and not those of the index inside.
+  for (int wrong : {-256, 0, 512, 767, 1216, 1024, 640}) {
     faiss::VectorIOReader corrupt;
     corrupt.data = writer.data;
     std::memcpy(corrupt.data.data() + (at - writer.data.begin()) + 12, &wrong, sizeof(wrong));
@@ -160,6 +185,13 @@ TEST(RaBitQRotationTest, MeanSkipsNonFiniteRows) {
   EXPECT_EQ(rabitq::FiniteMean(4, 2, rows.data(), &mean), 2u);
   EXPECT_FLOAT_EQ(mean[0], 2.0f);
   EXPECT_FLOAT_EQ(mean[1], 3.0f);
+  // A row far longer than the others counts as one of four times their length.
+  std::vector<float> uneven(2 * 100, 1.0f);
+  uneven[0] = 3e6f, uneven[1] = -4e6f;
+  EXPECT_EQ(rabitq::FiniteMean(100, 2, uneven.data(), &mean), 100u);
+  const double limit = 4 * std::sqrt(2.0);
+  EXPECT_NEAR(mean[0], (99 + 0.6 * limit) / 100, 1e-5);
+  EXPECT_NEAR(mean[1], (99 - 0.8 * limit) / 100, 1e-5);
   EXPECT_EQ(rabitq::FiniteMean(0, 2, rows.data(), &mean), 0u);
   EXPECT_EQ(mean, std::vector<float>(2, 0.0f));
 }

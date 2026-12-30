@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "faiss/VectorTransform.h"
 #include "faiss/impl/RaBitQuantizer.h"
@@ -32,7 +33,8 @@ namespace rabitq {
 
 std::unique_ptr<faiss::BlockHadamardRotation> MakeRotation(int dim) {
   T_CHECK_GT(dim, 0);
-  return std::make_unique<faiss::BlockHadamardRotation>(dim, kRotationSeed);
+  const int padded = dim <= 128 ? 128 : (dim + 255) / 256 * 256;
+  return std::make_unique<faiss::BlockHadamardRotation>(dim, padded, kRotationSeed);
 }
 
 float InnerProductQueryScale(size_t dim, const float* query, const float* center) {
@@ -64,13 +66,32 @@ bool IsFiniteRow(const float* row, size_t dim) {
   return std::isfinite(faiss::fvec_norm_L2sqr(row, dim));
 }
 
+double LongRowLimit(size_t n, size_t dim, const float* x) {
+  constexpr size_t kMaxRows = 4096;
+  const size_t m = std::min(n, kMaxRows);
+  std::vector<double> lengths;
+  lengths.reserve(m);
+  for (size_t i = 0; i < m; i++) {
+    const float squared = faiss::fvec_norm_L2sqr(x + i * n / m * dim, dim);
+    if (std::isfinite(squared)) lengths.push_back(std::sqrt(static_cast<double>(squared)));
+  }
+  if (lengths.empty()) return std::numeric_limits<double>::infinity();
+  const auto nth = lengths.begin() + (lengths.size() - 1) * 9 / 10;
+  std::nth_element(lengths.begin(), nth, lengths.end());
+  return *nth > 0 ? 4 * *nth : std::numeric_limits<double>::infinity();
+}
+
 size_t FiniteMean(size_t n, size_t dim, const float* x, std::vector<float>* mean) {
+  const double limit = LongRowLimit(n, dim, x);
   std::vector<double> sum(dim, 0.0);
   size_t count = 0;
   for (size_t i = 0; i < n; i++) {
     const float* row = x + i * dim;
-    if (!IsFiniteRow(row, dim)) continue;
-    for (size_t j = 0; j < dim; j++) sum[j] += row[j];
+    const float squared = faiss::fvec_norm_L2sqr(row, dim);
+    if (!std::isfinite(squared)) continue;
+    const double length = std::sqrt(static_cast<double>(squared));
+    const double weight = length > limit ? limit / length : 1.0;
+    for (size_t j = 0; j < dim; j++) sum[j] += weight * row[j];
     count++;
   }
   mean->assign(dim, 0.0f);

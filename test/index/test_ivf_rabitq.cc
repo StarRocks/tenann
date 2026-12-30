@@ -219,7 +219,9 @@ TEST(IvfRaBitQTest, CentroidsCanComeFromEmeans) {
 }
 
 TEST(IvfRaBitQTest, TheLengthOfAnInnerProductQueryDoesNotMatter) {
-  ExpectSameResultsAtAnyQueryLength(IvfMeta(kVariants[1]));
+  const auto meta = IvfMeta(kVariants[1]);
+  ExpectSameResultsAtAnyQueryLength(meta, Shifted(MakeDataset(false), 5.0f), 0.95);
+  ExpectSameResultsAtAnyQueryLength(meta, Centred(MakeDataset(false)), 0.85);
 }
 
 TEST(IvfRaBitQTest, OnlyFiniteRowsAreFound) {
@@ -231,16 +233,52 @@ TEST(IvfRaBitQTest, OnlyFiniteRowsAreFound) {
 
 // By inner product the centroids are brought to the length of the rows, not of the longest one.
 TEST(IvfRaBitQTest, OneVeryLongRowDoesNotSpoilTheOthers) {
-  const auto meta = IvfMeta(kVariants[1]);
+  for (const Variant& v : {kVariants[0], kVariants[1]}) {
+    SCOPED_TRACE(v.name);
+    ExpectOneVeryLongRowDoesNoHarm(IvfMeta(v), v.metric, 0.05);
+  }
+}
+
+// Most rows next to nothing: the centroids have to suit the rows that are not.
+TEST(IvfRaBitQTest, ManyTinyRowsDoNotSpoilTheOthers) {
   const auto clean = MakeDataset(false);
   auto d = clean;
-  for (int j = 0; j < kDim; j++) d.base[j] *= 1e6f;
-  TempPath path("ivf_long_row"), clean_path("ivf_long_row_clean");
-  auto results = SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * 3);
-  auto clean_results =
-      SearchAll(SearcherOn(meta, Build(meta, clean, true, clean_path.str())).get(), clean, kK * 3);
-  EXPECT_GE(RerankRecall(results, d, MetricType::kInnerProduct, true),
-            RerankRecall(clean_results, clean, MetricType::kInnerProduct, true) - 0.1);
+  for (int i = 0; i < kRows; i++) {
+    if (i % 5 < 3) {
+      for (int j = 0; j < kDim; j++) d.base[i * kDim + j] *= 1e-6f;
+    }
+  }
+  const auto meta = IvfMeta(kVariants[1]);
+  TempPath path("ivf_tiny_rows");
+  const auto results =
+      SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * kKFactor);
+  EXPECT_GE(RerankRecall(results, d, MetricType::kInnerProduct, true), 0.9);
+}
+
+// The padding is in the file: a later version may choose another one.
+TEST(IvfRaBitQTest, AFileMayPadToAnotherDimension) {
+  const auto d = MakeDataset(false);
+  auto rotation = std::make_unique<faiss::BlockHadamardRotation>(kDim, 640, rabitq::kRotationSeed);
+  auto ivf = std::make_unique<faiss::IndexIVFRaBitQ>(new faiss::IndexFlatL2(640), 640, kNlist,
+                                                     faiss::METRIC_L2, true, 1);
+  ivf->own_fields = true;
+  ivf->qb = kRaBitQQueryBits;
+  faiss::IndexPreTransform index(rotation.release(), ivf.release());
+  index.own_fields = true;
+  index.train(kRows, d.base.data());
+  index.add(kRows, d.base.data());
+  TempPath path("ivf_other_padding");
+  faiss::write_index(&index, path.str().c_str());
+
+  auto meta = IvfMeta(kVariants[0]);
+  for (bool by_list : {false, true}) {
+    meta.index_reader_options()["cache_index_block"] = by_list;
+    const auto results =
+        SearchAll(SearcherOn(meta, ReadWith(meta, path.str(), nullptr)).get(), d, kK * kKFactor);
+    EXPECT_GE(RerankRecall(results, d, MetricType::kL2Distance, false),
+              ReferenceRecall(d, kVariants[0], /*ivf=*/true) - 0.05)
+        << by_list;
+  }
 }
 
 TEST(IvfRaBitQTest, ConcurrentSearchesAgree) {

@@ -225,7 +225,16 @@ TEST(HnswRaBitQTest, TheGraphCanComeFromPipnn) {
 }
 
 TEST(HnswRaBitQTest, TheLengthOfAnInnerProductQueryDoesNotMatter) {
-  ExpectSameResultsAtAnyQueryLength(HnswMeta(kVariants[1]));
+  const auto meta = HnswMeta(kVariants[1]);
+  ExpectSameResultsAtAnyQueryLength(meta, Shifted(MakeDataset(false), 5.0f), 0.95);
+  ExpectSameResultsAtAnyQueryLength(meta, Centred(MakeDataset(false)), 0.85);
+}
+
+TEST(HnswRaBitQTest, OneVeryLongRowDoesNotSpoilTheOthers) {
+  ExpectOneVeryLongRowDoesNoHarm(HnswMeta(kVariants[0]), MetricType::kL2Distance, 0.05);
+  // By inner product such a row is a neighbour of half the others in the graph, which costs an
+  // HNSW over the float rows as much: 0.08 on average.
+  ExpectOneVeryLongRowDoesNoHarm(HnswMeta(kVariants[1]), MetricType::kInnerProduct, 0.15);
 }
 
 TEST(HnswRaBitQTest, OnlyFiniteRowsAreFound) {

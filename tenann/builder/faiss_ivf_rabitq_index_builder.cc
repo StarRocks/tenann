@@ -44,10 +44,10 @@ namespace tenann {
 
 namespace {
 
-// The factor that brings unit centroids near their rows: the median inner product of a row and its
-// centroid, over an even selection of the n rows. The mean would be nearest for rows of like
-// lengths, but a single very long row could move it. One factor for all centroids changes neither
-// the list a row goes to nor the lists a query probes, as both compare inner products.
+// The factor that brings unit centroids near their rows: the mean inner product of a row and its
+// centroid, over an even selection of the n rows, in which a very long row counts only as one of
+// LongRowLimit. One factor for all centroids changes neither the list a row goes to nor the lists a
+// query probes, as both compare inner products.
 float CentroidScale(size_t dim, const std::vector<float>& centroids, size_t n, const float* x) {
   constexpr size_t kMaxRows = 4096;
   const size_t m = std::min(n, kMaxRows);
@@ -58,10 +58,13 @@ float CentroidScale(size_t dim, const std::vector<float>& centroids, size_t n, c
   ParallelSearchFlat index(dim, faiss::METRIC_INNER_PRODUCT);
   index.add(centroids.size() / dim, centroids.data());
   index.search(m, rows.data(), 1, products.data(), labels.data());
-  std::nth_element(products.begin(), products.begin() + m / 2, products.end());
-  const float median = products[m / 2];
+  // The centroids have unit length: no product is above its row's length.
+  const double limit = rabitq::LongRowLimit(m, dim, rows.data());
+  double sum = 0;
+  for (float product : products) sum += std::min<double>(product, limit);
+  const auto mean = static_cast<float>(sum / m);
   // Rows that are all zero, or point away from every centroid, leave the centroids as they are.
-  return std::isfinite(median) && median > 0 ? median : 1.0f;
+  return std::isfinite(mean) && mean > 0 ? mean : 1.0f;
 }
 
 }  // namespace

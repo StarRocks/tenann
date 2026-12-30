@@ -334,14 +334,39 @@ inline std::shared_ptr<AnnSearcher> SearcherOn(const IndexMeta& meta, IndexRef r
   return searcher;
 }
 
+// The data with the mean of the rows taken off rows and queries, but for what float arithmetic can
+// leave of it: 1e-7 of a row's length, where codes made with the difference of two squared lengths
+// lose most.
+inline Dataset Centred(Dataset d) {
+  std::vector<double> mean(kDim);
+  const int rows = d.base.size() / kDim;
+  for (int i = 0; i < rows; i++) {
+    for (int j = 0; j < kDim; j++) mean[j] += static_cast<double>(d.base[i * kDim + j]) / rows;
+  }
+  for (auto* x : {&d.base, &d.queries}) {
+    for (size_t i = 0; i < x->size(); i++) (*x)[i] -= static_cast<float>(mean[i % kDim]) - 3e-7f;
+  }
+  return d;
+}
+
 // By inner product the length of a query changes neither the results nor their order, only the
-// scores, in proportion. Powers of two, so that all of it holds exactly.
-inline void ExpectSameResultsAtAnyQueryLength(const IndexMeta& meta) {
-  const auto d = Shifted(MakeDataset(false), 5.0f);
+// scores, in proportion. Powers of two, so that all of it holds exactly. `min_recall`: what the
+// data allows, and a query searched at a poor length does not reach.
+inline void ExpectSameResultsAtAnyQueryLength(const IndexMeta& meta, const Dataset& d,
+                                              double min_recall) {
   TempPath path("query_length");
   auto searcher = SearcherOn(meta, Build(meta, d, true, path.str()));
   const auto expected = SearchAll(searcher.get(), d, kK * kKFactor);
-  EXPECT_GE(RerankRecall(expected, d, MetricType::kInnerProduct, true), 0.6);
+  EXPECT_GE(RerankRecall(expected, d, MetricType::kInnerProduct, true), min_recall);
+  // The scores are those of the rows, not only in their order.
+  double off = 0;
+  for (int i = 0; i < kQueries; i++) {
+    const int64_t row = RowOf(expected.ids[i * kK * kKFactor], true);
+    const double exact =
+        Score(MetricType::kInnerProduct, &d.queries[i * kDim], &d.base[row * kDim]);
+    off += std::abs(expected.scores[i * kK * kKFactor] / exact - 1) / kQueries;
+  }
+  EXPECT_LT(off, 0.05);
   std::vector<int64_t> range_ids;
   std::vector<float> range_scores;
   const float bound = expected.scores[kK];
@@ -397,6 +422,20 @@ inline void ExpectOnlyFiniteRowsAreFound(const IndexMeta& meta, const Variant& v
       SearcherOn(meta, Build(meta, clean, true, clean_path.str())).get(), clean, kK * kKFactor);
   EXPECT_GE(RerankRecall(results, d, v.metric, true),
             RerankRecall(clean_results, clean, v.metric, true) - 0.05);
+}
+
+// One row a million times longer than the others leaves them as easy to find, up to `loss`.
+inline void ExpectOneVeryLongRowDoesNoHarm(const IndexMeta& meta, MetricType metric, double loss) {
+  const auto clean = MakeDataset(false);
+  auto d = clean;
+  for (int j = 0; j < kDim; j++) d.base[j] *= 1e6f;
+  TempPath path("long_row"), clean_path("long_row_clean");
+  const auto results =
+      SearchAll(SearcherOn(meta, Build(meta, d, true, path.str())).get(), d, kK * kKFactor);
+  const auto clean_results = SearchAll(
+      SearcherOn(meta, Build(meta, clean, true, clean_path.str())).get(), clean, kK * kKFactor);
+  EXPECT_GE(RerankRecall(results, d, metric, true),
+            RerankRecall(clean_results, clean, metric, true) - loss);
 }
 
 // One searcher answers many threads as it answers one.
