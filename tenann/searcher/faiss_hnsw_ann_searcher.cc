@@ -25,7 +25,7 @@
 
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
-#include "faiss/IndexRaBitQ.h"
+#include "faiss/IndexPreTransform.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/MetricType.h"
 #include "faiss/impl/DistanceComputer.h"
@@ -33,7 +33,6 @@
 #include "faiss/impl/HNSW.h"
 #include "faiss/impl/VisitedTable.h"
 #include "faiss/impl/hnsw/MinimaxHeap.h"
-#include "faiss_hnsw_ann_searcher.h"
 #include "tenann/common/logging.h"
 #include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/metric_util.h"
@@ -321,79 +320,90 @@ void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, i
   AnnSearch(query_vector, k, result_id, reinterpret_cast<uint8_t*>(distances.data()), id_filter);
 }
 
+struct FaissHnswAnnSearcher::PreparedQuery {
+  const float* x = nullptr;
+  // What the query, and so every score, is multiplied by.
+  float scale = 1.0f;
+
+  // What x points into unless it is the caller's query.
+  std::vector<float> normalized;
+  std::unique_ptr<const float[]> transformed;
+  std::vector<float> scaled;
+};
+
+struct FaissHnswAnnSearcher::PreparedParams {
+  faiss::SearchParametersHNSW hnsw;
+  // What hnsw.sel points to.
+  std::shared_ptr<IdFilterAdapter> id_filter;
+};
+
+void FaissHnswAnnSearcher::CheckSearchable(const PrimitiveSeqView& query_vector) const {
+  T_CHECK_NOTNULL(index_ref_);
+  T_CHECK_EQ(index_ref_->index_type(), IndexType::kFaissHnsw);
+  T_CHECK_EQ(query_vector.elem_type, PrimitiveType::kFloatType);
+}
+
+FaissHnswAnnSearcher::PreparedQuery FaissHnswAnnSearcher::PrepareQuery(
+    const PrimitiveSeqView& query_vector) const {
+  PreparedQuery query;
+  query.x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data), query_vector.size,
+                               &query.normalized);
+  if (transform_ == nullptr) return query;
+
+  const float* transformed = transform_->apply_chain(ANN_SEARCHER_QUERY_COUNT, query.x);
+  if (transformed != query.x) query.transformed.reset(transformed);
+  query.x = transformed;
+  if (rabitq_center_ != nullptr && physical_metric_ == MetricType::kInnerProduct) {
+    const size_t dim = hnsw_->d;
+    query.scale = rabitq::InnerProductQueryScale(dim, query.x, rabitq_center_);
+    query.scaled.assign(query.x, query.x + dim);
+    for (float& v : query.scaled) v *= query.scale;
+    query.x = query.scaled.data();
+  }
+  return query;
+}
+
+FaissHnswAnnSearcher::PreparedParams FaissHnswAnnSearcher::PrepareParams(
+    const IdFilter* id_filter) const {
+  PreparedParams params;
+  params.hnsw.efSearch = search_params_.efSearch;
+  params.hnsw.check_relative_distance = search_params_.check_relative_distance;
+  if (id_filter != nullptr) {
+    params.id_filter = IdFilterAdapterFactory::CreateIdFilterAdapter(id_filter, row_ids_);
+    params.hnsw.sel = params.id_filter.get();
+  }
+  VLOG(VERBOSE_DEBUG) << "efSearch: " << params.hnsw.efSearch
+                      << ", check_relative_distance: " << params.hnsw.check_relative_distance;
+  return params;
+}
+
+void FaissHnswAnnSearcher::FinishResults(const PreparedQuery& query, int64_t* ids, float* scores,
+                                         size_t n) const {
+  // Slots without a result have the id -1 and keep faiss' score for them.
+  if (query.scale != 1.0f) {
+    for (size_t i = 0; i < n; i++) {
+      if (ids[i] >= 0) scores[i] /= query.scale;
+    }
+  }
+  if (row_ids_ != nullptr) {
+    for (size_t i = 0; i < n; i++) {
+      if (ids[i] >= 0) ids[i] = (*row_ids_)[ids[i]];
+    }
+  }
+  FinalizeScores(ids, scores, n, physical_metric_);
+}
+
 void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
                                      uint8_t* result_distances, const IdFilter* id_filter) {
   try {
-    T_CHECK_NOTNULL(index_ref_);
-
-    T_CHECK_EQ(index_ref_->index_type(), IndexType::kFaissHnsw);
-    T_CHECK_EQ(query_vector.elem_type, PrimitiveType::kFloatType);
-
-    faiss::SearchParametersHNSW faiss_search_parameters;
-    faiss_search_parameters.efSearch = search_params_.efSearch;
-    faiss_search_parameters.check_relative_distance = search_params_.check_relative_distance;
-    std::shared_ptr<IdFilterAdapter> id_filter_adapter;
-    if (id_filter) {
-      if (faiss_id_map_ != nullptr) {
-        id_filter_adapter = IdFilterAdapterFactory::CreateIdFilterAdapter(
-            id_filter, &reinterpret_cast<const faiss::IndexIDMap*>(faiss_id_map_)->id_map);
-      } else {
-        id_filter_adapter = IdFilterAdapterFactory::CreateIdFilterAdapter(id_filter);
-      }
-      faiss_search_parameters.sel = id_filter_adapter.get();
-    }
-
-    VLOG(VERBOSE_DEBUG) << "efSearch: " << faiss_search_parameters.efSearch
-                        << ", check_relative_distance: "
-                        << faiss_search_parameters.check_relative_distance;
-
-    // transform the query vector first if a pre-transform is set
-    std::vector<float> query_scratch;
-    const float* x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data),
-                                        query_vector.size, &query_scratch);
-    if (faiss_transform_ != nullptr) {
-      const float* xt = reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_)
-                            ->apply_chain(ANN_SEARCHER_QUERY_COUNT, x);
-      std::unique_ptr<const float[]> del(xt == x ? nullptr : xt);
-      std::vector<float> scaled;
-      const float scale = ScaleRaBitQQuery(&xt, &scaled);
-      // search through the transformed vector
-      auto* scores = reinterpret_cast<float*>(result_distances);
-      reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_)
-          ->search(ANN_SEARCHER_QUERY_COUNT, xt, k, scores, result_ids, &faiss_search_parameters);
-      if (scale != 1.0f) {
-        for (int64_t i = 0; i < k; i++) {
-          if (result_ids[i] >= 0) scores[i] /= scale;
-        }
-      }
-    } else {
-      reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_)
-          ->search(ANN_SEARCHER_QUERY_COUNT, x, k, reinterpret_cast<float*>(result_distances),
-                   result_ids, &faiss_search_parameters);
-    }
-
-    if (faiss_id_map_ != nullptr) {
-      int64_t* li = result_ids;
-      for (int64_t i = 0; i < ANN_SEARCHER_QUERY_COUNT * k; i++) {
-        li[i] = li[i] < 0
-                    ? li[i]
-                    : reinterpret_cast<const faiss::IndexIDMap*>(faiss_id_map_)->id_map[li[i]];
-      }
-    }
-
-    FinalizeScores(result_ids, reinterpret_cast<float*>(result_distances), k, physical_metric_);
+    CheckSearchable(query_vector);
+    const PreparedParams params = PrepareParams(id_filter);
+    const PreparedQuery query = PrepareQuery(query_vector);
+    auto* scores = reinterpret_cast<float*>(result_distances);
+    hnsw_->search(ANN_SEARCHER_QUERY_COUNT, query.x, k, scores, result_ids, &params.hnsw);
+    FinishResults(query, result_ids, scores, k);
   }
   CATCH_FAISS_ERROR
-}
-
-float FaissHnswAnnSearcher::ScaleRaBitQQuery(const float** x, std::vector<float>* scaled) const {
-  if (rabitq_center_ == nullptr || physical_metric_ != MetricType::kInnerProduct) return 1.0f;
-  const size_t dim = reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_)->d;
-  const float scale = rabitq::InnerProductQueryScale(dim, *x, rabitq_center_);
-  scaled->assign(*x, *x + dim);
-  for (float& v : *scaled) v *= scale;
-  *x = scaled->data();
-  return scale;
 }
 
 void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float range, int64_t limit,
@@ -401,10 +411,7 @@ void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float rang
                                        std::vector<float>* result_distances,
                                        const IdFilter* id_filter) {
   try {
-    T_CHECK_NOTNULL(index_ref_);
-
-    T_CHECK_EQ(index_ref_->index_type(), IndexType::kFaissHnsw);
-    T_CHECK_EQ(query_vector.elem_type, PrimitiveType::kFloatType);
+    CheckSearchable(query_vector);
     float radius = range;
     if (common_params_.metric_type == MetricType::kCosineSimilarity) {
       // An L2-backed cosine index compares against L2 distances, so the user-facing cosine
@@ -426,63 +433,16 @@ void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float rang
       T_LOG(ERROR) << "using unsupported distance metric, hnsw range search only supports l2 "
                       "distance, cosine similarity and inner product";
     }
-
-    faiss::SearchParametersHNSW faiss_search_parameters;
-    faiss_search_parameters.efSearch = search_params_.efSearch;
-    faiss_search_parameters.check_relative_distance = search_params_.check_relative_distance;
-    std::shared_ptr<IdFilterAdapter> id_filter_adapter;
-
-    VLOG(VERBOSE_DEBUG) << "efSearch: " << faiss_search_parameters.efSearch
-                        << ", check_relative_distance: "
-                        << faiss_search_parameters.check_relative_distance << ", range: " << range
-                        << ", radius: " << radius << ", limit: " << limit
+    VLOG(VERBOSE_DEBUG) << "range: " << range << ", radius: " << radius << ", limit: " << limit
                         << ", result_order: " << result_order;
 
-    if (id_filter) {
-      if (faiss_id_map_ != nullptr) {
-        id_filter_adapter = IdFilterAdapterFactory::CreateIdFilterAdapter(
-            id_filter, &reinterpret_cast<const faiss::IndexIDMap*>(faiss_id_map_)->id_map);
-      } else {
-        id_filter_adapter = IdFilterAdapterFactory::CreateIdFilterAdapter(id_filter);
-      }
-      faiss_search_parameters.sel = id_filter_adapter.get();
-    }
-
-    // Transform the query vector first if a pre-transform is set
-    std::vector<float> query_scratch;
-    const float* x = PrepareCosineQuery(reinterpret_cast<const float*>(query_vector.data),
-                                        query_vector.size, &query_scratch);
-    if (faiss_transform_ != nullptr) {
-      const float* xt = reinterpret_cast<const faiss::IndexPreTransform*>(faiss_transform_)
-                            ->apply_chain(ANN_SEARCHER_QUERY_COUNT, x);
-      std::unique_ptr<const float[]> del(xt == x ? nullptr : xt);
-      std::vector<float> scaled;
-      const float scale = ScaleRaBitQQuery(&xt, &scaled);
-      // Search with the transformed vector
-      detail::IndexHnswRangeSearch(*reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_),
-                                   ANN_SEARCHER_QUERY_COUNT, xt, radius * scale, limit, result_ids,
-                                   result_distances, &faiss_search_parameters);
-      if (scale != 1.0f) {
-        for (float& score : *result_distances) score /= scale;
-      }
-    } else {
-      // Search with the raw vector
-      detail::IndexHnswRangeSearch(*reinterpret_cast<const faiss::IndexHNSW*>(faiss_hnsw_),
-                                   ANN_SEARCHER_QUERY_COUNT, x, radius, limit, result_ids,
-                                   result_distances, &faiss_search_parameters);
-    }
-
-    if (faiss_id_map_ != nullptr) {
-      int64_t* li = result_ids->data();
-      for (int64_t i = 0; i < ANN_SEARCHER_QUERY_COUNT * result_ids->size(); i++) {
-        li[i] = li[i] < 0
-                    ? li[i]
-                    : reinterpret_cast<const faiss::IndexIDMap*>(faiss_id_map_)->id_map[li[i]];
-      }
-    }
-
-    FinalizeScores(result_ids->data(), result_distances->data(), result_distances->size(),
-                   physical_metric_);
+    const PreparedParams params = PrepareParams(id_filter);
+    const PreparedQuery query = PrepareQuery(query_vector);
+    detail::IndexHnswRangeSearch(*hnsw_, ANN_SEARCHER_QUERY_COUNT, query.x, radius * query.scale,
+                                 limit, result_ids, result_distances, &params.hnsw);
+    // An empty index leaves both as the caller passed them, maybe not of one size.
+    FinishResults(query, result_ids->data(), result_distances->data(),
+                  std::min(result_ids->size(), result_distances->size()));
   }
   CATCH_FAISS_ERROR
 }
@@ -512,28 +472,15 @@ void FaissHnswAnnSearcher::OnIndexLoaded() {
   // fetch and check faiss index here
   auto faiss_index = static_cast<faiss::Index*>(index_ref_->index_raw());
   auto [id_map, transform, hnsw] = faiss_util::CheckAndUnpackHnsw(faiss_index, &common_params_);
-  faiss_id_map_ = id_map;
-  faiss_transform_ = transform;
-  faiss_hnsw_ = hnsw;
+  row_ids_ = id_map != nullptr ? &id_map->id_map : nullptr;
+  transform_ = transform;
+  hnsw_ = hnsw;
   T_CHECK_NOTNULL(hnsw->storage);
   T_CHECK_EQ(hnsw->metric_type, hnsw->storage->metric_type)
       << "HNSW metric does not match its storage metric";
   physical_metric_ = FromFaissMetric(hnsw->storage->metric_type);
   ValidateLoadedMetric(static_cast<MetricType>(common_params_.metric_type), physical_metric_);
-  rabitq_center_ = nullptr;
-  if (const auto* rabitq = dynamic_cast<const faiss::IndexRaBitQ*>(hnsw->storage)) {
-    rabitq::CheckQuantizer(rabitq->rabitq, hnsw->d, hnsw->metric_type);
-    T_CHECK_EQ(rabitq->d, hnsw->d);
-    T_CHECK_EQ(rabitq->ntotal, hnsw->ntotal);
-    T_CHECK_EQ(rabitq->code_size, rabitq->rabitq.code_size);
-    T_CHECK_EQ(rabitq->codes.size(), rabitq->ntotal * rabitq->code_size)
-        << "the RaBitQ codes are not those of the rows";
-    if (rabitq->ntotal > 0) {
-      T_CHECK_EQ(rabitq->center.size(), static_cast<size_t>(rabitq->d))
-          << "the center of the RaBitQ codes is of another dimension";
-      rabitq_center_ = rabitq->center.data();
-    }
-  }
+  rabitq_center_ = rabitq::CheckedCenter(*hnsw);
   cosine_l2_error_ = 0.0f;
   if (NeedsL2ToCosine(static_cast<MetricType>(common_params_.metric_type), physical_metric_)) {
     // An index that never got a row is untrained: it has no ranges, and no codes to correct.
