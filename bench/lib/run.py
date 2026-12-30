@@ -8,6 +8,8 @@ import subprocess
 import threading
 import time
 
+import env as envmod
+
 SANITIZER = re.compile(r'ERROR: AddressSanitizer|ERROR: LeakSanitizer|runtime error:|WARNING: ThreadSanitizer')
 
 
@@ -89,7 +91,7 @@ def _shard_worker(driver, cases, tag, workdir, args, env, timeout, results, lock
             os.remove(progress)
         cmd = [driver, 'matrix', '--cases', case_file, '--progress', progress] + args
         with open(out_file, 'w') as fo, open(err_file, 'w') as fe:
-            p = subprocess.Popen(cmd, stdout=fo, stderr=fe, env=env, start_new_session=True)
+            p = subprocess.Popen(envmod.asan_command(cmd, env), stdout=fo, stderr=fe, env=env, start_new_session=True)
             last_size, last_change, killed = -1, time.time(), False
             while p.poll() is None:
                 time.sleep(0.3)
@@ -201,8 +203,8 @@ def run_ut(test_binary, out_json, log_path, repeat=1, env=None, timeout=3600):
         cmd += ['--gtest_repeat=%d' % repeat, '--gtest_shuffle']
     with open(log_path, 'w') as log:
         try:
-            rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=timeout,
-                                cwd=os.path.dirname(test_binary)).returncode
+            rc = subprocess.run(envmod.asan_command(cmd, env), stdout=log, stderr=subprocess.STDOUT, env=env,
+                                timeout=timeout, cwd=os.path.dirname(test_binary)).returncode
         except subprocess.TimeoutExpired:
             rc = 'timeout'
     lines = _read_lines(log_path)

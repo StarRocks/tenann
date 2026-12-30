@@ -108,7 +108,7 @@ class Run:
         passes = self.tier['matrix']
         sh = self.a.shards
         omp1 = {'OMP_NUM_THREADS': '1'}
-        asan_env = {'ASAN_OPTIONS': 'detect_leaks=1:print_summary=1', 'UBSAN_OPTIONS': 'print_stacktrace=1',
+        asan_env = {'ASAN_OPTIONS': envmod.asan_options() + ':print_summary=1', 'UBSAN_OPTIONS': 'print_stacktrace=1',
                     'GCOV_PREFIX': os.path.join(self.work, 'gcov')}
         envx = lambda extra: dict(os.environ, **extra)
         out = lambda p: os.path.join(self.raw, 'matrix_%s.jsonl' % p)
@@ -165,7 +165,7 @@ class Run:
             t = time.time()
             tag = flavor if side == 'cand' else 'base_' + flavor
             e = dict(os.environ, GCOV_PREFIX=os.path.join(self.work, 'gcov', tag),
-                     ASAN_OPTIONS='detect_leaks=1', UBSAN_OPTIONS='print_stacktrace=1')
+                     ASAN_OPTIONS=envmod.asan_options(), UBSAN_OPTIONS='print_stacktrace=1')
             res = run.run_ut(binary, os.path.join(self.work, 'ut_%s.gtest.json' % tag),
                              os.path.join(self.raw, 'ut_%s.log' % tag), repeat=repeat, env=e)
             with open(os.path.join(self.raw, 'ut_%s.json' % tag), 'w') as f:
