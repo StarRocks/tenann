@@ -27,6 +27,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -59,17 +60,30 @@ double Dot(const float* a, const float* b, int dim) {
 
 }  // namespace
 
+TEST(RaBitQRotationTest, CodesOfMoreBitsArePaddedLess) {
+  for (auto [dim, one_bit, more_bits] : std::vector<std::tuple<int, int, int>>{
+           {1, 128, 64}, {100, 128, 128}, {384, 512, 384}, {768, 768, 768}, {960, 1024, 960}}) {
+    EXPECT_EQ(rabitq::MakeRotation(dim, 1)->d_out, one_bit);
+    for (int bits : {2, 4, 8}) EXPECT_EQ(rabitq::MakeRotation(dim, bits)->d_out, more_bits);
+  }
+}
+
 TEST(RaBitQRotationTest, InnerProductsAreKeptInAnyDimension) {
   constexpr int kRows = 20;
-  for (auto [dim, padded] : std::vector<std::pair<int, int>>{{1, 128},
-                                                             {100, 128},
-                                                             {128, 128},
-                                                             {129, 256},
-                                                             {384, 512},
-                                                             {768, 768},
-                                                             {960, 1024},
-                                                             {1536, 1536}}) {
-    auto rotation = rabitq::MakeRotation(dim);
+  for (auto [dim, bits, padded] : std::vector<std::tuple<int, int, int>>{{1, 1, 128},
+                                                                         {100, 1, 128},
+                                                                         {128, 1, 128},
+                                                                         {129, 1, 256},
+                                                                         {384, 1, 512},
+                                                                         {768, 1, 768},
+                                                                         {960, 1, 1024},
+                                                                         {1536, 1, 1536},
+                                                                         {1, 4, 64},
+                                                                         {129, 4, 192},
+                                                                         {300, 4, 320},
+                                                                         {384, 4, 384},
+                                                                         {960, 4, 960}}) {
+    auto rotation = rabitq::MakeRotation(dim, bits);
     ASSERT_EQ(rotation->d_in, dim);
     ASSERT_EQ(rotation->d_out, padded);
     const auto x = RandomRows(kRows, dim);
@@ -93,7 +107,7 @@ TEST(RaBitQRotationTest, InnerProductsAreKeptInAnyDimension) {
 // that vary in a few coordinates only need this for one bit per dimension to tell them apart.
 TEST(RaBitQRotationTest, EveryCoordinateSpreadsOverAllBlocks) {
   for (int dim : {768, 1536}) {  // each a block of two thirds and one of a third
-    auto rotation = rabitq::MakeRotation(dim);
+    auto rotation = rabitq::MakeRotation(dim, 1);
     std::vector<float> x(dim), y(dim);
     for (int i = 0; i < dim; i++) {
       x[i] = 1;
@@ -145,7 +159,7 @@ TEST(RaBitQRotationTest, TheRotationOfASeedNeverChanges) {
 
 TEST(RaBitQRotationTest, SurvivesTheFileAndCloning) {
   const int dim = 600;
-  auto rotation = rabitq::MakeRotation(dim);
+  auto rotation = rabitq::MakeRotation(dim, 1);
   const int padded = rotation->d_out;
   const auto x = RandomRows(1, dim);
   std::vector<float> expected(padded);

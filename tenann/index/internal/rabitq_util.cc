@@ -34,9 +34,10 @@
 namespace tenann {
 namespace rabitq {
 
-std::unique_ptr<faiss::BlockHadamardRotation> MakeRotation(int dim) {
+std::unique_ptr<faiss::BlockHadamardRotation> MakeRotation(int dim, int nbits) {
   T_CHECK_GT(dim, 0);
-  const int padded = dim <= 128 ? 128 : (dim + 255) / 256 * 256;
+  const int multiple = nbits > 1 ? 64 : dim <= 128 ? 128 : 256;
+  const int padded = (dim + multiple - 1) / multiple * multiple;
   return std::make_unique<faiss::BlockHadamardRotation>(dim, padded, kRotationSeed);
 }
 

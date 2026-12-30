@@ -147,10 +147,10 @@ class RaBitQQuantizer final : public HnswQuantizer {
                     use_custom_row_id);
   }
 
-  // The codes are those of the rotated rows (padded to 128 or a multiple of 256 dimensions) against
-  // the mean of the finite ones.
+  // The codes are those of the rotated rows (padded as rabitq::MakeRotation has it) against the mean
+  // of the finite ones.
   HnswCodes Train(std::unique_ptr<faiss::Index>, faiss::idx_t n, const float* rows) const override {
-    auto rotation = rabitq::MakeRotation(common_params_.dim);
+    auto rotation = rabitq::MakeRotation(common_params_.dim, index_params_.rabitq_nbits);
     auto storage =
         std::make_unique<faiss::IndexRaBitQ>(rotation->d_out, metric_, index_params_.rabitq_nbits);
     storage->qb = kRaBitQQueryBits;

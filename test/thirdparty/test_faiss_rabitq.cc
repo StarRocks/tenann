@@ -21,9 +21,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <memory>
 #include <random>
 #include <vector>
 
+#include "faiss/IndexHNSW.h"
+#include "faiss/IndexRaBitQ.h"
+#include "faiss/impl/RaBitQUtils.h"
 #include "faiss/impl/RaBitQuantizer.h"
 #include "faiss/impl/RaBitQuantizerMultiBit.h"
 #include "gtest/gtest.h"
@@ -116,6 +121,96 @@ TEST(FaissRaBitQTest, DistancesByAllBitsAreCloseToTheRows) {
               << metric << " bits " << bits << " scale " << scale << " zeros " << zeros;
         }
       }
+    }
+  }
+}
+
+// The error bound of the estimate by the first bits, without which a row could be passed over.
+TEST(FaissRaBitQTest, VeryLongRowsHaveAnErrorBoundAsWell) {
+  constexpr size_t kLongDim = 960;
+  std::mt19937 rng(7);
+  const auto row = Row(&rng, kLongDim);
+  float bounds[2];
+  const float scales[] = {1.0f, 1e17f};  // the second's squared length is 1e37
+  for (int i = 0; i < 2; i++) {
+    auto scaled = row;
+    for (float& v : scaled) v *= scales[i];
+    faiss::RaBitQuantizer quantizer(kLongDim, faiss::METRIC_L2, 4);
+    std::vector<uint8_t> code(quantizer.code_size);
+    quantizer.compute_codes_core(scaled.data(), code.data(), 1, nullptr);
+    faiss::rabitq_utils::SignBitFactorsWithError factors;
+    std::memcpy(&factors, code.data() + kLongDim / 8, sizeof(factors));
+    bounds[i] = factors.f_error / scales[i];
+  }
+  EXPECT_GT(bounds[0], 0);
+  EXPECT_NEAR(bounds[1] / bounds[0], 1, 1e-3);
+}
+
+// The storage of an HNSW that has the distance to every row it meets computed by all bits.
+struct AllBitsStorage : faiss::IndexRaBitQ {
+  using IndexRaBitQ::IndexRaBitQ;
+
+  struct AllBits : faiss::DistanceComputer {
+    std::unique_ptr<faiss::DistanceComputer> rabitq;
+    void set_query(const float* x) override { rabitq->set_query(x); }
+    float operator()(faiss::idx_t i) override { return (*rabitq)(i); }
+    float symmetric_dis(faiss::idx_t, faiss::idx_t) override { return 0; }
+  };
+
+  faiss::DistanceComputer* get_distance_computer() const override {
+    auto all_bits = std::make_unique<AllBits>();
+    all_bits->rabitq.reset(IndexRaBitQ::get_distance_computer());
+    return all_bits.release();
+  }
+};
+
+// A search of an HNSW that computes by all bits only the distances that can matter finds nearly
+// what one that computes all of them finds: a row that is out by its first bits leads the search on
+// by its distance by those.
+TEST(FaissRaBitQTest, HnswReadsAllBitsOnlyOfRowsThatCanBeResults) {
+  constexpr int kRows = 5000, kQueries = 100, kK = 10, kWideDim = 256;
+  std::mt19937 rng(9);
+  const auto rows = Row(&rng, static_cast<size_t>(kRows) * kWideDim);
+  const auto queries = Row(&rng, static_cast<size_t>(kQueries) * kWideDim);
+  for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
+    faiss::IndexHNSWFlat graph(kWideDim, 16, metric);
+    graph.add(kRows, rows.data());
+    for (int bits : {2, 4, 8}) {
+      faiss::IndexRaBitQ two_steps(kWideDim, metric, bits);
+      AllBitsStorage all_bits(kWideDim, metric, bits);
+      std::vector<faiss::idx_t> ids[2];
+      size_t distances[2];
+      faiss::IndexRaBitQ* storages[] = {&two_steps, &all_bits};
+      for (int s = 0; s < 2; s++) {
+        storages[s]->train(kRows, rows.data());
+        storages[s]->add(kRows, rows.data());
+        faiss::IndexHNSW index(storages[s], 16);
+        index.hnsw = graph.hnsw;
+        index.hnsw.efSearch = 100;
+        index.ntotal = kRows;
+        ids[s].resize(kQueries * kK);
+        std::vector<float> scores(kQueries * kK);
+        faiss::hnsw_stats.reset();
+        index.search(kQueries, queries.data(), kK, scores.data(), ids[s].data());
+        distances[s] = faiss::hnsw_stats.ndis;
+        // Every score is the distance by all bits, never an estimate by the first ones.
+        std::unique_ptr<faiss::DistanceComputer> by_all_bits(two_steps.get_distance_computer());
+        for (int i = 0; i < kQueries * kK; i++) {
+          if (i % kK == 0) by_all_bits->set_query(queries.data() + i / kK * kWideDim);
+          ASSERT_EQ(scores[i], (*by_all_bits)(ids[s][i])) << metric << " bits " << bits;
+        }
+      }
+      int shared = 0;
+      for (int q = 0; q < kQueries; q++) {
+        for (int i = 0; i < kK; i++) {
+          const auto* other = ids[1].data() + q * kK;
+          shared += std::count(other, other + kK, ids[0][q * kK + i]);
+        }
+      }
+      EXPECT_GE(shared, kQueries * kK * 0.88) << metric << " bits " << bits;
+      // One distance by a bit for each row met, and another by all of them for some.
+      EXPECT_LT(distances[0], distances[1] * 1.6) << metric << " bits " << bits;
+      EXPECT_GT(distances[0], distances[1] * 1.0) << metric << " bits " << bits;
     }
   }
 }

@@ -46,10 +46,11 @@ constexpr size_t kEncodeBatchRows = 64 * 1024;
 
 /// The rotation RaBitQ codes are computed in: three rounds of random sign flips and a fast
 /// Walsh-Hadamard transform of each power-of-two block (768 is 512 + 256), with a fixed permutation
-/// across the blocks between rounds. `dim` is padded with zeros to 128 or a multiple of 256: 1-bit
-/// codes are compared 256 bits at a time, and what is padded makes them more accurate. 4-bit
-/// codes gained next to nothing from it at 384 dimensions; a file may hold any multiple of 64.
-std::unique_ptr<faiss::BlockHadamardRotation> MakeRotation(int dim);
+/// across the blocks between rounds. `dim` is padded with zeros, for codes of 1 bit per dimension
+/// to 128 or a multiple of 256: they are compared 256 bits at a time, and what is padded makes them
+/// more accurate. With more bits the padding gains next to nothing and takes as many times the
+/// space, so they are padded to a multiple of 64 only. A file may hold any multiple of 64.
+std::unique_ptr<faiss::BlockHadamardRotation> MakeRotation(int dim, int nbits);
 
 /// What to multiply a query by before an inner-product search over RaBitQ codes of the rows'
 /// differences to `center`. The estimates' error grows with the length of q - center, while the

@@ -124,15 +124,16 @@ struct FaissIvfRaBitQIndexParams {
   }
 };
 
-/// Bits the query is quantized to when it is compared with RaBitQ codes, unless a search asks for
-/// others. The file records it.
+/// Bits the query is quantized to when it is compared with RaBitQ codes by the first bit of each
+/// dimension. HNSW takes them from the file, which records them; an IVF search may ask for others.
 constexpr int kRaBitQQueryBits = 4;
 
 struct FaissIvfRaBitQSearchParams {
   DEFINE_OPTIONAL_PARAM(size_t, nprobe, 1);
   DEFINE_OPTIONAL_PARAM(size_t, max_codes, 0);
   // Bits the query is quantized to for the estimates by the first bit of each dimension; 0 leaves
-  // it float, which is slower.
+  // it float, which is slower. The estimates' error bound leaves the rounding of the query out: with
+  // rabitq_nbits above 1, a query of 1 or 2 bits can miss rows by it.
   DEFINE_OPTIONAL_PARAM(int, rabitq_query_bits, kRaBitQQueryBits);
 
   void Validate() {
@@ -171,8 +172,9 @@ struct FaissHnswIndexParams {
   DEFINE_OPTIONAL_PARAM(int, m_pq, 0);
   // nbits_pq: number of bits per PQ sub-quantizer code, in [4, 16].
   DEFINE_OPTIONAL_PARAM(int, nbits_pq, 8);
-  // RaBitQ: bits stored per (rotated) dimension, only used when quantizer == kRaBitQ. Only 1 is
-  // accepted for now.
+  // RaBitQ: bits stored per (rotated) dimension, only used when quantizer == kRaBitQ. With more than
+  // 1, a search estimates a row's distance by the first bit of each dimension and reads the others
+  // only if the row can still be a result.
   DEFINE_OPTIONAL_PARAM(int, rabitq_nbits, 1);
 
   void Validate() {
@@ -180,8 +182,8 @@ struct FaissHnswIndexParams {
     ASSERT_PARAM_IN_RANGE(efConstruction, 1, 65536);
     ASSERT_PARAM_IN_RANGE(quantizer, 0, 4);
     if (quantizer == static_cast<int>(ScalarQuantizerType::kRaBitQ)) {
-      T_CHECK(rabitq_nbits == 1) << "only 1-bit RaBitQ is supported, got rabitq_nbits "
-                                 << rabitq_nbits;
+      T_CHECK(rabitq_nbits >= 1 && rabitq_nbits <= kMaxRaBitQBits)
+          << "rabitq_nbits should be in [1, " << kMaxRaBitQBits << "], got " << rabitq_nbits;
     }
     if (quantizer == static_cast<int>(ScalarQuantizerType::kPQ)) {
       ASSERT_PARAM_IN_RANGE(m_pq, 1, 1024);
