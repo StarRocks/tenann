@@ -44,6 +44,11 @@ inline std::string IndexStr(const IndexMeta& meta) {
       FetchParameters(meta, &params);
       return fmt::format("ivf{}sq{}", params.nlist, params.nbits);
     }
+    case IndexType::kFaissIvfRaBitQ: {
+      FaissIvfRaBitQIndexParams params;
+      FetchParameters(meta, &params);
+      return fmt::format("ivf{}rabitq{}", params.nlist, params.rabitq_nbits);
+    }
   }
 
   return "unknown index";

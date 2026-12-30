@@ -21,11 +21,13 @@
 
 #include "tenann/builder/faiss_hnsw_index_builder.h"
 #include "tenann/builder/faiss_ivf_pq_index_builder.h"
+#include "tenann/builder/faiss_ivf_rabitq_index_builder.h"
 #include "tenann/builder/faiss_ivf_sq_index_builder.h"
 #include "tenann/builder/index_builder.h"
 #include "tenann/common/error.h"
 #include "tenann/index/faiss_index_reader.h"
 #include "tenann/index/faiss_index_writer.h"
+#include "tenann/index/index_ivf_rabitq_reader.h"
 #include "tenann/index/index_ivfpq_reader.h"
 #include "tenann/index/index_ivfpq_writer.h"
 #include "tenann/index/index_reader.h"
@@ -46,6 +48,10 @@ namespace tenann {
   }                                                                  \
   case kFaissIvfSq: {                                                \
     CASE_FN(kFaissIvfSq);                                            \
+    break;                                                           \
+  }                                                                  \
+  case kFaissIvfRaBitQ: {                                            \
+    CASE_FN(kFaissIvfRaBitQ);                                        \
     break;                                                           \
   }                                                                  \
   default: {                                                         \
@@ -113,6 +119,21 @@ struct IndexFactoryTrait<kFaissIvfSq> {
 
   static std::shared_ptr<IndexBuilder> CreateBuilderFromMeta(const IndexMeta& meta) {
     return std::make_shared<FaissIvfSqIndexBuilder>(meta);
+  };
+};
+
+template <>
+struct IndexFactoryTrait<kFaissIvfRaBitQ> {
+  static std::shared_ptr<IndexReader> CreateReaderFromMeta(const IndexMeta& meta) {
+    return std::make_shared<IndexIvfRaBitQReader>(meta);
+  };
+
+  static std::shared_ptr<IndexWriter> CreateWriterFromMeta(const IndexMeta& meta) {
+    return std::make_shared<FaissIndexWriter>(meta);
+  };
+
+  static std::shared_ptr<IndexBuilder> CreateBuilderFromMeta(const IndexMeta& meta) {
+    return std::make_shared<FaissIvfRaBitQIndexBuilder>(meta);
   };
 };
 

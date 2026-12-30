@@ -27,11 +27,13 @@
 #include "faiss/IndexHNSW.h"
 #include "faiss/IndexIDMap.h"
 #include "faiss/IndexIVFPQ.h"
+#include "faiss/IndexIVFRaBitQ.h"
 #include "faiss/IndexPreTransform.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "tenann/common/error.h"
 #include "tenann/index/index.h"
 #include "tenann/index/internal/index_ivfpq.h"
+#include "tenann/index/internal/rabitq_util.h"
 #include "tenann/index/parameters.h"
 #include "tenann/store/index_type.h"
 
@@ -110,6 +112,9 @@ inline std::string GetHnswRepr(const VectorIndexCommonParams& common_params,
       oss << "np";
       break;
     case ScalarQuantizerType::kFlat:
+    // faiss has no HNSW for RaBitQ storage: the builder builds it as Flat and puts the RaBitQ
+    // storage in at Flush.
+    case ScalarQuantizerType::kRaBitQ:
       break;
     default:
       T_CHECK(false) << "invalid HNSW quantizer value: " << index_params.quantizer;
@@ -270,6 +275,30 @@ inline std::tuple<faiss::IndexPreTransform*, faiss::IndexIVFScalarQuantizer*> Un
   auto [transform, ivf_sq] = UnpackIvfSq(index);
   return std::make_tuple(const_cast<faiss::IndexPreTransform*>(transform),
                          const_cast<faiss::IndexIVFScalarQuantizer*>(ivf_sq));
+}
+
+/// An IVF-RaBitQ index is always an IndexPreTransform (it holds the rotation) over an
+/// IndexIVFRaBitQ.
+inline std::tuple<const faiss::IndexPreTransform*, const faiss::IndexIVFRaBitQ*>
+CheckAndUnpackIvfRaBitQ(const faiss::Index* index) {
+  auto transform = CHECKED_FAISS_DOWN_CAST(faiss::IndexPreTransform, index);
+  auto ivf = CHECKED_FAISS_DOWN_CAST(faiss::IndexIVFRaBitQ, transform->index);
+  // The list-by-list reader does not make the checks of faiss' own.
+  int d = transform->d;
+  for (const auto* vt : transform->chain) {
+    T_CHECK_EQ(vt->d_in, d) << "the transforms of the IVF-RaBitQ index do not fit together";
+    d = vt->d_out;
+  }
+  T_CHECK_EQ(ivf->d, d) << "the IVF-RaBitQ index is of another dimension than its transforms";
+  T_CHECK_NOTNULL(ivf->quantizer);
+  T_CHECK_EQ(ivf->quantizer->d, ivf->d);
+  if (ivf->is_trained) {
+    T_CHECK_EQ(ivf->quantizer->ntotal, static_cast<int64_t>(ivf->nlist));
+  }
+  T_CHECK_NOTNULL(ivf->invlists);
+  rabitq::CheckQuantizer(ivf->rabitq, ivf->d, ivf->metric_type);
+  T_CHECK_EQ(ivf->code_size, ivf->rabitq.code_size);
+  return std::make_tuple(transform, ivf);
 }
 
 }  // namespace faiss_util

@@ -181,6 +181,314 @@ diff --git a/faiss/IndexHNSW.cpp b/faiss/IndexHNSW.cpp
  }
  
  /**************************************************************
+diff --git a/faiss/IndexIVFRaBitQ.cpp b/faiss/IndexIVFRaBitQ.cpp
+--- a/faiss/IndexIVFRaBitQ.cpp
++++ b/faiss/IndexIVFRaBitQ.cpp
+@@ -116,38 +116,44 @@
+     FAISS_THROW_IF_NOT(is_trained);
+ 
+     DirectMapAdd dm_add(direct_map, n, xids);
++    std::exception_ptr ex;
+ 
+ #pragma omp parallel
+     {
+-        std::vector<uint8_t> one_code(code_size);
+-        std::vector<float> centroid(d);
+-
+-        int nt = omp_get_num_threads();
+-        int rank = omp_get_thread_num();
+-
+-        // each thread takes care of a subset of lists
+-        for (idx_t i = 0; i < n; i++) {
+-            int64_t list_no = precomputed_idx[i];
+-            if (list_no >= 0 && list_no % nt == rank) {
+-                int64_t id = xids ? xids[i] : ntotal + i;
+-
+-                const float* xi = x + i * d;
+-
+-                // both by_residual and !by_residual lead to the same code
+-                quantizer->reconstruct(list_no, centroid.data());
+-                rabitq.compute_codes_core(
+-                        xi, one_code.data(), 1, centroid.data());
+-
+-                size_t ofs = invlists->add_entry(
+-                        list_no, id, one_code.data(), inverted_list_context);
+-
+-                dm_add.add(i, list_no, ofs);
+-
+-            } else if (rank == 0 && list_no == -1) {
+-                dm_add.add(i, -1, 0);
++        try {
++            std::vector<uint8_t> one_code(code_size);
++            std::vector<float> centroid(d);
++
++            int nt = omp_get_num_threads();
++            int rank = omp_get_thread_num();
++
++            // each thread takes care of a subset of lists
++            for (idx_t i = 0; i < n; i++) {
++                int64_t list_no = precomputed_idx[i];
++                if (list_no >= 0 && list_no % nt == rank) {
++                    int64_t id = xids ? xids[i] : ntotal + i;
++
++                    const float* xi = x + i * d;
++
++                    // both by_residual and !by_residual lead to the same code
++                    quantizer->reconstruct(list_no, centroid.data());
++                    rabitq.compute_codes_core(
++                            xi, one_code.data(), 1, centroid.data());
++
++                    size_t ofs = invlists->add_entry(
++                            list_no, id, one_code.data(), inverted_list_context);
++
++                    dm_add.add(i, list_no, ofs);
++
++                } else if (rank == 0 && list_no == -1) {
++                    dm_add.add(i, -1, 0);
++                }
+             }
++        } catch (...) {
++            omp_capture_exception(ex);
+         }
+     }
++    omp_rethrow_if_exception(ex);
+ 
+     ntotal += n;
+ }
+diff --git a/faiss/VectorTransform.cpp b/faiss/VectorTransform.cpp
+--- a/faiss/VectorTransform.cpp
++++ b/faiss/VectorTransform.cpp
+@@ -9,11 +9,15 @@
+ 
+ #include <faiss/VectorTransform.h>
+ 
++#include <omp.h>
++
++#include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+ #include <memory>
++#include <numeric>
+ 
+ #include <faiss/IndexPQ.h>
+ #include <faiss/impl/FaissAssert.h>
+@@ -525,6 +529,157 @@
+             seed == hr->seed, "HadamardRotation seeds must match");
+ }
+ 
++/*********************************************
++ * BlockHadamardRotation
++ *********************************************/
++
++namespace {
++
++constexpr int kBlockRounds = 3;
++
++// fwht_inplace for n a multiple of 8, with its first three steps in one pass:
++// loops over 1, 2 or 4 elements don't vectorize.
++void fwht_block(float* x, size_t n) {
++    for (size_t i = 0; i < n; i += 8) {
++        float* v = x + i;
++        float t[8], u[8];
++        for (int j = 0; j < 4; j++) {
++            t[j] = v[j] + v[j + 4];
++            t[j + 4] = v[j] - v[j + 4];
++        }
++        for (int j = 0; j < 2; j++) {
++            u[j] = t[j] + t[j + 2];
++            u[j + 2] = t[j] - t[j + 2];
++            u[j + 4] = t[j + 4] + t[j + 6];
++            u[j + 6] = t[j + 4] - t[j + 6];
++        }
++        for (int j = 0; j < 8; j += 2) {
++            v[j] = u[j] + u[j + 1];
++            v[j + 1] = u[j] - u[j + 1];
++        }
++    }
++    for (size_t step = 8; step < n; step *= 2) {
++        for (size_t i = 0; i < n; i += step * 2) {
++            float* lo = x + i;
++            float* hi = lo + step;
++            for (size_t j = 0; j < step; j++) {
++                const float a = lo[j];
++                const float b = hi[j];
++                lo[j] = a + b;
++                hi[j] = a - b;
++            }
++        }
++    }
++}
++
++// Calls fn(offset, size) for the power-of-2 blocks of p, largest first.
++template <class Fn>
++void for_each_block(size_t p, Fn fn) {
++    size_t offset = 0;
++    for (size_t size = size_t(1) << 31; size > 0; size /= 2) {
++        if (p & size) {
++            fn(offset, size);
++            offset += size;
++        }
++    }
++}
++
++} // namespace
++
++void BlockHadamardRotation::check_dimensions(int d, int d_out) {
++    FAISS_THROW_IF_NOT_FMT(
++            d > 0 && d_out >= d && d_out % 64 == 0 &&
++                    d_out / 2 <= std::max(d, 128),
++            "invalid BlockHadamardRotation from %d to %d dimensions",
++            d,
++            d_out);
++}
++
++BlockHadamardRotation::BlockHadamardRotation(int d, int d_out, uint32_t seed_in)
++        : VectorTransform(d, d_out) {
++    check_dimensions(d, d_out);
++    init(seed_in);
++}
++
++void BlockHadamardRotation::init(uint32_t seed_in) {
++    seed = seed_in;
++    const size_t p = d_out;
++    factors.resize(kBlockRounds * p);
++    SplitMix64RandomGenerator rng(seed);
++    for (int round = 0; round < kBlockRounds; round++) {
++        float* f = factors.data() + round * p;
++        for_each_block(p, [&](size_t offset, size_t size) {
++            const float scale = 1.0f / std::sqrt(static_cast<float>(size));
++            for (size_t j = offset; j < offset + size; j++) {
++                f[j] = rng.rand_int(2) == 0 ? -scale : scale;
++            }
++        });
++    }
++    // A stride near the golden ratio takes neighbors far apart; coprime to p,
++    // it reaches every coordinate once.
++    size_t stride = (p * 618034 / 1000000) | 1;
++    while (std::gcd(stride, p) != 1) {
++        stride += 2;
++    }
++    permutation.resize(p);
++    for (size_t j = 0; j < p; j++) {
++        permutation[j] = static_cast<int>(j * stride % p);
++    }
++    is_trained = true;
++}
++
++void BlockHadamardRotation::train(idx_t, const float*) {
++    init(seed != 0 ? seed : 12345);
++}
++
++void BlockHadamardRotation::apply_noalloc(idx_t n, const float* x, float* xt)
++        const {
++    FAISS_THROW_IF_NOT_MSG(is_trained, "Transformation not trained yet");
++    const size_t d = d_in;
++    const size_t p = d_out;
++    FAISS_THROW_IF_NOT_MSG(
++            factors.size() == kBlockRounds * p && permutation.size() == p,
++            "the factors must match the output dimension");
++    // Allocated here: an exception must not leave the parallel region.
++    const int nt = static_cast<int>(
++            std::min<idx_t>(std::max<idx_t>(n, 1), omp_get_max_threads()));
++    std::vector<float> scratch(nt * p);
++
++#pragma omp parallel for num_threads(nt) if (nt > 1)
++    for (idx_t i = 0; i < n; i++) {
++        const float* xi = x + i * d;
++        float* cur = xt + i * p;
++        float* next = scratch.data() + omp_get_thread_num() * p;
++        for (size_t j = 0; j < d; j++) {
++            cur[j] = xi[j] * factors[j];
++        }
++        std::fill(cur + d, cur + p, 0.0f);
++        for (int round = 0;; round++) {
++            for_each_block(p, [cur](size_t offset, size_t size) {
++                fwht_block(cur + offset, size);
++            });
++            if (round + 1 == kBlockRounds) {
++                break; // an even number of swaps: cur is in xt
++            }
++            const float* f = factors.data() + (round + 1) * p;
++            const int* from = permutation.data();
++            for (size_t j = 0; j < p; j++) {
++                next[j] = cur[from[j]] * f[j];
++            }
++            std::swap(cur, next);
++        }
++    }
++}
++
++void BlockHadamardRotation::check_identical(
++        const VectorTransform& other) const {
++    auto* hr = dynamic_cast<const BlockHadamardRotation*>(&other);
++    FAISS_THROW_IF_NOT_MSG(hr, "failed to cast to BlockHadamardRotation");
++    FAISS_THROW_IF_NOT_MSG(
++            d_in == hr->d_in && d_out == hr->d_out && seed == hr->seed,
++            "BlockHadamardRotation dimensions and seeds must match");
++}
++
+ /*********************************************
+  * PCAMatrix
+  *********************************************/
+diff --git a/faiss/VectorTransform.h b/faiss/VectorTransform.h
+--- a/faiss/VectorTransform.h
++++ b/faiss/VectorTransform.h
+@@ -149,6 +149,42 @@
+     HadamardRotation() {}
+ };
+ 
++/** Pseudo-random rotation in O(d log d) time that needs no power of 2: d_in is
++ * padded with zeros to any multiple of 64.
++ *
++ * Three rounds of random sign-flip + Fast Walsh-Hadamard Transform of each
++ * power-of-2 block of the vector, largest first (768 is 512 + 256). Between
++ * rounds a fixed permutation spreads every block over all of them. This is the
++ * FHT/block rotation of https://github.com/VectorDB-NTU/RaBitQ-Library, with
++ * other random signs.
++ */
++struct BlockHadamardRotation : VectorTransform {
++    uint32_t seed{};
++
++    /// For each round what a coordinate is multiplied by before the
++    /// transform: a random sign over the square root of its block's size.
++    std::vector<float> factors;
++
++    /// The permutation: coordinate i takes the value of permutation[i].
++    std::vector<int> permutation;
++
++    /// d_out: a multiple of 64, at most twice d or 256.
++    BlockHadamardRotation(int d, int d_out, uint32_t seed = 12345);
++
++    static void check_dimensions(int d, int d_out);
++
++    void init(uint32_t seed_in);
++
++    void train(idx_t n, const float* x) override;
++
++    /// Runs on the calling thread alone for n = 1.
++    void apply_noalloc(idx_t n, const float* x, float* xt) const override;
++
++    void check_identical(const VectorTransform& other) const override;
++
++    BlockHadamardRotation() {}
++};
++
+ /** Applies a principal component analysis on a set of vectors,
+  *  with optionally whitening and random rotation. */
+ struct PCAMatrix : LinearTransform {
+diff --git a/faiss/clone_index.cpp b/faiss/clone_index.cpp
+--- a/faiss/clone_index.cpp
++++ b/faiss/clone_index.cpp
+@@ -80,6 +80,7 @@
+     TRYCLONE(ITQMatrix, vt)
+     TRYCLONE(RandomRotationMatrix, vt)
+     TRYCLONE(HadamardRotation, vt)
++    TRYCLONE(BlockHadamardRotation, vt)
+     TRYCLONE(LinearTransform, vt) {
+         FAISS_THROW_MSG("clone not supported for this type of VectorTransform");
+     }
 diff --git a/faiss/impl/AuxIndexStructures.cpp b/faiss/impl/AuxIndexStructures.cpp
 --- a/faiss/impl/AuxIndexStructures.cpp
 +++ b/faiss/impl/AuxIndexStructures.cpp
@@ -480,6 +788,150 @@ diff --git a/faiss/impl/ProductQuantizer.h b/faiss/impl/ProductQuantizer.h
      void search_sdc(
              const uint8_t* qcodes,
              size_t nq,
+diff --git a/faiss/impl/RaBitQUtils.cpp b/faiss/impl/RaBitQUtils.cpp
+--- a/faiss/impl/RaBitQUtils.cpp
++++ b/faiss/impl/RaBitQUtils.cpp
+@@ -49,10 +49,10 @@
+         size_t d,
+         const float* centroid,
+         float& norm_L2sqr,
+-        float& or_L2sqr,
++        float& norm_change,
+         float& dp_oO) {
+     norm_L2sqr = 0.0f;
+-    or_L2sqr = 0.0f;
++    norm_change = 0.0f;
+     dp_oO = 0.0f;
+ 
+     for (size_t j = 0; j < d; j++) {
+@@ -62,7 +62,10 @@
+ 
+         const float or_minus_c_sq = or_minus_c * or_minus_c;
+         norm_L2sqr += or_minus_c_sq;
+-        or_L2sqr += x_val * x_val;
++        // Summed as such: as the difference of the two sums its error would be
++        // that of ||or||^2, much more than the scores of a query as short as
++        // the centroid.
++        norm_change += centroid_val * (centroid_val - 2 * x_val);
+ 
+         const bool xb = (or_minus_c > 0.0f);
+         dp_oO += xb ? or_minus_c : -or_minus_c;
+@@ -71,7 +74,7 @@
+ 
+ SignBitFactorsWithError compute_factors_from_intermediates(
+         float norm_L2sqr,
+-        float or_L2sqr,
++        float norm_change,
+         float dp_oO,
+         size_t d,
+         MetricType metric_type,
+@@ -79,12 +82,22 @@
+     constexpr float epsilon = std::numeric_limits<float>::epsilon();
+     constexpr float kConstEpsilon =
+             1.9f; // Error bound constant from RaBitQ paper
++    // A row that is not finite, or too long for its squared length, is as far
++    // as can be from every query. Factors that are not a number would put it at
++    // distance 0, before every other row.
++    if (!std::isfinite(norm_L2sqr) ||
++        (metric_type == MetricType::METRIC_INNER_PRODUCT &&
++         !std::isfinite(norm_change))) {
++        SignBitFactorsWithError farthest{};
++        farthest.or_minus_c_l2sqr = std::numeric_limits<float>::infinity();
++        return farthest;
++    }
+     const float inv_d_sqrt =
+             (d == 0) ? 1.0f : (1.0f / std::sqrt(static_cast<float>(d)));
+ 
+     const float sqrt_norm_L2 = std::sqrt(norm_L2sqr);
+     const float inv_norm_L2 =
+-            (norm_L2sqr < epsilon) ? 1.0f : (1.0f / sqrt_norm_L2);
++            (norm_L2sqr == 0) ? 1.0f : (1.0f / sqrt_norm_L2);
+ 
+     const float normalized_dp = dp_oO * inv_norm_L2 * inv_d_sqrt;
+     const float inv_dp_oO =
+@@ -92,7 +105,7 @@
+ 
+     SignBitFactorsWithError factors;
+     factors.or_minus_c_l2sqr = (metric_type == MetricType::METRIC_INNER_PRODUCT)
+-            ? (norm_L2sqr - or_L2sqr)
++            ? norm_change
+             : norm_L2sqr;
+     factors.dp_multiplier = inv_dp_oO * sqrt_norm_L2;
+ 
+@@ -136,11 +149,11 @@
+         const float* centroid,
+         MetricType metric_type,
+         bool compute_error) {
+-    float norm_L2sqr, or_L2sqr, dp_oO;
++    float norm_L2sqr, norm_change, dp_oO;
+     compute_vector_intermediate_values(
+-            x, d, centroid, norm_L2sqr, or_L2sqr, dp_oO);
++            x, d, centroid, norm_L2sqr, norm_change, dp_oO);
+     return compute_factors_from_intermediates(
+-            norm_L2sqr, or_L2sqr, dp_oO, d, metric_type, compute_error);
++            norm_L2sqr, norm_change, dp_oO, d, metric_type, compute_error);
+ }
+ 
+ QueryFactorsData compute_query_factors(
+diff --git a/faiss/impl/RaBitQUtils.h b/faiss/impl/RaBitQUtils.h
+--- a/faiss/impl/RaBitQUtils.h
++++ b/faiss/impl/RaBitQUtils.h
+@@ -147,7 +147,7 @@
+  * @param d             dimensionality
+  * @param centroid      database centroid (nullptr if not used)
+  * @param norm_L2sqr    output: ||or - c||^2
+- * @param or_L2sqr      output: ||or||^2
++ * @param norm_change   output: ||or - c||^2 - ||or||^2
+  * @param dp_oO         output: sum of |or_i - c_i| (absolute deviations)
+  */
+ void compute_vector_intermediate_values(
+@@ -155,12 +155,12 @@
+         size_t d,
+         const float* centroid,
+         float& norm_L2sqr,
+-        float& or_L2sqr,
++        float& norm_change,
+         float& dp_oO);
+ 
+ /** Compute final factors from intermediate values.
+  * @param norm_L2sqr    ||or - c||^2
+- * @param or_L2sqr      ||or||^2
++ * @param norm_change   ||or - c||^2 - ||or||^2
+  * @param dp_oO         sum of |or_i - c_i|
+  * @param d             dimensionality
+  * @param metric_type   distance metric
+@@ -169,7 +169,7 @@
+  */
+ SignBitFactorsWithError compute_factors_from_intermediates(
+         float norm_L2sqr,
+-        float or_L2sqr,
++        float norm_change,
+         float dp_oO,
+         size_t d,
+         MetricType metric_type,
+diff --git a/faiss/impl/RaBitQuantizer.cpp b/faiss/impl/RaBitQuantizer.cpp
+--- a/faiss/impl/RaBitQuantizer.cpp
++++ b/faiss/impl/RaBitQuantizer.cpp
+@@ -116,7 +116,7 @@
+ 
+         // Step 1: Compute 1-bit quantization and base factors
+         // Store residual for potential ex-bits quantization
+-        std::vector<float> residual(d);
++        std::vector<float> residual(ex_bits > 0 ? d : 0);
+ 
+         // Use shared utilities for computing factors
+         SignBitFactorsWithError factors_data =
+@@ -144,7 +144,9 @@
+             const float centroid_val =
+                     (centroid_in == nullptr) ? 0.0f : centroid_in[j];
+             const float or_minus_c = x_val - centroid_val;
+-            residual[j] = or_minus_c;
++            if (ex_bits > 0) {
++                residual[j] = or_minus_c;
++            }
+ 
+             const bool xb = (or_minus_c > 0.0f);
+ 
 diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
 --- a/faiss/impl/index_read.cpp
 +++ b/faiss/impl/index_read.cpp
@@ -536,7 +988,32 @@ diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
      }
  
      return false;
-@@ -2585,7 +2631,7 @@
+@@ -381,6 +427,10 @@
+         auto hr = std::make_unique<HadamardRotation>();
+         READ1(hr->seed);
+         vt = std::move(hr);
++    } else if (h == fourcc("HRbl")) {
++        auto bhr = std::make_unique<BlockHadamardRotation>();
++        READ1(bhr->seed);
++        vt = std::move(bhr);
+     } else {
+         FAISS_THROW_FMT(
+                 "fourcc %ud (\"%s\") not recognized in %s",
+@@ -446,6 +496,13 @@
+                 "HadamardRotation d_out exceeds deserialization byte limit");
+         hr->init(hr->seed);
+     }
++    if (h == fourcc("HRbl")) {
++        BlockHadamardRotation::check_dimensions(vt->d_in, vt->d_out);
++        auto* bhr = dynamic_cast<BlockHadamardRotation*>(vt.get());
++        FAISS_THROW_IF_NOT_MSG(
++                bhr, "dynamic_cast to BlockHadamardRotation failed");
++        bhr->init(bhr->seed);
++    }
+     if (h == fourcc("RmDT")) {
+         auto* rdt = dynamic_cast<RemapDimensionsTransform*>(vt.get());
+         FAISS_THROW_IF_NOT_MSG(
+@@ -2585,7 +2642,7 @@
              FAISS_THROW_IF_NOT_MSG(
                      storage_pq,
                      "dynamic_cast to IndexPQ failed for HNSW storage");
@@ -545,6 +1022,40 @@ diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
          }
          idx = std::move(idxhnsw);
      } else if (
+@@ -2838,7 +2895,7 @@
+         auto idxq = std::make_unique<IndexRaBitQ>();
+         read_index_header(*idxq, f);
+         read_RaBitQuantizer(idxq->rabitq, f, idxq->d, false);
+-        READVECTOR(idxq->codes);
++        read_vector(idxq->codes, f);
+         READVECTOR(idxq->center);
+         READ1(idxq->qb);
+         // qb=0: Not quantized - direct distance computation on given float32s.
+@@ -2857,7 +2914,7 @@
+         read_index_header(*idxq, f);
+         read_RaBitQuantizer(
+                 idxq->rabitq, f, idxq->d, true); // Reads nb_bits from file
+-        READVECTOR(idxq->codes);
++        read_vector(idxq->codes, f);
+         READVECTOR(idxq->center);
+         READ1(idxq->qb);
+         // qb=0: Not quantized - direct distance computation on given float32s.
+diff --git a/faiss/impl/index_write.cpp b/faiss/impl/index_write.cpp
+--- a/faiss/impl/index_write.cpp
++++ b/faiss/impl/index_write.cpp
+@@ -116,6 +116,12 @@
+         uint32_t h = fourcc("HRot");
+         WRITE1(h);
+         WRITE1(hr->seed);
++    } else if (
++            const BlockHadamardRotation* bhr =
++                    dynamic_cast<const BlockHadamardRotation*>(vt)) {
++        uint32_t h = fourcc("HRbl");
++        WRITE1(h);
++        WRITE1(bhr->seed);
+     } else if (
+             const LinearTransform* lt =
+                     dynamic_cast<const LinearTransform*>(vt)) {
 diff --git a/faiss/impl/io.h b/faiss/impl/io.h
 --- a/faiss/impl/io.h
 +++ b/faiss/impl/io.h

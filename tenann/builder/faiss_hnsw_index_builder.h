@@ -55,8 +55,13 @@ class HnswBuildStorage;
 ///   than the distances a search uses.
 /// - SQ encodes the rows, then builds its graph on the codes in one batch at
 ///   Flush(), as faiss does: those are the distances its search uses.
+/// - RaBitQ builds its graph on the rows, as PQ does. At Flush() the rows are rotated (padded to
+///   128 or a multiple of 256 dimensions) and encoded against the mean of the finite rows; the
+///   RaBitQ storage takes the rows' place and the rotation joins the index's transform chain. A
+///   rotation keeps every distance, so the graph holds in the rotated space.
 /// Rows added after the first Flush() go through the parent
-/// (FaissIndexBuilderWithBuffer), straight into the quantized storage.
+/// (FaissIndexBuilderWithBuffer), straight into the quantized storage. RaBitQ refuses them:
+/// inserting a row compares stored vectors with each other, which RaBitQ codes can't do.
 ///
 /// With the writer options pipnn_fanout and pipnn_candidates the first Flush() builds the whole
 /// graph in one batch with PiPNN (tenann/index/internal/pipnn) instead of inserting row by row. The
@@ -79,6 +84,8 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   ///   SQ4 / SQ8:   1  (per-dimension scalar quantizer; faiss accepts very
   ///                    small training sets but requires at least one row)
   ///   PQ:          (1 << nbits_pq) * 100  (faiss recommendation)
+  ///   RaBitQ:      0  (encodes against the rows' mean; an empty index is
+  ///                    written as one)
   ///
   /// Callers (e.g. async build in StarRocks) can use this to decide whether
   /// to skip building and fall back to brute-force when too few rows are
@@ -119,7 +126,12 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   // Hands the quantized storage to the index, frees the float rows, and marks the index trained
   // when it holds rows (untrained otherwise, as the buffered path leaves it).
   void TakeQuantizedStorage(bool trained);
+  // RaBitQ: rotates and encodes the rows the graph was built on, puts the RaBitQ storage in place
+  // of the float rows and appends the rotation to the transform chain.
+  void EncodeIntoRaBitQStorage();
   void CheckGraphIntact() const;
+  // RaBitQ: rows can only be added before the first Flush().
+  void CheckCanAddRows() const;
 
   FaissHnswIndexParams index_params_;
   FaissHnswSearchParams search_params_;
@@ -132,6 +144,7 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   // SQ: the graph is built on the codes at Flush(); the build storage only holds the rows until
   // then.
   bool graph_on_codes_ = false;
+  bool rabitq_ = false;
   bool normalize_rows_ = false;
   // Every row has unit length once it is in the storage: normalized here, or declared so.
   bool unit_rows_ = false;

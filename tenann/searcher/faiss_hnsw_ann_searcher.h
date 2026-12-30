@@ -51,11 +51,18 @@ class FaissHnswAnnSearcher : public AnnSearcher {
   void OnIndexLoaded() override;
 
  private:
+  // For an inner-product search over RaBitQ codes, points *x, the transformed query, to a copy at
+  // the length that suits the codes best, kept in *scaled, and returns by what it, and so the
+  // scores, are multiplied. Otherwise leaves *x alone and returns 1.
+  float ScaleRaBitQQuery(const float** x, std::vector<float>* scaled) const;
+
   FaissHnswSearchParams search_params_;
   const void* faiss_id_map_;
   const void* faiss_transform_;
   const void* faiss_hnsw_;
   MetricType physical_metric_ = MetricType::kL2Distance;
+  // What the rows were encoded against when the storage is RaBitQ, else null.
+  const float* rabitq_center_ = nullptr;
 };
 
 }  // namespace tenann

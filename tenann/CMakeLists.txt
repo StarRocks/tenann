@@ -27,6 +27,7 @@ set(TENANN_SRC
     builder/faiss_hnsw_index_builder.cc
     builder/faiss_ivf_pq_index_builder.cc
     builder/faiss_ivf_sq_index_builder.cc
+    builder/faiss_ivf_rabitq_index_builder.cc
     common/logging.cc
     common/simd_info.cc
     factory/index_factory.cc
@@ -36,6 +37,7 @@ set(TENANN_SRC
     index/internal/sq_fold_kernels_arm.cc
     index/internal/sq_fold_kernels_x86.cc
     index/internal/hnsw_build_storage.cc
+    index/internal/rabitq_util.cc
     index/internal/pipnn/hnsw_pipnn_build.cc
     index/internal/pipnn/insert_layer.cc
     index/internal/pipnn/int8_rows.cc
@@ -51,6 +53,7 @@ set(TENANN_SRC
     index/internal/parallel_flat.cc
     index/index_ivfpq_writer.cc
     index/index_ivfpq_reader.cc
+    index/index_ivf_rabitq_reader.cc
     index/index.cc
     index/default_index_cache.cc
     index/index_cache.cc
@@ -64,6 +67,7 @@ set(TENANN_SRC
     searcher/faiss_hnsw_ann_searcher.cc
     searcher/faiss_ivf_pq_ann_searcher.cc
     searcher/faiss_ivf_sq_ann_searcher.cc
+    searcher/faiss_ivf_rabitq_ann_searcher.cc
     store/index_meta.cc
     store/lru_cache.cc
     util/runtime_profile.cc

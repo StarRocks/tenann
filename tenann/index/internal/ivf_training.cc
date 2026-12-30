@@ -38,29 +38,14 @@ bool HasCentroids(const faiss::IndexIVF& ivf) {
   return ivf.quantizer->is_trained && static_cast<size_t>(ivf.quantizer->ntotal) == ivf.nlist;
 }
 
-// Trains the centroids with e-means under the seed and rows per centroid of the index's k-means
-// and puts them in the quantizer. False when e-means cannot run on the rows.
+// Trains the centroids with e-means and puts them in the quantizer. False when e-means cannot run
+// on the rows.
 bool TrainCentroidsWithEmeans(faiss::IndexIVF* ivf, faiss::idx_t n, const float* x, int epochs,
-                              bool spherical) {
-  EmeansOptions options;
-  options.epochs = epochs;
-  options.spherical = spherical;
-  // Inner product needs unit centroids; over L2 the means keep the residuals the encoder sees small.
-  options.unit_centroids = ivf->cp.spherical;
-  options.max_points_per_centroid = ivf->cp.max_points_per_centroid;
-  options.min_points_per_centroid = ivf->cp.min_points_per_centroid;
-  options.seed = ivf->cp.seed;
+                              bool cosine) {
   std::vector<float> centroids;
-  std::string reason;
-  EmeansStats stats;
-  if (!TrainEmeans(ivf->d, ivf->nlist, n, x, options, &centroids, &reason, &stats)) {
-    VLOG(VERBOSE_INFO) << "e-means cannot train " << ivf->nlist << " centroids on " << n
-                       << " rows (" << reason << "), training them with k-means";
+  if (!TrainEmeansCentroids(ivf->d, ivf->nlist, n, x, epochs, cosine, ivf->cp, &centroids)) {
     return false;
   }
-  VLOG(VERBOSE_DEBUG) << "e-means trained " << ivf->nlist << " centroids on " << n
-                      << " rows: objective " << stats.objective << ", " << stats.splits
-                      << " splits, " << stats.last_pass_splits << " in the last pass";
   ivf->quantizer->reset();
   ivf->quantizer->add(ivf->nlist, centroids.data());
   ivf->quantizer->is_trained = true;
@@ -72,12 +57,7 @@ CentroidTrainingStats TrainCentroids(faiss::IndexIVF* ivf, faiss::idx_t n, const
   CentroidTrainingStats stats;
   if (HasCentroids(*ivf)) return stats;
   const auto start = std::chrono::steady_clock::now();
-  // Spherical where k-means is (inner product) and for cosine on either backend: on unit rows
-  // over L2, plain e-means left lists of very unequal sizes. Over L2 the centroids it returns are
-  // the means of their rows: unit-length ones enlarge the residuals PQ encodes and cost recall.
-  // k-means keeps the index's setting.
-  const bool spherical = ivf->cp.spherical || cosine;
-  if (emeans_epochs > 0 && TrainCentroidsWithEmeans(ivf, n, x, emeans_epochs, spherical)) {
+  if (emeans_epochs > 0 && TrainCentroidsWithEmeans(ivf, n, x, emeans_epochs, cosine)) {
     stats.trainer = CentroidTrainer::kEMeans;
   } else {
     // faiss k-means, the first step of IndexIVF::train.
@@ -89,6 +69,33 @@ CentroidTrainingStats TrainCentroids(faiss::IndexIVF* ivf, faiss::idx_t n, const
 }
 
 }  // namespace
+
+bool TrainEmeansCentroids(size_t d, size_t nlist, faiss::idx_t n, const float* x, int epochs,
+                          bool cosine, const faiss::ClusteringParameters& cp,
+                          std::vector<float>* centroids) {
+  EmeansOptions options;
+  options.epochs = epochs;
+  // For cosine on the L2 backend too: on unit rows over L2, plain e-means left lists of very
+  // unequal sizes. k-means keeps the index's setting.
+  options.spherical = cp.spherical || cosine;
+  // Inner product needs unit centroids. Over L2 the means of their rows keep the residuals small
+  // that the encoder sees; unit-length centroids enlarge them and cost recall.
+  options.unit_centroids = cp.spherical;
+  options.max_points_per_centroid = cp.max_points_per_centroid;
+  options.min_points_per_centroid = cp.min_points_per_centroid;
+  options.seed = cp.seed;
+  std::string reason;
+  EmeansStats stats;
+  if (!TrainEmeans(d, nlist, n, x, options, centroids, &reason, &stats)) {
+    VLOG(VERBOSE_INFO) << "e-means cannot train " << nlist << " centroids on " << n << " rows ("
+                       << reason << "), training them with k-means";
+    return false;
+  }
+  VLOG(VERBOSE_DEBUG) << "e-means trained " << nlist << " centroids on " << n << " rows: objective "
+                      << stats.objective << ", " << stats.splits << " splits, "
+                      << stats.last_pass_splits << " in the last pass";
+  return true;
+}
 
 CentroidTrainingStats TrainIvfIndex(faiss::Index* index, faiss::idx_t n, const float* x,
                                     int emeans_epochs, bool cosine) {
