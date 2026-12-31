@@ -29,6 +29,7 @@
 
 namespace faiss {
 struct BlockHadamardRotation;
+struct IndexHNSW;
 struct RaBitQuantizer;
 }  // namespace faiss
 
@@ -59,6 +60,10 @@ float InnerProductQueryScale(size_t dim, const float* query, const float* center
 /// Throws unless the quantizer read from a file is one for `dim` dimensions and the index's metric
 /// with codes of the size it needs: faiss searches with these fields unchecked.
 void CheckQuantizer(const faiss::RaBitQuantizer& quantizer, size_t dim, faiss::MetricType metric);
+
+/// What the RaBitQ codes of an HNSW index read from a file were computed against; null when there
+/// are no rows or the storage is not RaBitQ. Throws unless the codes fit the index.
+const float* CheckedCenter(const faiss::IndexHNSW& hnsw);
 
 /// Whether the squared length of the `dim`-dimensional row is finite: no component is NaN or
 /// infinite, nor is the row too long to compute a distance to it. The codes of other rows put them

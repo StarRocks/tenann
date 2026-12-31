@@ -27,7 +27,6 @@
 #include "tenann/index/parameters.h"
 
 namespace faiss {
-class IndexHNSW;
 struct HNSW;
 struct Index;
 }  // namespace faiss
@@ -35,6 +34,9 @@ struct Index;
 namespace tenann {
 
 class HnswBuildStorage;
+class HnswQuantizer;
+class MutableHnswIndex;
+struct HnswCodes;
 
 /// Index builder for the faiss HNSW family, including HNSWFlat (no
 /// quantization) and quantized variants (HNSWSQ4/SQ8/PQ).
@@ -55,10 +57,11 @@ class HnswBuildStorage;
 ///   than the distances a search uses.
 /// - SQ encodes the rows, then builds its graph on the codes in one batch at
 ///   Flush(), as faiss does: those are the distances its search uses.
-/// - RaBitQ builds its graph on the rows, as PQ does. At Flush() the rows are rotated (padded to
-///   128 or a multiple of 256 dimensions) and encoded against the mean of the finite rows; the
-///   RaBitQ storage takes the rows' place and the rotation joins the index's transform chain. A
-///   rotation keeps every distance, so the graph holds in the rotated space.
+/// - RaBitQ builds its graph on the rows too, as its codes can't be compared with each other. At
+///   Flush() the rows are rotated (padded to 128 or a multiple of 256 dimensions) and encoded
+///   against the mean of the finite rows; the RaBitQ storage takes the rows' place and the rotation
+///   joins the index's transform chain. A rotation keeps every distance, so the graph holds in the
+///   rotated space.
 /// Rows added after the first Flush() go through the parent
 /// (FaissIndexBuilderWithBuffer), straight into the quantized storage. RaBitQ refuses them:
 /// inserting a row compares stored vectors with each other, which RaBitQ codes can't do.
@@ -109,42 +112,39 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   // Rows are written straight into the build storage (normalized there for cosine), and the graph
   // is built for every flush_threshold_rows_ of them, so no row buffer or transform copy exists.
   void StageRow(const float* row, const idx_t* row_id);
+  // Normalizes the next |n| staged rows if the index does that and it is not done yet.
+  void NormalizeStaged(idx_t n);
   void BuildStaged(bool held_back = false);
   // What rules a requested PiPNN build out before any row is seen, or kNone.
   GraphBuildInfo::PipnnSkip PipnnSkipAtOpen() const;
   // Builds the graph of all staged rows into |graph| and leaves the index alone. Returns false,
   // with the reason in graph_build_info_, when the rows are left to insertion.
   bool BuildGraphWithPipnn(std::unique_ptr<faiss::HNSW>* graph);
-  // Flat, PQ: puts a graph built over the staged rows in place; the rows join the storage.
+  // Puts a graph built over the staged rows in place; the rows join the storage.
   void AdoptGraph(faiss::HNSW* graph);
-  // PQ: trains the quantizer on the rows the graph was built on, encodes them and puts the
-  // quantized storage in place of the float rows.
-  void EncodeIntoQuantizedStorage();
-  // SQ: trains the quantizer on the staged rows, puts the quantized storage in place and builds the
-  // graph on the codes, or takes |graph| when PiPNN built it already.
-  void BuildOnQuantizedStorage(faiss::HNSW* graph);
-  // Hands the quantized storage to the index, frees the float rows, and marks the index trained
-  // when it holds rows (untrained otherwise, as the buffered path leaves it).
-  void TakeQuantizedStorage(bool trained);
-  // RaBitQ: rotates and encodes the rows the graph was built on, puts the RaBitQ storage in place
-  // of the float rows and appends the rotation to the transform chain.
-  void EncodeIntoRaBitQStorage();
+  // After a graph build on the float rows: has the quantizer encode them and puts the codes in
+  // their place. The graph stays. Nothing to do for Flat.
+  void ReplaceRowsWithCodes();
+  // For a quantizer whose graph is built on the codes: trains it on the staged rows and builds the
+  // graph while the rows are encoded, or takes |graph| when PiPNN built it already.
+  void BuildOnCodes(faiss::HNSW* graph);
+  // Hands the codes to the index and frees the float rows. The index counts as trained when it
+  // holds rows (untrained otherwise, as the buffered path leaves it).
+  void InstallCodes(MutableHnswIndex* index, HnswCodes codes, bool trained);
+  void CheckRowIds(const MutableHnswIndex& index, idx_t num_rows) const;
   void CheckGraphIntact() const;
-  // RaBitQ: rows can only be added before the first Flush().
+  // An index of codes that rows can't be inserted into takes rows only before the first Flush().
   void CheckCanAddRows() const;
 
   FaissHnswIndexParams index_params_;
   FaissHnswSearchParams search_params_;
+  const std::unique_ptr<HnswQuantizer> quantizer_;
 
-  // Owned by the index while rows are staged; null once a quantized index has been encoded, or for
-  // a storage this builder can't stage into.
+  // Owned by the index while rows are staged; null once their codes have taken its place, or for
+  // an index this builder can't stage into.
   HnswBuildStorage* build_storage_ = nullptr;
-  // The SQ/PQ storage the factory made, set aside until the first Flush() encodes the rows into it.
-  std::unique_ptr<faiss::Index> quantized_storage_;
-  // SQ: the graph is built on the codes at Flush(); the build storage only holds the rows until
-  // then.
-  bool graph_on_codes_ = false;
-  bool rabitq_ = false;
+  // The storage the index was created with, set aside until the first Flush() trains it.
+  std::unique_ptr<faiss::Index> untrained_storage_;
   bool normalize_rows_ = false;
   // Every row has unit length once it is in the storage: normalized here, or declared so.
   bool unit_rows_ = false;
@@ -156,8 +156,9 @@ class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
   bool staged_rows_normalized_ = false;
   GraphBuildInfo graph_build_info_;
   std::vector<idx_t> staged_ids_;
-  // Set while a graph build mutates the index; still set afterwards only if that build threw,
-  // leaving the graph, storage and IDMap out of step, so the index must not be added to or written.
+  // Set while a step runs that can't be done again; still set afterwards only if it threw. The
+  // graph, storage and IDMap may be out of step then, or the storage for the codes is gone, so the
+  // index must not be added to or written.
   bool graph_broken_ = false;
 };
 

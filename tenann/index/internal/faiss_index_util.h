@@ -74,6 +74,12 @@ inline size_t EstimateHnswPqSdcBytes(int m_pq, int nbits_pq) {
   return elements * sizeof(float);
 }
 
+/// Whether an HNSW index normalizes the rows it is given: for cosine, unless they are declared so.
+inline bool HnswNormalizesRows(const VectorIndexCommonParams& common_params) {
+  return common_params.metric_type == MetricType::kCosineSimilarity &&
+         !common_params.is_vector_normed;
+}
+
 inline std::string GetHnswRepr(const VectorIndexCommonParams& common_params,
                                const FaissHnswIndexParams& index_params,
                                bool use_custom_rowid = false) {
@@ -83,8 +89,7 @@ inline std::string GetHnswRepr(const VectorIndexCommonParams& common_params,
     oss << "IDMap,";
   }
 
-  if (common_params.metric_type == MetricType::kCosineSimilarity &&
-      !common_params.is_vector_normed) {
+  if (HnswNormalizesRows(common_params)) {
     oss << "L2Norm,";
   }
 
@@ -112,9 +117,9 @@ inline std::string GetHnswRepr(const VectorIndexCommonParams& common_params,
       oss << "np";
       break;
     case ScalarQuantizerType::kFlat:
-    // faiss has no HNSW for RaBitQ storage: the builder builds it as Flat and puts the RaBitQ
-    // storage in at Flush.
+      break;
     case ScalarQuantizerType::kRaBitQ:
+      T_CHECK(false) << "faiss has no factory string for an HNSW over RaBitQ codes";
       break;
     default:
       T_CHECK(false) << "invalid HNSW quantizer value: " << index_params.quantizer;
@@ -140,8 +145,7 @@ CheckAndUnpackHnsw(const faiss::Index* index, const VectorIndexCommonParams* com
   // `common_params->metric_type == MetricType::kCosineSimilarity` and
   // `!common_params->is_vector_normed` are satisfied, the [index] must be of type
   // `faiss::IndexPreTransform`.
-  if (common_params != nullptr && common_params->metric_type == MetricType::kCosineSimilarity &&
-      !common_params->is_vector_normed) {
+  if (common_params != nullptr && HnswNormalizesRows(*common_params)) {
     transform = CHECKED_FAISS_DOWN_CAST(faiss::IndexPreTransform, sub_index);
     sub_index = transform->index;
   } else if (transform = dynamic_cast<const faiss::IndexPreTransform*>(sub_index)) {

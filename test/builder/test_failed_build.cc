@@ -19,6 +19,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -168,6 +170,62 @@ TEST_F(FailedBuildTest, NoMemoryEndsInAnException) {
       EXPECT_GT(thrown, tried * 3 / 4);
       Build(meta, rows, 0);
       EXPECT_GT(FoundShare(meta, rows), 0.6);
+    }
+  }
+}
+
+// Without memory once the graph is built: SQ and PQ leave a builder that refuses to go on, RaBitQ
+// keeps the float rows until the codes are whole, so the next Flush() writes what the first would.
+TEST_F(FailedBuildTest, OnlyRaBitQCanBeFlushedAgainAfterAFailedEncoding) {
+  omp_set_num_threads(1);  // every Flush() makes the same allocations
+  auto rows = NormalRows(1.0f);
+  const ArraySeqView view{.data = reinterpret_cast<uint8_t*>(rows.data()),
+                          .dim = kDim,
+                          .size = kRows,
+                          .elem_type = PrimitiveType::kFloatType};
+  auto file = [&] {
+    std::ifstream in(path_, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  for (auto quantizer :
+       {ScalarQuantizerType::kSQ8, ScalarQuantizerType::kPQ, ScalarQuantizerType::kRaBitQ}) {
+    const bool rabitq = quantizer == ScalarQuantizerType::kRaBitQ;
+    const auto meta = HnswMeta(quantizer, MetricType::kL2Distance);
+    const long total = Build(meta, rows, 0);
+    const std::string whole = file();
+    int failed = 0, refused = 0;
+    for (long k = total - 9; k <= total; k++) {
+      SCOPED_TRACE("quantizer " + std::to_string(static_cast<int>(quantizer)) + ", allocation " +
+                   std::to_string(k - total));
+      std::remove(path_.c_str());
+      std::vector<int64_t> ids(kRows);
+      std::iota(ids.begin(), ids.end(), 0);
+      auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+      builder->EnableCustomRowId().Open(path_).Add({view}, ids.data());
+      AllocFailureInjector::Arm(k);
+      bool threw = false;
+      try {
+        builder->Flush();
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      AllocFailureInjector::Disarm();
+      if (!threw) continue;
+      failed++;
+      try {
+        builder->Flush();
+      } catch (const Error&) {
+        refused++;
+        EXPECT_THROW(builder->Add({view}, ids.data()), Error);
+        continue;
+      }
+      EXPECT_TRUE(file() == whole);
+    }
+    EXPECT_GT(failed, 0);
+    if (rabitq) {
+      EXPECT_EQ(refused, 0);
+    } else {
+      EXPECT_GT(refused, 0);
     }
   }
 }

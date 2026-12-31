@@ -21,6 +21,12 @@
 
 #include "tenann/searcher/ann_searcher.h"
 
+// Declared only: users of tenann include this header, and they don't have faiss'.
+namespace faiss {
+struct IndexHNSW;
+struct IndexPreTransform;
+}  // namespace faiss
+
 namespace tenann {
 
 class FaissHnswAnnSearcher : public AnnSearcher {
@@ -51,15 +57,22 @@ class FaissHnswAnnSearcher : public AnnSearcher {
   void OnIndexLoaded() override;
 
  private:
-  // For an inner-product search over RaBitQ codes, points *x, the transformed query, to a copy at
-  // the length that suits the codes best, kept in *scaled, and returns by what it, and so the
-  // scores, are multiplied. Otherwise leaves *x alone and returns 1.
-  float ScaleRaBitQQuery(const float** x, std::vector<float>* scaled) const;
+  struct PreparedQuery;
+  struct PreparedParams;
+
+  void CheckSearchable(const PrimitiveSeqView& query_vector) const;
+  // The query as the HNSW index takes it: normalized for cosine, transformed, and for an
+  // inner-product search over RaBitQ codes at the length that suits the codes best.
+  PreparedQuery PrepareQuery(const PrimitiveSeqView& query_vector) const;
+  PreparedParams PrepareParams(const IdFilter* id_filter) const;
+  // Turns what the HNSW index returned for |query| into row ids and the scores of the metric.
+  void FinishResults(const PreparedQuery& query, int64_t* ids, float* scores, size_t n) const;
 
   FaissHnswSearchParams search_params_;
-  const void* faiss_id_map_;
-  const void* faiss_transform_;
-  const void* faiss_hnsw_;
+  // The row id of each row of the HNSW index; null when they are the same.
+  const std::vector<int64_t>* row_ids_ = nullptr;
+  const faiss::IndexPreTransform* transform_ = nullptr;
+  const faiss::IndexHNSW* hnsw_ = nullptr;
   MetricType physical_metric_ = MetricType::kL2Distance;
   // What the rows were encoded against when the storage is RaBitQ, else null.
   const float* rabitq_center_ = nullptr;

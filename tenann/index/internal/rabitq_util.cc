@@ -23,6 +23,8 @@
 #include <cmath>
 #include <limits>
 
+#include "faiss/IndexHNSW.h"
+#include "faiss/IndexRaBitQ.h"
 #include "faiss/VectorTransform.h"
 #include "faiss/impl/RaBitQuantizer.h"
 #include "faiss/utils/distances.h"
@@ -60,6 +62,21 @@ void CheckQuantizer(const faiss::RaBitQuantizer& quantizer, size_t dim, faiss::M
       << "invalid RaBitQ bits " << static_cast<int>(quantizer.nb_bits);
   T_CHECK_EQ(quantizer.code_size, quantizer.compute_code_size(dim, quantizer.nb_bits))
       << "the RaBitQ codes are not of the size they need";
+}
+
+const float* CheckedCenter(const faiss::IndexHNSW& hnsw) {
+  const auto* rabitq = dynamic_cast<const faiss::IndexRaBitQ*>(hnsw.storage);
+  if (rabitq == nullptr) return nullptr;
+  CheckQuantizer(rabitq->rabitq, hnsw.d, hnsw.metric_type);
+  T_CHECK_EQ(rabitq->d, hnsw.d);
+  T_CHECK_EQ(rabitq->ntotal, hnsw.ntotal);
+  T_CHECK_EQ(rabitq->code_size, rabitq->rabitq.code_size);
+  T_CHECK_EQ(rabitq->codes.size(), rabitq->ntotal * rabitq->code_size)
+      << "the RaBitQ codes are not those of the rows";
+  if (rabitq->ntotal == 0) return nullptr;
+  T_CHECK_EQ(rabitq->center.size(), static_cast<size_t>(rabitq->d))
+      << "the center of the RaBitQ codes is of another dimension";
+  return rabitq->center.data();
 }
 
 bool IsFiniteRow(const float* row, size_t dim) {

@@ -131,12 +131,15 @@ TEST(HnswRaBitQTest, AnEmptyIndexIsWrittenReadAndSearched) {
 
     auto searcher = AnnSearcherFactory::CreateSearcherFromMeta(meta);
     searcher->ReadIndex(path.str());
-    auto [_, transform, hnsw] =
+    auto [id_map, transform, hnsw] =
         faiss_util::UnpackHnsw(static_cast<faiss::Index*>(searcher->index_ref()->index_raw()));
+    ASSERT_NE(id_map, nullptr);
     ASSERT_NE(transform, nullptr);
     EXPECT_NE(dynamic_cast<const faiss::BlockHadamardRotation*>(transform->chain.back()), nullptr);
     EXPECT_NE(dynamic_cast<const faiss::IndexRaBitQ*>(hnsw->storage), nullptr);
     EXPECT_EQ(hnsw->ntotal, 0);
+    EXPECT_FALSE(id_map->is_trained || transform->is_trained || hnsw->is_trained ||
+                 hnsw->storage->is_trained);
 
     const auto d = MakeDataset(v.normed, 10);
     std::vector<int64_t> ids(kK, 7);
