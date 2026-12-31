@@ -23,7 +23,7 @@
 #include <memory>
 #include <vector>
 
-#include "tenann/builder/faiss_index_builder_with_buffer.h"
+#include "tenann/builder/faiss_index_builder.h"
 #include "tenann/index/parameters.h"
 
 namespace faiss {
@@ -63,7 +63,7 @@ struct HnswCodes;
 ///   joins the index's transform chain. A rotation keeps every distance, so the graph holds in the
 ///   rotated space.
 /// Rows added after the first Flush() go through the parent
-/// (FaissIndexBuilderWithBuffer), straight into the quantized storage. RaBitQ refuses them:
+/// (FaissIndexBuilder), straight into the quantized storage. RaBitQ refuses them:
 /// inserting a row compares stored vectors with each other, which RaBitQ codes can't do.
 ///
 /// With the writer options pipnn_fanout and pipnn_candidates the first Flush() builds the whole
@@ -74,7 +74,7 @@ struct HnswCodes;
 /// product rows of uneven lengths, a CPU without AVX2 and FMA (on arm64, without the byte dot
 /// products of Armv8.2), rows that can't be encoded, or no memory for the batch build.
 /// graph_build_info() tells which it was.
-class FaissHnswIndexBuilder final : public FaissIndexBuilderWithBuffer {
+class FaissHnswIndexBuilder final : public FaissIndexBuilder {
  public:
   explicit FaissHnswIndexBuilder(const IndexMeta& meta);
   virtual ~FaissHnswIndexBuilder();

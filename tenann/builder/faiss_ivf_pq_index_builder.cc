@@ -35,8 +35,7 @@
 #include "tenann/index/parameter_serde.h"
 
 namespace tenann {
-FaissIvfPqIndexBuilder::FaissIvfPqIndexBuilder(const IndexMeta& meta)
-    : FaissIndexBuilderWithBuffer(meta) {
+FaissIvfPqIndexBuilder::FaissIvfPqIndexBuilder(const IndexMeta& meta) : FaissIndexBuilder(meta) {
   FetchParameters(meta, &index_params_);
   FetchParameters(meta, &search_params_);
   T_CHECK(common_params_.metric_type == MetricType::kL2Distance ||

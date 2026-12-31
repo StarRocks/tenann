@@ -48,8 +48,7 @@ faiss::ScalarQuantizer::QuantizerType GetFaissQuantizerType(size_t nbits) {
 
 }  // namespace
 
-FaissIvfSqIndexBuilder::FaissIvfSqIndexBuilder(const IndexMeta& meta)
-    : FaissIndexBuilderWithBuffer(meta) {
+FaissIvfSqIndexBuilder::FaissIvfSqIndexBuilder(const IndexMeta& meta) : FaissIndexBuilder(meta) {
   FetchParameters(meta, &index_params_);
   FetchParameters(meta, &search_params_);
   T_CHECK(common_params_.metric_type == MetricType::kL2Distance ||

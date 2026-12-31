@@ -19,7 +19,7 @@
 
 #pragma once
 
-#include "tenann/builder/faiss_index_builder_with_buffer.h"
+#include "tenann/builder/faiss_index_builder.h"
 #include "tenann/index/parameters.h"
 
 namespace tenann {
@@ -38,7 +38,7 @@ namespace tenann {
 /// It does not call IndexIVF::train: the RaBitQ encoder needs no training, and that would assign
 /// every row and compute every residual only to discard them. Rows added after the first Flush()
 /// are encoded into their lists directly.
-class FaissIvfRaBitQIndexBuilder final : public FaissIndexBuilderWithBuffer {
+class FaissIvfRaBitQIndexBuilder final : public FaissIndexBuilder {
  public:
   explicit FaissIvfRaBitQIndexBuilder(const IndexMeta& meta);
   ~FaissIvfRaBitQIndexBuilder() override;
@@ -46,14 +46,16 @@ class FaissIvfRaBitQIndexBuilder final : public FaissIndexBuilderWithBuffer {
   T_FORBID_COPY_AND_ASSIGN(FaissIvfRaBitQIndexBuilder);
   T_FORBID_MOVE(FaissIvfRaBitQIndexBuilder);
 
-  IndexBuilder& Flush() override;
-
  protected:
   IndexRef InitIndex() override;
 
- private:
-  void TrainCoarseQuantizer(idx_t n, const float* x);
+  // Trains the coarse quantizer, all there is to train.
+  void TrainIndex(idx_t n, const float* x) override;
+  // In batches: the transform chain makes a rotated copy of what it is given, with the padded
+  // dimension.
+  void AddToIndex(idx_t n, const float* x, const idx_t* ids) override;
 
+ private:
   FaissIvfRaBitQIndexParams index_params_;
   FaissIvfRaBitQSearchParams search_params_;
 };

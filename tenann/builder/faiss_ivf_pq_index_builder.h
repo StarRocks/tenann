@@ -19,7 +19,7 @@
 
 #pragma once
 
-#include "tenann/builder/faiss_index_builder_with_buffer.h"
+#include "tenann/builder/faiss_index_builder.h"
 #include "tenann/index/parameters.h"
 
 namespace faiss {
@@ -28,7 +28,7 @@ class IndexIVFPQ;
 
 namespace tenann {
 
-class FaissIvfPqIndexBuilder final : public FaissIndexBuilderWithBuffer {
+class FaissIvfPqIndexBuilder final : public FaissIndexBuilder {
  public:
   explicit FaissIvfPqIndexBuilder(const IndexMeta& meta);
   virtual ~FaissIvfPqIndexBuilder();
