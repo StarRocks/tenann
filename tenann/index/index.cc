@@ -32,7 +32,7 @@
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/VectorTransform.h"
 #include "tenann/common/logging.h"
-#include "tenann/index/index_ivfpq_reader.h"
+#include "tenann/index/internal/block_cache_inverted_lists.h"
 #include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/sq8_fold.h"
 
