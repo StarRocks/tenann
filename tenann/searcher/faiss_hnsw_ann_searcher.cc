@@ -314,12 +314,6 @@ FaissHnswAnnSearcher::FaissHnswAnnSearcher(const IndexMeta& meta) : AnnSearcher(
 
 FaissHnswAnnSearcher::~FaissHnswAnnSearcher() = default;
 
-void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_id,
-                                     const IdFilter* id_filter) {
-  std::vector<float> distances(k);
-  AnnSearch(query_vector, k, result_id, reinterpret_cast<uint8_t*>(distances.data()), id_filter);
-}
-
 struct FaissHnswAnnSearcher::PreparedQuery {
   const float* x = nullptr;
   // What the query, and so every score, is multiplied by.
@@ -336,12 +330,6 @@ struct FaissHnswAnnSearcher::PreparedParams {
   // What hnsw.sel points to.
   std::shared_ptr<IdFilterAdapter> id_filter;
 };
-
-void FaissHnswAnnSearcher::CheckSearchable(const PrimitiveSeqView& query_vector) const {
-  T_CHECK_NOTNULL(index_ref_);
-  T_CHECK_EQ(index_ref_->index_type(), IndexType::kFaissHnsw);
-  T_CHECK_EQ(query_vector.elem_type, PrimitiveType::kFloatType);
-}
 
 FaissHnswAnnSearcher::PreparedQuery FaissHnswAnnSearcher::PrepareQuery(
     const PrimitiveSeqView& query_vector) const {
@@ -396,7 +384,7 @@ void FaissHnswAnnSearcher::FinishResults(const PreparedQuery& query, int64_t* id
 void FaissHnswAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
                                      uint8_t* result_distances, const IdFilter* id_filter) {
   try {
-    CheckSearchable(query_vector);
+    CheckSearchable(query_vector, IndexType::kFaissHnsw);
     const PreparedParams params = PrepareParams(id_filter);
     const PreparedQuery query = PrepareQuery(query_vector);
     auto* scores = reinterpret_cast<float*>(result_distances);
@@ -411,28 +399,8 @@ void FaissHnswAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float rang
                                        std::vector<float>* result_distances,
                                        const IdFilter* id_filter) {
   try {
-    CheckSearchable(query_vector);
-    float radius = range;
-    if (common_params_.metric_type == MetricType::kCosineSimilarity) {
-      // An L2-backed cosine index compares against L2 distances, so the user-facing cosine
-      // threshold has to be translated into the equivalent L2 bound. An inner-product-backed one
-      // compares against cosine similarities directly and needs no translation -- and must not get
-      // one, since the translation also inverts the direction of the bound.
-      radius = PrepareCosineRange(range, physical_metric_);
-      T_CHECK(result_order == ResultOrder::kDescending)
-          << "only descending order is allowed for range search results based on cosine similarity";
-    } else if (common_params_.metric_type == MetricType::kInnerProduct) {
-      // Inner product is computed natively, so the threshold needs no translation: it is used
-      // directly as a lower bound on the score. Being a similarity, results run descending.
-      T_CHECK(result_order == ResultOrder::kDescending)
-          << "only descending order is allowed for range search results based on inner product";
-    } else if (common_params_.metric_type == MetricType::kL2Distance) {
-      T_CHECK(result_order == ResultOrder::kAscending)
-          << "only ascending order is allowed for range search with l2 distance";
-    } else {
-      T_LOG(ERROR) << "using unsupported distance metric, hnsw range search only supports l2 "
-                      "distance, cosine similarity and inner product";
-    }
+    CheckSearchable(query_vector, IndexType::kFaissHnsw);
+    const float radius = PrepareRange(range, result_order, physical_metric_);
     VLOG(VERBOSE_DEBUG) << "range: " << range << ", radius: " << radius << ", limit: " << limit
                         << ", result_order: " << result_order;
 
@@ -461,12 +429,6 @@ void FaissHnswAnnSearcher::OnSearchParamItemChange(const std::string& key, const
   }
   CATCH_JSON_ERROR
 };
-
-void FaissHnswAnnSearcher::OnSearchParamsChange(const json& value) {
-  for (auto it = value.begin(); it != value.end(); ++it) {
-    OnSearchParamItemChange(it.key(), it.value());
-  }
-}
 
 void FaissHnswAnnSearcher::OnIndexLoaded() {
   // fetch and check faiss index here

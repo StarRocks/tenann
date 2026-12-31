@@ -37,9 +37,7 @@ class FaissHnswAnnSearcher : public AnnSearcher {
   T_FORBID_MOVE(FaissHnswAnnSearcher);
   T_FORBID_COPY_AND_ASSIGN(FaissHnswAnnSearcher);
 
-  /// ANN search interface, returns only the IDs of k nearest neighbors
-  void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_id,
-                 const IdFilter* id_filter = nullptr) override;
+  using AnnSearcher::AnnSearch;
 
   void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
                  uint8_t* result_distances, const IdFilter* id_filter = nullptr) override;
@@ -52,15 +50,12 @@ class FaissHnswAnnSearcher : public AnnSearcher {
  protected:
   void OnSearchParamItemChange(const std::string& key, const json& value) override;
 
-  void OnSearchParamsChange(const json& value) override;
-
   void OnIndexLoaded() override;
 
  private:
   struct PreparedQuery;
   struct PreparedParams;
 
-  void CheckSearchable(const PrimitiveSeqView& query_vector) const;
   // The query as the HNSW index takes it: normalized for cosine, transformed, and for an
   // inner-product search over RaBitQ codes at the length that suits the codes best.
   PreparedQuery PrepareQuery(const PrimitiveSeqView& query_vector) const;

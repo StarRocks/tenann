@@ -56,7 +56,7 @@ class AnnSearcher : public Searcher<AnnSearcher> {
 
   /// @brief Approximate nearest neighbor search. Return only the IDs without the distances.
   virtual void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_id,
-                         const IdFilter* id_filter = nullptr) = 0;
+                         const IdFilter* id_filter = nullptr);
 
   /**
    * @brief Range search. Return both the qualified IDs and distances.
@@ -82,6 +82,9 @@ class AnnSearcher : public Searcher<AnnSearcher> {
                            const IdFilter* id_filter = nullptr);
 
  protected:
+  /// @brief Check that an index of the given type is loaded and that the query is of floats.
+  void CheckSearchable(const PrimitiveSeqView& query_vector, IndexType index_type) const;
+
   /**
    * @brief Returns the query to search with, normalized into `scratch` when the index needs that
    * and nothing else will do it.
@@ -95,6 +98,12 @@ class AnnSearcher : public Searcher<AnnSearcher> {
    */
   const float* PrepareCosineQuery(const float* query, size_t dim,
                                   std::vector<float>* scratch) const;
+
+  /**
+   * @brief Check that the order fits the metric, best results first, and return the threshold to
+   * search with: `range` itself unless a cosine threshold has to be converted.
+   */
+  float PrepareRange(float range, ResultOrder result_order, MetricType physical_metric) const;
 
   /**
    * @brief Validate a logical cosine threshold and convert it for the physical metric.

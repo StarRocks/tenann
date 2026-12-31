@@ -22,6 +22,11 @@
 #include "tenann/index/parameters.h"
 #include "tenann/searcher/ann_searcher.h"
 
+namespace faiss {
+struct IndexIVFRaBitQ;
+struct IndexPreTransform;
+}  // namespace faiss
+
 namespace tenann {
 
 /// Searches an IVF-RaBitQ index. The query goes through the index's transform chain here, one
@@ -35,8 +40,7 @@ class FaissIvfRaBitQAnnSearcher final : public AnnSearcher {
   T_FORBID_MOVE(FaissIvfRaBitQAnnSearcher);
   T_FORBID_COPY_AND_ASSIGN(FaissIvfRaBitQAnnSearcher);
 
-  void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
-                 const IdFilter* id_filter = nullptr) override;
+  using AnnSearcher::AnnSearch;
 
   void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
                  uint8_t* result_distances, const IdFilter* id_filter = nullptr) override;
@@ -48,7 +52,7 @@ class FaissIvfRaBitQAnnSearcher final : public AnnSearcher {
 
  protected:
   void OnSearchParamItemChange(const std::string& key, const json& value) override;
-  void OnSearchParamsChange(const json& value) override;
+
   void OnIndexLoaded() override;
 
  private:
@@ -67,8 +71,8 @@ class FaissIvfRaBitQAnnSearcher final : public AnnSearcher {
   FaissIvfRaBitQSearchParams search_params_;
   MetricType physical_metric_ = MetricType::kL2Distance;
   // Owned by the loaded index.
-  const void* faiss_transform_ = nullptr;
-  const void* faiss_ivf_ = nullptr;
+  const faiss::IndexPreTransform* transform_ = nullptr;
+  const faiss::IndexIVFRaBitQ* ivf_ = nullptr;
 };
 
 }  // namespace tenann

@@ -70,6 +70,7 @@ set(TENANN_SRC
     searcher/faiss_ivf_pq_ann_searcher.cc
     searcher/faiss_ivf_sq_ann_searcher.cc
     searcher/faiss_ivf_rabitq_ann_searcher.cc
+    searcher/internal/ivf_search_util.cc
     store/index_meta.cc
     store/lru_cache.cc
     util/runtime_profile.cc

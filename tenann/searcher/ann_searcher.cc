@@ -33,6 +33,12 @@ AnnSearcher::AnnSearcher(const IndexMeta& meta) : Searcher<AnnSearcher>(meta) {
 
 AnnSearcher::~AnnSearcher() = default;
 
+void AnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_id,
+                            const IdFilter* id_filter) {
+  std::vector<float> distances(k);
+  AnnSearch(query_vector, k, result_id, reinterpret_cast<uint8_t*>(distances.data()), id_filter);
+}
+
 void AnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float range, int64_t limit,
                               ResultOrder result_order, std::vector<int64_t>* result_ids,
                               std::vector<float>* result_distances, const IdFilter* filter) {
@@ -44,6 +50,13 @@ void AnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float range, int64_
                               const IdFilter* id_filter) {
   std::vector<float> distances;
   RangeSearch(query_vector, range, limit, result_order, result_ids, &distances, id_filter);
+}
+
+void AnnSearcher::CheckSearchable(const PrimitiveSeqView& query_vector,
+                                  IndexType index_type) const {
+  T_CHECK_NOTNULL(index_ref_);
+  T_CHECK_EQ(index_ref_->index_type(), index_type);
+  T_CHECK_EQ(query_vector.elem_type, PrimitiveType::kFloatType);
 }
 
 const float* AnnSearcher::PrepareCosineQuery(const float* query, size_t dim,
@@ -59,6 +72,29 @@ const float* AnnSearcher::PrepareCosineQuery(const float* query, size_t dim,
   // Same routine faiss' NormalizationTransform uses, including its zero-norm guard.
   faiss::fvec_renorm_L2(dim, /*nx=*/1, scratch->data());
   return scratch->data();
+}
+
+float AnnSearcher::PrepareRange(float range, ResultOrder result_order,
+                                MetricType physical_metric) const {
+  switch (common_params_.metric_type) {
+    case MetricType::kCosineSimilarity:
+      range = PrepareCosineRange(range, physical_metric);
+      T_CHECK(result_order == ResultOrder::kDescending)
+          << "only descending order is allowed for range search results based on cosine similarity";
+      return range;
+    case MetricType::kInnerProduct:
+      T_CHECK(result_order == ResultOrder::kDescending)
+          << "only descending order is allowed for range search results based on inner product";
+      return range;
+    case MetricType::kL2Distance:
+      T_CHECK(result_order == ResultOrder::kAscending)
+          << "only ascending order is allowed for range search with l2 distance";
+      return range;
+    default:
+      T_LOG(ERROR) << "using unsupported distance metric, range search only supports l2 distance, "
+                      "cosine similarity and inner product";
+  }
+  return range;
 }
 
 float AnnSearcher::PrepareCosineRange(float range, MetricType physical_metric) const {
