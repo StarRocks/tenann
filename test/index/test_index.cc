@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "faiss/IndexHNSW.h"
@@ -65,6 +66,29 @@ TEST(IndexExplicitBytes, UnsupportedTypeReturnsOne) {
   // real faiss::Index or triggering a static_cast on garbage memory.
   Index idx(nullptr, IndexType::kFaissIvfPqOneInvertedList, [](void*) {});
   EXPECT_EQ(1u, idx.EstimateMemoryUsage());
+}
+
+TEST(IndexMove, TakesTheRawIndexAndFreesEachOnce) {
+  int first = 0;
+  int second = 0;
+  const auto count = [](void* raw) { ++*static_cast<int*>(raw); };
+  {
+    Index source(&first, IndexType::kFaissIvfPq, count, /*explicit_bytes=*/128);
+    Index moved(std::move(source));
+    EXPECT_EQ(source.index_raw(), nullptr);
+    EXPECT_EQ(moved.index_raw(), &first);
+    EXPECT_EQ(moved.index_type(), IndexType::kFaissIvfPq);
+    EXPECT_EQ(moved.EstimateMemoryUsage(), 128u);
+
+    Index target(&second, IndexType::kFaissHnsw, count);
+    target = std::move(moved);
+    EXPECT_EQ(target.index_raw(), &first);
+    EXPECT_EQ(target.index_type(), IndexType::kFaissIvfPq);
+    EXPECT_EQ(target.EstimateMemoryUsage(), 128u);
+    EXPECT_EQ(first, 0);
+  }
+  EXPECT_EQ(first, 1);
+  EXPECT_EQ(second, 1);
 }
 
 // A quantized HNSW stores compressed codes, not fp32 vectors, so its charge must

@@ -19,6 +19,8 @@
 
 #include "tenann/index/index.h"
 
+#include <utility>
+
 #include "faiss/Index.h"
 #include "faiss/IndexFlatCodes.h"
 #include "faiss/IndexHNSW.h"
@@ -42,7 +44,11 @@ Index::~Index() noexcept {
   }
 }
 
-Index::Index(Index&& rhs) noexcept { std::swap(*this, rhs); }
+Index::Index(Index&& rhs) noexcept
+    : index_raw_(std::exchange(rhs.index_raw_, nullptr)),
+      index_type_(rhs.index_type_),
+      deleter_(std::move(rhs.deleter_)),
+      explicit_bytes_(rhs.explicit_bytes_) {}
 
 Index::Index(void* index, IndexType index_type, const std::function<void(void*)>& deleter,
              size_t explicit_bytes) noexcept
@@ -52,7 +58,10 @@ Index::Index(void* index, IndexType index_type, const std::function<void(void*)>
       explicit_bytes_(explicit_bytes) {}
 
 Index& Index::operator=(Index&& rhs) noexcept {
-  std::swap(*this, rhs);
+  std::swap(index_raw_, rhs.index_raw_);
+  std::swap(index_type_, rhs.index_type_);
+  std::swap(deleter_, rhs.deleter_);
+  std::swap(explicit_bytes_, rhs.explicit_bytes_);
   return *this;
 }
 
