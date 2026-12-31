@@ -70,7 +70,7 @@ float CentroidScale(size_t dim, const std::vector<float>& centroids, size_t n, c
 }  // namespace
 
 FaissIvfRaBitQIndexBuilder::FaissIvfRaBitQIndexBuilder(const IndexMeta& meta)
-    : FaissIndexBuilderWithBuffer(meta) {
+    : FaissIndexBuilder(meta) {
   FetchParameters(meta, &index_params_);
   FetchParameters(meta, &search_params_);
 }
@@ -112,52 +112,16 @@ IndexRef FaissIvfRaBitQIndexBuilder::InitIndex() {
   CATCH_JSON_ERROR
 }
 
-IndexBuilder& FaissIvfRaBitQIndexBuilder::Flush() {
-  try {
-    T_SCOPED_TIMER(flush_total_timer_);
-    T_LOG_IF(ERROR, !is_opened_) << "index builder has not been opened";
-    T_LOG_IF(ERROR, index_ref_ == nullptr) << "index has not been built";
-
-    const idx_t dim = common_params_.dim;
-    const idx_t* ids = !id_buffer_.empty() ? id_buffer_.data() : row_id_;
-    const float* x = nullptr;
-    idx_t n = 0;
-    if (!data_buffer_.empty()) {
-      x = data_buffer_.data();
-      n = data_buffer_.size() / dim;
-    } else if (input_row_iterator_) {
-      x = input_row_iterator_->data();
-      n = input_row_iterator_->size();
-    }
-
-    auto* index = GetFaissIndex();
-    if (!index->is_trained && n > 0) TrainCoarseQuantizer(n, x);
-    // In batches: the transform chain makes a rotated copy of what it is given, with the padded
-    // dimension.
-    for (idx_t first = 0; first < n; first += rabitq::kEncodeBatchRows) {
-      const idx_t rows = std::min<idx_t>(rabitq::kEncodeBatchRows, n - first);
-      if (ids != nullptr) {
-        index->add_with_ids(rows, x + first * dim, ids + first);
-      } else {
-        index->add(rows, x + first * dim);
-      }
-    }
-
-    data_buffer_.clear();
-    data_buffer_.shrink_to_fit();
-    id_buffer_.clear();
-    id_buffer_.shrink_to_fit();
-    input_row_iterator_.reset();
-    row_id_ = nullptr;
-
-    index_writer_->WriteIndex(index_ref_, index_save_path_, memory_only_);
+void FaissIvfRaBitQIndexBuilder::AddToIndex(idx_t n, const float* x, const idx_t* ids) {
+  for (idx_t first = 0; first < n; first += rabitq::kEncodeBatchRows) {
+    const idx_t rows = std::min<idx_t>(rabitq::kEncodeBatchRows, n - first);
+    FaissIndexBuilder::AddToIndex(rows, x + first * common_params_.dim,
+                                  ids != nullptr ? ids + first : nullptr);
   }
-  CATCH_FAISS_ERROR;
-
-  return *this;
 }
 
-void FaissIvfRaBitQIndexBuilder::TrainCoarseQuantizer(idx_t n, const float* x) {
+void FaissIvfRaBitQIndexBuilder::TrainIndex(idx_t n, const float* x) {
+  if (n == 0) return;
   auto* index_pt = static_cast<faiss::IndexPreTransform*>(GetFaissIndex());
   auto* ivf = dynamic_cast<faiss::IndexIVFRaBitQ*>(index_pt->index);
   T_CHECK_NOTNULL(ivf);

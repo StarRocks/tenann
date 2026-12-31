@@ -23,7 +23,6 @@ set(TENANN_SRC
     builder/graph_build_info.cc
     builder/index_builder.cc
     builder/faiss_index_builder.cc
-    builder/faiss_index_builder_with_buffer.cc
     builder/faiss_hnsw_index_builder.cc
     builder/faiss_ivf_pq_index_builder.cc
     builder/faiss_ivf_sq_index_builder.cc

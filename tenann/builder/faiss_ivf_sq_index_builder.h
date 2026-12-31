@@ -19,12 +19,12 @@
 
 #pragma once
 
-#include "tenann/builder/faiss_index_builder_with_buffer.h"
+#include "tenann/builder/faiss_index_builder.h"
 #include "tenann/index/parameters.h"
 
 namespace tenann {
 
-class FaissIvfSqIndexBuilder final : public FaissIndexBuilderWithBuffer {
+class FaissIvfSqIndexBuilder final : public FaissIndexBuilder {
  public:
   explicit FaissIvfSqIndexBuilder(const IndexMeta& meta);
   ~FaissIvfSqIndexBuilder() override;

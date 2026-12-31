@@ -74,7 +74,7 @@ class LentStorage {
 }  // namespace
 
 FaissHnswIndexBuilder::FaissHnswIndexBuilder(const IndexMeta& meta)
-    : FaissIndexBuilderWithBuffer(meta),
+    : FaissIndexBuilder(meta),
       index_params_(Fetch<FaissHnswIndexParams>(meta)),
       search_params_(Fetch<FaissHnswSearchParams>(meta)),
       quantizer_(
@@ -164,7 +164,7 @@ IndexBuilder& FaissHnswIndexBuilder::Flush() {
   if (build_storage_ == nullptr) {
     // Rows went through the parent's buffer, or into a quantized storage after the first Flush().
     info.method = GraphBuildInfo::Method::kInsertion;
-    return FaissIndexBuilderWithBuffer::Flush();
+    return FaissIndexBuilder::Flush();
   }
   // Checked before the graph build changes the index, not after it as FaissIndexBuilder::Flush
   // does.
@@ -391,7 +391,7 @@ void FaissHnswIndexBuilder::InstallCodes(MutableHnswIndex* index, HnswCodes code
 void FaissHnswIndexBuilder::AddRaw(const TypedSliceIterator<float>& input_row_iterator) {
   CheckCanAddRows();
   if (build_storage_ == nullptr) {
-    return FaissIndexBuilderWithBuffer::AddRaw(input_row_iterator);
+    return FaissIndexBuilder::AddRaw(input_row_iterator);
   }
   CheckGraphIntact();
   input_row_iterator.ForEach(
@@ -402,7 +402,7 @@ void FaissHnswIndexBuilder::AddWithRowIds(const TypedSliceIterator<float>& input
                                           const idx_t* row_ids) {
   CheckCanAddRows();
   if (build_storage_ == nullptr) {
-    return FaissIndexBuilderWithBuffer::AddWithRowIds(input_row_iterator, row_ids);
+    return FaissIndexBuilder::AddWithRowIds(input_row_iterator, row_ids);
   }
   CheckGraphIntact();
   input_row_iterator.ForEach(
@@ -414,8 +414,7 @@ void FaissHnswIndexBuilder::AddWithRowIdsAndNullFlags(
     const uint8_t* null_flags) {
   CheckCanAddRows();
   if (build_storage_ == nullptr) {
-    return FaissIndexBuilderWithBuffer::AddWithRowIdsAndNullFlags(input_row_iterator, row_ids,
-                                                                  null_flags);
+    return FaissIndexBuilder::AddWithRowIdsAndNullFlags(input_row_iterator, row_ids, null_flags);
   }
   CheckGraphIntact();
   input_row_iterator.ForEach([&](idx_t i, const float* slice_data, idx_t) {

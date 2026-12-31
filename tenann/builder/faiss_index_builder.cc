@@ -17,24 +17,13 @@
  * under the License.
  */
 
-#include "tenann/index/internal/sq8_fold.h"
-#include "faiss_index_builder.h"
+#include "tenann/builder/faiss_index_builder.h"
 
-#include <sstream>
-
-#include "faiss/IndexHNSW.h"
-#include "faiss/IndexIDMap.h"
-#include "faiss/index_factory.h"
-#include "faiss_hnsw_index_builder.h"
-#include "fmt/format.h"
-#include "tenann/builder/faiss_hnsw_index_builder.h"
+#include "faiss/Index.h"
 #include "tenann/common/logging.h"
-#include "tenann/common/typed_seq_view.h"
-#include "tenann/index/index.h"
-#include "tenann/index/internal/faiss_index_util.h"
 #include "tenann/index/internal/metric_util.h"
+#include "tenann/index/internal/sq8_fold.h"
 #include "tenann/index/parameter_serde.h"
-#include "tenann/util/runtime_profile.h"
 #include "tenann/util/runtime_profile_macros.h"
 
 namespace tenann {
@@ -53,7 +42,12 @@ FaissIndexBuilder::FaissIndexBuilder(const IndexMeta& meta) : IndexBuilder(meta)
                                         ParseCosineBackend(index_writer_options_.cosine_backend));
 }
 
-FaissIndexBuilder::~FaissIndexBuilder() {};
+FaissIndexBuilder::~FaissIndexBuilder() = default;
+
+IndexBuilder& FaissIndexBuilder::SetFlushThresholdRows(size_t rows) {
+  flush_threshold_rows_ = rows;
+  return *this;
+}
 
 IndexBuilder& FaissIndexBuilder::Open() {
   try {
@@ -113,7 +107,7 @@ IndexBuilder& FaissIndexBuilder::Add(const std::vector<SeqView>& input_columns,
     inputs_live_longer_than_this_ = inputs_live_longer_than_this;
 
     // add data to index
-    AddImpl(input_columns, row_ids, null_flags);
+    AddColumn(input_columns[0], row_ids, null_flags);
   }
   CATCH_FAISS_ERROR;
 
@@ -125,11 +119,13 @@ IndexBuilder& FaissIndexBuilder::Flush() {
     T_SCOPED_TIMER(flush_total_timer_);
 
     T_LOG_IF(ERROR, !is_opened_) << "index builder has not been opened";
-    T_LOG_IF(ERROR, is_closed_) << "index builder has already been closed";
     T_LOG_IF(ERROR, index_ref_ == nullptr) << "index has not been built";
 
+    AddWaitingRows();
+    data_buffer_.shrink_to_fit();
+    id_buffer_.shrink_to_fit();
     // Before the write: the writer may publish the index to the cache, where it is searched.
-    FoldSq8Storage(static_cast<faiss::Index*>(index_ref_->index_raw()));
+    FoldSq8Storage(GetFaissIndex());
     index_writer_->WriteIndex(index_ref_, index_save_path_, memory_only_);
   }
   CATCH_FAISS_ERROR;
@@ -154,78 +150,115 @@ void FaissIndexBuilder::PrepareProfile() {
   close_total_timer_ = T_ADD_TIMER(profile_, "CloseTotalTime");
 }
 
-void FaissIndexBuilder::AddImpl(const std::vector<SeqView>& input_columns, const idx_t* row_ids,
-                                const uint8_t* null_flags) {
-  auto input_seq_type = input_columns[0].seq_view_type;
-
-  std::unique_ptr<TypedSliceIterator<float>> input_row_iterator = nullptr;
-  if (input_seq_type == SeqViewType::kArraySeqView) {
-    input_row_iterator =
-        std::make_unique<TypedSliceIterator<float>>(input_columns[0].seq_view.array_seq_view);
-  } else if (input_seq_type == SeqViewType::kVlArraySeqView) {
-    CheckDimension(input_columns[0].seq_view.vl_array_seq_view, common_params_.dim);
-    input_row_iterator =
-        std::make_unique<TypedSliceIterator<float>>(input_columns[0].seq_view.vl_array_seq_view);
-  }
-  T_DCHECK_NOTNULL(input_row_iterator);
-
-  if (row_ids == nullptr && null_flags == nullptr) {
-    AddRaw(*input_row_iterator);
-    return;
+void FaissIndexBuilder::AddColumn(const SeqView& column, const idx_t* row_ids,
+                                  const uint8_t* null_flags) {
+  std::unique_ptr<TypedSliceIterator<float>> rows;
+  if (column.seq_view_type == SeqViewType::kArraySeqView) {
+    rows = std::make_unique<TypedSliceIterator<float>>(column.seq_view.array_seq_view);
+  } else {
+    rows = std::make_unique<TypedSliceIterator<float>>(column.seq_view.vl_array_seq_view);
+    CheckDimension(*rows, common_params_.dim);
   }
 
-  if (row_ids != nullptr && null_flags == nullptr) {
-    AddWithRowIds(*input_row_iterator, row_ids);
-  }
-
-  if (row_ids != nullptr && null_flags != nullptr) {
-    AddWithRowIdsAndNullFlags(*input_row_iterator, row_ids, null_flags);
-  }
-
-  if (row_ids == nullptr && null_flags != nullptr) {
-    T_LOG(ERROR) << "adding nullable data without rowids is not supported";
-    return;
+  // Add() refused null flags without row ids.
+  if (row_ids == nullptr) {
+    AddRaw(*rows);
+  } else if (null_flags == nullptr) {
+    AddWithRowIds(*rows, row_ids);
+  } else {
+    AddWithRowIdsAndNullFlags(*rows, row_ids, null_flags);
   }
 }
 
 void FaissIndexBuilder::AddRaw(const TypedSliceIterator<float>& input_row_iterator) {
-  auto faiss_index = GetFaissIndex();
-  faiss_index->add(input_row_iterator.size(), input_row_iterator.data());
+  if (GetFaissIndex()->is_trained) {
+    AddToIndex(input_row_iterator.size(), input_row_iterator.data(), nullptr);
+  } else {
+    KeepForFlush(input_row_iterator, nullptr);
+  }
 }
 
 void FaissIndexBuilder::AddWithRowIds(const TypedSliceIterator<float>& input_row_iterator,
                                       const idx_t* row_ids) {
-  auto faiss_index = GetFaissIndex();
-  FaissIndexAddBatch(faiss_index, input_row_iterator.size(), input_row_iterator.data(), row_ids);
+  if (GetFaissIndex()->is_trained) {
+    AddToIndex(input_row_iterator.size(), input_row_iterator.data(), row_ids);
+  } else {
+    KeepForFlush(input_row_iterator, row_ids);
+  }
 }
 
 void FaissIndexBuilder::AddWithRowIdsAndNullFlags(
     const TypedSliceIterator<float>& input_row_iterator, const idx_t* row_ids,
     const uint8_t* null_flags) {
-  auto faiss_index = GetFaissIndex();
+  CopyReferencedRows();
   input_row_iterator.ForEach([=](idx_t i, const float* slice_data, idx_t slice_length) {
     if (null_flags[i] == 0) {
-      FaissIndexAddSingle(faiss_index, slice_data, row_ids + i);
+      data_buffer_.insert(data_buffer_.end(), slice_data, slice_data + slice_length);
+      id_buffer_.push_back(row_ids[i]);
     }
   });
-}
-
-void FaissIndexBuilder::FaissIndexAddBatch(faiss::Index* index, idx_t num_rows, const float* data,
-                                           const idx_t* rowids) {
-  if (rowids != nullptr) {
-    index->add_with_ids(num_rows, data, rowids);
-  } else {
-    index->add(num_rows, data);
+  if (GetFaissIndex()->is_trained && flush_threshold_rows_ > 0 &&
+      id_buffer_.size() >= flush_threshold_rows_) {
+    AddWaitingRows();
   }
 }
 
-void FaissIndexBuilder::FaissIndexAddSingle(faiss::Index* index, const float* data,
-                                            const idx_t* rowid) {
-  if (rowid != nullptr) {
-    index->add_with_ids(1, data, rowid);
+void FaissIndexBuilder::TrainIndex(idx_t n, const float* x) { GetFaissIndex()->train(n, x); }
+
+void FaissIndexBuilder::AddToIndex(idx_t n, const float* x, const idx_t* ids) {
+  if (ids != nullptr) {
+    GetFaissIndex()->add_with_ids(n, x, ids);
   } else {
-    index->add(1, data);
+    GetFaissIndex()->add(n, x);
   }
+}
+
+void FaissIndexBuilder::KeepForFlush(const TypedSliceIterator<float>& rows, const idx_t* row_ids) {
+  const bool is_only_batch = referenced_rows_ == nullptr && data_buffer_.empty();
+  if (inputs_live_longer_than_this_ && is_only_batch) {
+    referenced_rows_ = std::make_unique<TypedSliceIterator<float>>(rows);
+    referenced_ids_ = row_ids;
+  } else {
+    CopyReferencedRows();
+    CopyToBuffer(rows, row_ids);
+  }
+}
+
+void FaissIndexBuilder::CopyToBuffer(const TypedSliceIterator<float>& rows, const idx_t* row_ids) {
+  data_buffer_.insert(data_buffer_.end(), rows.data(),
+                      rows.data() + rows.size() * common_params_.dim);
+  if (row_ids != nullptr) {
+    id_buffer_.insert(id_buffer_.end(), row_ids, row_ids + rows.size());
+  }
+}
+
+void FaissIndexBuilder::CopyReferencedRows() {
+  if (referenced_rows_ == nullptr) return;
+  CopyToBuffer(*referenced_rows_, referenced_ids_);
+  referenced_rows_.reset();
+  referenced_ids_ = nullptr;
+}
+
+void FaissIndexBuilder::AddWaitingRows() {
+  if (referenced_rows_ == nullptr && data_buffer_.empty()) return;
+
+  idx_t n = data_buffer_.size() / common_params_.dim;
+  const float* x = data_buffer_.data();
+  const idx_t* ids = id_buffer_.empty() ? nullptr : id_buffer_.data();
+  if (referenced_rows_ != nullptr) {
+    n = referenced_rows_->size();
+    x = referenced_rows_->data();
+    ids = referenced_ids_;
+  }
+  if (!GetFaissIndex()->is_trained) TrainIndex(n, x);
+  // All at once: faiss only builds an HNSW graph with several threads for large batches.
+  AddToIndex(n, x, ids);
+
+  // Forgotten, so another Flush() does not add them again.
+  data_buffer_.clear();
+  id_buffer_.clear();
+  referenced_rows_.reset();
+  referenced_ids_ = nullptr;
 }
 
 void FaissIndexBuilder::CheckDimension(const TypedSliceIterator<float>& input_column, idx_t dim) {
