@@ -81,6 +81,12 @@ size_t TransformChainBytes(const faiss::IndexPreTransform* transform) {
   return bytes;
 }
 
+// The coarse centroids: nlist rows of the quantizer's dimension.
+size_t CoarseCentroidBytes(const faiss::IndexIVF& ivf) {
+  const auto* centroids = dynamic_cast<const faiss::IndexFlatCodes*>(ivf.quantizer);
+  return centroids == nullptr ? 0 : sizeof(*centroids) + centroids->codes.size();
+}
+
 }  // namespace
 
 // @TODO(petri): implement it with a seperate class
@@ -202,8 +208,11 @@ size_t Index::EstimateMemoryUsage() {
                    1.5;
     }
 
-    // TODO: Level1Quantizer.Index(quantizer)
-    // TODO: Level1Quantizer.Index(clustering_index)
+    mem_usage += CoarseCentroidBytes(*index_ivf_pq);
+    mem_usage += index_ivf_pq->pq.centroids.capacity() * sizeof(float);
+    // Computed on load, by L2 only: nlist * M * 2^nbits floats whatever the number of rows, so in a
+    // small segment it is most of the index. `tab` is what is allocated, a power of two.
+    mem_usage += index_ivf_pq->precomputed_table.tab.nbytes();
     return mem_usage;
   }
 
@@ -226,6 +235,7 @@ size_t Index::EstimateMemoryUsage() {
     }
 
     mem_usage += sizeof(*index_ivf_sq);
+    mem_usage += CoarseCentroidBytes(*index_ivf_sq);
     if (index_ivf_sq->invlists != nullptr) {
       mem_usage += sizeof(*index_ivf_sq->invlists);
       mem_usage += index_ivf_sq->invlists->compute_ntotal() *
@@ -254,10 +264,7 @@ size_t Index::EstimateMemoryUsage() {
 
     mem_usage += TransformChainBytes(transform);
     mem_usage += sizeof(*ivf);
-    // The coarse centroids, nlist of the rotated dimension.
-    if (const auto* centroids = dynamic_cast<const faiss::IndexFlatCodes*>(ivf->quantizer)) {
-      mem_usage += sizeof(*centroids) + centroids->codes.size();
-    }
+    mem_usage += CoarseCentroidBytes(*ivf);
     if (ivf->invlists != nullptr) {
       if (const auto* block_cache_invlists =
               dynamic_cast<const faiss::BlockCacheInvertedLists*>(ivf->invlists)) {
