@@ -152,37 +152,31 @@ void FaissIndexBuilderWithBuffer::TrainIndex(idx_t n, const float* x) {
   GetFaissIndex()->train(n, x);
 }
 
+void FaissIndexBuilderWithBuffer::AppendToBuffer(const TypedSliceIterator<float>& rows,
+                                                 const idx_t* row_ids) {
+  data_buffer_.insert(data_buffer_.end(), rows.data(),
+                      rows.data() + rows.size() * common_params_.dim);
+  if (row_ids != nullptr) {
+    id_buffer_.insert(id_buffer_.end(), row_ids, row_ids + rows.size());
+  }
+}
+
+void FaissIndexBuilderWithBuffer::BufferReferencedRows() {
+  if (input_row_iterator_ == nullptr) return;
+  AppendToBuffer(*input_row_iterator_, row_id_);
+  input_row_iterator_.reset();
+  row_id_ = nullptr;
+}
+
 void FaissIndexBuilderWithBuffer::Merge(const TypedSliceIterator<float>& input_row_iterator,
                                         const idx_t* row_ids) {
-  if (inputs_live_longer_than_this_ == false) {
-    data_buffer_.insert(data_buffer_.end(), input_row_iterator.data(),
-                        input_row_iterator.data() + input_row_iterator.size() * common_params_.dim);
-    if (row_ids != nullptr) {
-      id_buffer_.insert(id_buffer_.end(), row_ids, row_ids + input_row_iterator.size());
-    }
+  const bool is_only_batch = input_row_iterator_ == nullptr && data_buffer_.empty();
+  if (inputs_live_longer_than_this_ && is_only_batch) {
+    input_row_iterator_ = std::make_unique<TypedSliceIterator<float>>(input_row_iterator);
+    row_id_ = row_ids;
   } else {
-    if (input_row_iterator_ == nullptr) {
-      input_row_iterator_ = std::make_unique<TypedSliceIterator<float>>(input_row_iterator);
-      if (row_ids != nullptr) {
-        row_id_ = row_ids;
-      }
-    } else {
-      if (data_buffer_.size() == 0) {
-        data_buffer_.assign(input_row_iterator_->data(), input_row_iterator_->data() + input_row_iterator_->size() * common_params_.dim);
-        data_buffer_.insert(data_buffer_.end(), input_row_iterator.data(),
-                            input_row_iterator.data() + input_row_iterator.size() * common_params_.dim);
-        if (row_ids != nullptr) {
-          id_buffer_.assign(row_id_, row_id_ + input_row_iterator_->size());
-          id_buffer_.insert(id_buffer_.end(), row_ids, row_ids + input_row_iterator.size());
-        }
-      } else {
-        data_buffer_.insert(data_buffer_.end(), input_row_iterator.data(),
-                            input_row_iterator.data() +input_row_iterator.size() * common_params_.dim);
-        if (row_ids != nullptr) {
-          id_buffer_.insert(id_buffer_.end(), row_ids, row_ids + input_row_iterator.size());
-        }
-      }
-    }
+    BufferReferencedRows();
+    AppendToBuffer(input_row_iterator, row_ids);
   }
   MaybeFlushBuffer();
 }
@@ -213,6 +207,7 @@ void FaissIndexBuilderWithBuffer::AddWithRowIdsAndNullFlags(
   // drains on is_trained, so pre-trained indexes (HNSWFlat) flush once the
   // batch cap is reached to keep peak memory bounded, while trained-on-flush
   // indexes (SQ/PQ) keep accumulating until Flush() runs the train+add phases.
+  BufferReferencedRows();
   input_row_iterator.ForEach([=](idx_t i, const float* slice_data, idx_t slice_length) {
     if (null_flags[i] == 0) {
       data_buffer_.insert(data_buffer_.end(), slice_data, slice_data + slice_length);

@@ -21,9 +21,13 @@
 
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <random>
+#include <string>
 
+#include "faiss/Index.h"
 #include "test/faiss_test_base.h"
 
 namespace tenann {
@@ -86,6 +90,75 @@ TEST_F(FaissIndexBuilderTest, Add) {
   // VlArraySeqView
   EXPECT_THROW(auto new_base_vl_view = base_vl_view(); new_base_vl_view.elem_type = PrimitiveType::kDoubleType;
                std::make_unique<TmpFassIndexBuilder>(meta())->Open().Add({new_base_vl_view}), Error);
+}
+
+namespace {
+
+constexpr uint32_t kBatchDim = 16;
+constexpr uint32_t kBatchRows = 600;
+
+enum class Batch { kCopied, kReferenced, kWithNullFlags };
+
+// The file of an index built from two batches of rows.
+std::string BuildFromTwoBatches(IndexType type, Batch first, Batch second) {
+  IndexMeta meta;
+  meta.SetMetaVersion(0);
+  meta.SetIndexFamily(IndexFamily::kVectorIndex);
+  meta.SetIndexType(type);
+  meta.common_params()["dim"] = kBatchDim;
+  meta.common_params()["is_vector_normed"] = false;
+  meta.common_params()["metric_type"] = MetricType::kL2Distance;
+  meta.index_params()["nlist"] = 4;
+  if (type == IndexType::kFaissIvfPq) meta.index_params()["M"] = 4;
+
+  std::mt19937 rng(3);
+  std::normal_distribution<float> normal;
+  std::vector<float> rows(2 * kBatchRows * kBatchDim);
+  for (auto& value : rows) value = normal(rng);
+  std::vector<int64_t> ids(2 * kBatchRows);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = 10000 + i;
+  const std::vector<uint8_t> no_nulls(kBatchRows, 0);
+
+  const std::string path = "/tmp/tenann_two_batches.index";
+  auto builder = IndexFactory::CreateBuilderFromMeta(meta);
+  builder->EnableCustomRowId().Open(path);
+  const Batch batches[] = {first, second};
+  for (size_t i = 0; i < 2; ++i) {
+    ArraySeqView view{
+        .data = reinterpret_cast<uint8_t*>(rows.data() + i * kBatchRows * kBatchDim),
+        .dim = kBatchDim,
+        .size = kBatchRows,
+        .elem_type = PrimitiveType::kFloatType};
+    builder->Add({view}, ids.data() + i * kBatchRows,
+                 batches[i] == Batch::kWithNullFlags ? no_nulls.data() : nullptr,
+                 /*inputs_live_longer_than_this=*/batches[i] == Batch::kReferenced);
+  }
+  builder->Flush();
+  EXPECT_EQ(static_cast<faiss::Index*>(builder->index_ref()->index_raw())->ntotal, 2 * kBatchRows);
+  builder->Close();
+
+  std::ifstream file(path, std::ios::binary);
+  std::string content{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  std::remove(path.c_str());
+  return content;
+}
+
+}  // namespace
+
+// How a batch is handed over must not change the index, nor lose the batch before it.
+TEST(FaissIndexBuilderBatchesTest, KeepsTheRowsOfEveryBatch) {
+  for (auto type :
+       {IndexType::kFaissIvfPq, IndexType::kFaissIvfSq, IndexType::kFaissIvfRaBitQ}) {
+    const std::string copied = BuildFromTwoBatches(type, Batch::kCopied, Batch::kCopied);
+    ASSERT_FALSE(copied.empty());
+    for (auto first : {Batch::kCopied, Batch::kReferenced, Batch::kWithNullFlags}) {
+      for (auto second : {Batch::kCopied, Batch::kReferenced, Batch::kWithNullFlags}) {
+        EXPECT_TRUE(BuildFromTwoBatches(type, first, second) == copied)
+            << "index type " << type << ", batches " << static_cast<int>(first) << " and "
+            << static_cast<int>(second);
+      }
+    }
+  }
 }
 
 }  // namespace tenann
