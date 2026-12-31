@@ -188,9 +188,10 @@ struct FaissHnswSearchParams {
 
 struct IndexWriterOptions {
   DEFINE_OPTIONAL_PARAM(bool, write_index_cache, false);
-  // HNSW Flat and PQ: build-time distances (L2 or inner product) on an 8-bit copy of the rows; the
-  // stored vectors stay float.
-  DEFINE_OPTIONAL_PARAM(bool, hnsw_int8_build, true);
+  // HNSW Flat, PQ and RaBitQ: build-time distances (L2 or inner product) on an 8-bit copy of the
+  // rows; the stored vectors stay float. Faster, but off unless asked for: where rows are closer
+  // together than the codes can tell, and a sample of them does not show it, the graph loses recall.
+  DEFINE_OPTIONAL_PARAM(bool, hnsw_int8_build, false);
   // IVF: when positive, train the coarse centroids with this many passes of e-means instead of
   // faiss k-means (spherical e-means for cosine). The file format and search are the same.
   DEFINE_OPTIONAL_PARAM(int, emeans_epochs, 0);
