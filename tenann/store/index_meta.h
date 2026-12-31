@@ -159,10 +159,13 @@ class IndexMeta {
   static constexpr const char* kWriteIndexKey = "write_index";
   static constexpr const char* kReadIndexKey = "read_index";
 
+  /// The section, or null, which holds no parameter, if the meta was read without it.
+  const json& Section(const char* section_key) const;
+
   template <typename T, typename = std::enable_if_t<!std::is_reference_v<T>>>
   std::optional<T> GetOptional(const char* section_key, const char* key) const {
     try {
-      auto sub_json = meta_json_[section_key];
+      const json& sub_json = Section(section_key);
       if (sub_json.contains(key)) {
         auto value = sub_json[key].template get<T>();
         return value;
@@ -176,7 +179,7 @@ class IndexMeta {
   template <typename T, typename = std::enable_if_t<!std::is_reference_v<T>>>
   T GetRequired(const char* section_key, const char* key) const {
     try {
-      auto sub_json = meta_json_[section_key];
+      const json& sub_json = Section(section_key);
       if (!sub_json.contains(key)) {
         std::ostringstream oss;
         oss << "required " << section_key << " parameter `" << key << "` is not set in IndexMeta";

@@ -73,12 +73,18 @@ json& IndexMeta::extra_params() { return meta_json_["extra"]; }
 json& IndexMeta::index_writer_options() { return meta_json_["write_index"]; }
 json& IndexMeta::index_reader_options() { return meta_json_["read_index"]; }
 
-const json& IndexMeta::common_params() const { return meta_json_["common"]; }
-const json& IndexMeta::index_params() const { return meta_json_["index"]; }
-const json& IndexMeta::search_params() const { return meta_json_["search"]; }
-const json& IndexMeta::extra_params() const { return meta_json_["extra"]; }
-const json& IndexMeta::index_writer_options() const { return meta_json_["write_index"]; }
-const json& IndexMeta::index_reader_options() const { return meta_json_["read_index"]; }
+const json& IndexMeta::common_params() const { return Section(kCommonKey); }
+const json& IndexMeta::index_params() const { return Section(kIndexKey); }
+const json& IndexMeta::search_params() const { return Section(kSearchKey); }
+const json& IndexMeta::extra_params() const { return Section(kExtraKey); }
+const json& IndexMeta::index_writer_options() const { return Section(kWriteIndexKey); }
+const json& IndexMeta::index_reader_options() const { return Section(kReadIndexKey); }
+
+const json& IndexMeta::Section(const char* section_key) const {
+  static const json kMissing;
+  const auto it = meta_json_.find(section_key);
+  return it == meta_json_.end() ? kMissing : *it;
+}
 
 IndexMeta IndexMeta::Read(const std::string& file_path) {
   try {
