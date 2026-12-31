@@ -80,7 +80,7 @@ FaissIvfRaBitQIndexBuilder::~FaissIvfRaBitQIndexBuilder() = default;
 IndexRef FaissIvfRaBitQIndexBuilder::InitIndex() {
   try {
     const auto faiss_metric = ToFaissMetric(physical_metric_);
-    auto rotation = rabitq::MakeRotation(common_params_.dim);
+    auto rotation = rabitq::MakeRotation(common_params_.dim, index_params_.rabitq_nbits);
     const int d_out = rotation->d_out;
 
     auto quantizer = std::make_unique<ParallelSearchFlat>(d_out, faiss_metric);

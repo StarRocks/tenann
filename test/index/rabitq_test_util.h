@@ -61,7 +61,13 @@ namespace rabitq_test {
 
 constexpr int kDim = 600;  // the rotation pads it to a multiple of 256, two blocks: 512 + 256
 constexpr int kPadded = 768;
+constexpr int kPaddedForMoreBits = 640;                        // a multiple of 64: 512 + 128
 constexpr size_t kCodeSize = kPadded / 8 + 2 * sizeof(float);  // sign bits + two factors
+
+// With more bits, the other bits, their two factors and the error bound of the sign bits as well.
+constexpr size_t CodeSize(int bits) {
+  return bits == 1 ? kCodeSize : kPaddedForMoreBits * bits / 8 + 5 * sizeof(float);
+}
 constexpr int kRows = 4000;
 constexpr int kQueries = 100;
 constexpr int kK = 10;
@@ -295,10 +301,11 @@ inline int64_t RowOf(int64_t id, bool custom_ids) {
   return custom_ids ? (id - kIdBase) / kIdStep : id;
 }
 
-// recall@kK of the candidates once re-ranked on the original vectors, as CD does.
+// recall@kK of the candidates once re-ranked on the original vectors, as CD does. With kK
+// candidates a query it is the recall of the index alone.
 inline double RerankRecall(const Results& r, const Dataset& d, MetricType metric, bool custom_ids) {
   const int rows = d.base.size() / kDim;
-  const int candidates = kK * kKFactor;
+  const int candidates = r.ids.size() / kQueries;
   double hits = 0;
   for (int q = 0; q < kQueries; q++) {
     const float* query = d.queries.data() + q * kDim;
@@ -349,6 +356,39 @@ inline Dataset Centred(Dataset d) {
   return d;
 }
 
+// Filters and ranges over codes of 8 bits per dimension: a row that the estimate by one bit wrongly
+// put out of the range, or among the filtered rows, would be missing here.
+inline void ExpectFiltersAndRangesHold(const IndexMeta& meta, const Variant& v) {
+  const auto d = MakeDataset(false);
+  TempPath path("filters_ranges");
+  auto searcher = SearcherOn(meta, Build(meta, d, true, path.str()));
+  const int64_t limit = kIdBase + kIdStep * (kRows / 4);
+  RangeIdFilter filter(kIdBase, limit);
+  const bool l2 = v.metric == MetricType::kL2Distance;
+  double found = 0, wanted = 0;
+  for (int q = 0; q < kQueries; q++) {
+    std::vector<std::pair<double, int64_t>> exact(kRows / 4);
+    for (int i = 0; i < kRows / 4; i++) {
+      exact[i] = {Score(v.metric, d.queries.data() + q * kDim, d.base.data() + i * kDim), d.ids[i]};
+    }
+    std::sort(exact.begin(), exact.end(), std::greater<>());
+    // Between the 20th and the 21st row, so that the estimates' small errors seldom matter.
+    const double middle = (exact[19].first + exact[20].first) / 2;
+    for (int64_t max_results : {-1, 100}) {
+      std::vector<int64_t> ids;
+      std::vector<float> scores;
+      searcher->RangeSearch(Query(d, q), static_cast<float>(l2 ? -middle : middle), max_results,
+                            l2 ? AnnSearcher::kAscending : AnnSearcher::kDescending, &ids, &scores,
+                            &filter);
+      for (int64_t id : ids) EXPECT_LT(id, limit);
+      EXPECT_LE(ids.size(), 22u);
+      for (int i = 0; i < 20; i++) found += std::count(ids.begin(), ids.end(), exact[i].second);
+      wanted += 20;
+    }
+  }
+  EXPECT_GE(found / wanted, 0.97);
+}
+
 // By inner product the length of a query changes neither the results nor their order, only the
 // scores, in proportion. Powers of two, so that all of it holds exactly. `min_recall`: what the
 // data allows, and a query searched at a poor length does not reach.
@@ -394,8 +434,8 @@ inline void ExpectSameResultsAtAnyQueryLength(const IndexMeta& meta, const Datas
 }
 
 // Rows that are not finite, or too long for their squared length, are not found, and do not keep
-// the others from being found.
-inline void ExpectOnlyFiniteRowsAreFound(const IndexMeta& meta, const Variant& v) {
+// the others from being found, up to `loss`.
+inline void ExpectOnlyFiniteRowsAreFound(const IndexMeta& meta, const Variant& v, double loss) {
   const auto clean = MakeDataset(v.normed);
   auto d = clean;
   std::vector<int64_t> bad;
@@ -421,7 +461,7 @@ inline void ExpectOnlyFiniteRowsAreFound(const IndexMeta& meta, const Variant& v
   const auto clean_results = SearchAll(
       SearcherOn(meta, Build(meta, clean, true, clean_path.str())).get(), clean, kK * kKFactor);
   EXPECT_GE(RerankRecall(results, d, v.metric, true),
-            RerankRecall(clean_results, clean, v.metric, true) - 0.05);
+            RerankRecall(clean_results, clean, v.metric, true) - loss);
 }
 
 // One row a million times longer than the others leaves them as easy to find, up to `loss`.
@@ -523,7 +563,7 @@ inline std::vector<float> RotatedRows(const std::vector<float>& rows, const Vari
   if (v.metric == MetricType::kCosineSimilarity && !v.normed) Normalize(&x);
   const size_t n = x.size() / kDim;
   std::vector<float> out(n * kPadded);
-  rabitq::MakeRotation(kDim)->apply_noalloc(n, x.data(), out.data());
+  rabitq::MakeRotation(kDim, 1)->apply_noalloc(n, x.data(), out.data());
   return out;
 }
 

@@ -108,28 +108,40 @@ struct FaissIvfSqSearchParams {
   void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
 };
 
+/// The most bits RaBitQ codes may hold per (rotated) dimension. faiss could store 9.
+constexpr int kMaxRaBitQBits = 8;
+
 struct FaissIvfRaBitQIndexParams {
   DEFINE_OPTIONAL_PARAM(size_t, nlist, 16);
-  // Bits stored per (rotated) dimension. Only 1 is accepted for now.
+  // Bits stored per (rotated) dimension. With more than 1, a scan estimates a row's distance by the
+  // first bit of each dimension and reads the others only if the row can still be a result.
   DEFINE_OPTIONAL_PARAM(int, rabitq_nbits, 1);
 
   void Validate() {
     ASSERT_PARAM_IN_RANGE(nlist, 1, INT_MAX);
-    T_CHECK(rabitq_nbits == 1) << "only 1-bit RaBitQ is supported, got rabitq_nbits "
-                               << rabitq_nbits;
+    T_CHECK(rabitq_nbits >= 1 && rabitq_nbits <= kMaxRaBitQBits)
+        << "rabitq_nbits should be in [1, " << kMaxRaBitQBits << "], got " << rabitq_nbits;
   }
 };
+
+/// Bits the query is quantized to when it is compared with RaBitQ codes by the first bit of each
+/// dimension. HNSW takes them from the file, which records them; an IVF search may ask for others.
+constexpr int kRaBitQQueryBits = 4;
 
 struct FaissIvfRaBitQSearchParams {
   DEFINE_OPTIONAL_PARAM(size_t, nprobe, 1);
   DEFINE_OPTIONAL_PARAM(size_t, max_codes, 0);
+  // Bits the query is quantized to for the estimates by the first bit of each dimension; 0 leaves
+  // it float, which is slower. The estimates' error bound leaves the rounding of the query out: with
+  // rabitq_nbits above 1, a query of 1 or 2 bits can miss rows by it.
+  DEFINE_OPTIONAL_PARAM(int, rabitq_query_bits, kRaBitQQueryBits);
 
-  void Validate() { ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX); }
+  void Validate() {
+    ASSERT_PARAM_IN_RANGE(nprobe, 1, INT_MAX);
+    T_CHECK(rabitq_query_bits >= 0 && rabitq_query_bits <= 8)
+        << "rabitq_query_bits should be in [0, 8], got " << rabitq_query_bits;
+  }
 };
-
-/// Bits the query is quantized to when it is compared with RaBitQ codes. Fixed for now: the file
-/// records it, so a later version can let a query override it without changing old files.
-constexpr int kRaBitQQueryBits = 4;
 
 /**
  * Scalar/Product quantizer type for HNSW index.
@@ -160,8 +172,9 @@ struct FaissHnswIndexParams {
   DEFINE_OPTIONAL_PARAM(int, m_pq, 0);
   // nbits_pq: number of bits per PQ sub-quantizer code, in [4, 16].
   DEFINE_OPTIONAL_PARAM(int, nbits_pq, 8);
-  // RaBitQ: bits stored per (rotated) dimension, only used when quantizer == kRaBitQ. Only 1 is
-  // accepted for now.
+  // RaBitQ: bits stored per (rotated) dimension, only used when quantizer == kRaBitQ. With more than
+  // 1, a search estimates a row's distance by the first bit of each dimension and reads the others
+  // only if the row can still be a result.
   DEFINE_OPTIONAL_PARAM(int, rabitq_nbits, 1);
 
   void Validate() {
@@ -169,8 +182,8 @@ struct FaissHnswIndexParams {
     ASSERT_PARAM_IN_RANGE(efConstruction, 1, 65536);
     ASSERT_PARAM_IN_RANGE(quantizer, 0, 4);
     if (quantizer == static_cast<int>(ScalarQuantizerType::kRaBitQ)) {
-      T_CHECK(rabitq_nbits == 1) << "only 1-bit RaBitQ is supported, got rabitq_nbits "
-                                 << rabitq_nbits;
+      T_CHECK(rabitq_nbits >= 1 && rabitq_nbits <= kMaxRaBitQBits)
+          << "rabitq_nbits should be in [1, " << kMaxRaBitQBits << "], got " << rabitq_nbits;
     }
     if (quantizer == static_cast<int>(ScalarQuantizerType::kPQ)) {
       ASSERT_PARAM_IN_RANGE(m_pq, 1, 1024);

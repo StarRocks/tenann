@@ -164,7 +164,7 @@ TEST(HnswRaBitQTest, TheCentreIgnoresNonFiniteRows) {
   std::vector<float> mean;
   EXPECT_EQ(rabitq::FiniteMean(kRows, kDim, d.base.data(), &mean), static_cast<size_t>(kRows - 2));
   std::vector<float> expected(kPadded);
-  rabitq::MakeRotation(kDim)->apply_noalloc(1, mean.data(), expected.data());
+  rabitq::MakeRotation(kDim, 1)->apply_noalloc(1, mean.data(), expected.data());
   ASSERT_EQ(storage->center.size(), expected.size());
   for (int j = 0; j < kPadded; j++) {
     ASSERT_TRUE(std::isfinite(storage->center[j]));
@@ -228,9 +228,13 @@ TEST(HnswRaBitQTest, TheGraphCanComeFromPipnn) {
 }
 
 TEST(HnswRaBitQTest, TheLengthOfAnInnerProductQueryDoesNotMatter) {
-  const auto meta = HnswMeta(kVariants[1]);
-  ExpectSameResultsAtAnyQueryLength(meta, Shifted(MakeDataset(false), 5.0f), 0.95);
-  ExpectSameResultsAtAnyQueryLength(meta, Centred(MakeDataset(false)), 0.85);
+  auto meta = HnswMeta(kVariants[1]);
+  for (int bits : {1, 4}) {
+    SCOPED_TRACE(bits);
+    meta.index_params()["rabitq_nbits"] = bits;
+    ExpectSameResultsAtAnyQueryLength(meta, Shifted(MakeDataset(false), 5.0f), 0.95);
+    ExpectSameResultsAtAnyQueryLength(meta, Centred(MakeDataset(false)), 0.85);
+  }
 }
 
 TEST(HnswRaBitQTest, OneVeryLongRowDoesNotSpoilTheOthers) {
@@ -242,14 +246,24 @@ TEST(HnswRaBitQTest, OneVeryLongRowDoesNotSpoilTheOthers) {
 
 TEST(HnswRaBitQTest, OnlyFiniteRowsAreFound) {
   for (const Variant& v : kVariants) {
-    SCOPED_TRACE(v.name);
-    ExpectOnlyFiniteRowsAreFound(HnswMeta(v), v);
+    for (int bits : {1, 4}) {
+      SCOPED_TRACE(std::string(v.name) + ", bits " + std::to_string(bits));
+      auto meta = HnswMeta(v);
+      meta.index_params()["rabitq_nbits"] = bits;
+      // The graph links to these rows as well, which costs an HNSW over the float rows as much.
+      ExpectOnlyFiniteRowsAreFound(meta, v, 0.1);
+    }
   }
 }
 
 TEST(HnswRaBitQTest, ConcurrentSearchesAgree) {
-  ExpectConcurrentSearchesAgree(HnswMeta(kVariants[1]));
-  ExpectConcurrentSearchesAgree(HnswMeta(kVariants[2]));
+  for (int variant : {1, 2}) {
+    for (int bits : {1, 4}) {
+      auto meta = HnswMeta(kVariants[variant]);
+      meta.index_params()["rabitq_nbits"] = bits;
+      ExpectConcurrentSearchesAgree(meta);
+    }
+  }
 }
 
 // faiss searches with these fields as they come from the file.
@@ -271,17 +285,68 @@ TEST(HnswRaBitQTest, CorruptCodesAreRefused) {
   expect_refused([](auto* s) { s->codes.resize(s->codes.size() - 1); });
   expect_refused([](auto* s) { s->center.resize(3); });
   expect_refused([](auto* s) { s->rabitq.nb_bits = 0; });
+  // Codes that faiss would take, of more bits than are supported.
+  expect_refused([](auto* s) {
+    s->rabitq.nb_bits = kMaxRaBitQBits + 1;
+    s->rabitq.code_size = s->rabitq.compute_code_size(s->d, s->rabitq.nb_bits);
+    s->code_size = s->rabitq.code_size;
+    s->codes.resize(s->ntotal * s->code_size);
+  });
 }
 
 // Wherever Flush() runs out of memory, on a thread that encodes rows too, it ends in an exception.
-TEST(HnswRaBitQTest, NoMemoryEndsInAnException) { ExpectNoMemoryThrows(HnswMeta(kVariants[2])); }
+TEST(HnswRaBitQTest, NoMemoryEndsInAnException) {
+  auto meta = HnswMeta(kVariants[2]);
+  ExpectNoMemoryThrows(meta);
+  meta.index_params()["rabitq_nbits"] = 4;
+  ExpectNoMemoryThrows(meta);
+}
 
-TEST(HnswRaBitQTest, OnlyOneBitPerDimensionIsAccepted) {
+// With more bits the index alone finds more, up to nearly all the rows.
+TEST(HnswRaBitQTest, MoreBitsFindMoreWithoutReranking) {
+  for (const Variant& v : kVariants) {
+    const auto d = MakeDataset(v.normed);
+    double last = 0;
+    for (int bits : {1, 2, 3, 4, 6, 8}) {
+      SCOPED_TRACE(std::string(v.name) + ", bits " + std::to_string(bits));
+      auto meta = HnswMeta(v);
+      meta.index_params()["rabitq_nbits"] = bits;
+      TempPath path("hnsw_bits_" + std::to_string(bits) + v.name);
+      auto built = Build(meta, d, true, path.str());
+      auto [_, transform, hnsw] =
+          faiss_util::UnpackHnsw(static_cast<faiss::Index*>(built->index_raw()));
+      EXPECT_EQ(dynamic_cast<const faiss::IndexRaBitQ*>(hnsw->storage)->code_size, CodeSize(bits));
+
+      const auto results = SearchAll(SearcherOn(meta, built).get(), d, kK);
+      auto searcher = AnnSearcherFactory::CreateSearcherFromMeta(meta);
+      searcher->ReadIndex(path.str());
+      EXPECT_EQ(results, SearchAll(searcher.get(), d, kK));
+      const double recall = RerankRecall(results, d, v.metric, true);
+      EXPECT_GE(recall, last - 0.02);
+      last = std::max(last, recall);
+    }
+    EXPECT_GE(last, 0.97) << v.name;
+  }
+}
+
+TEST(HnswRaBitQTest, FiltersAndRangesHoldWithMoreBits) {
+  // Not by inner product of rows of any length: the graph leaves too many of the rows that pass the
+  // filter out of reach. The cosine over an inner-product index takes the same path.
+  for (const Variant& v : {kVariants[0], kVariants[2], kVariants[3]}) {
+    SCOPED_TRACE(v.name);
+    auto meta = HnswMeta(v);
+    meta.index_params()["rabitq_nbits"] = 8;
+    meta.search_params()["efSearch"] = 400;
+    ExpectFiltersAndRangesHold(meta, v);
+  }
+}
+
+TEST(HnswRaBitQTest, BitsOutsideOneToEightAreRefused) {
   auto meta = HnswMeta(kVariants[0]);
-  meta.index_params()["rabitq_nbits"] = 2;
-  EXPECT_THROW({ FaissHnswIndexBuilder builder(meta); }, Error);
-  meta.index_params()["rabitq_nbits"] = 1;
-  EXPECT_NO_THROW({ FaissHnswIndexBuilder builder(meta); });
+  for (int bits : {-1, 0, 9, 256}) {
+    meta.index_params()["rabitq_nbits"] = bits;
+    EXPECT_THROW({ FaissHnswIndexBuilder builder(meta); }, Error) << bits;
+  }
 }
 
 TEST(HnswRaBitQTest, NeedsNoTrainingRows) {

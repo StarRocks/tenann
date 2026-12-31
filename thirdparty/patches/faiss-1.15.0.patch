@@ -554,7 +554,20 @@ diff --git a/faiss/impl/ClusteringHelpers.cpp b/faiss/impl/ClusteringHelpers.cpp
 diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
 --- a/faiss/impl/HNSW.cpp
 +++ b/faiss/impl/HNSW.cpp
-@@ -579,6 +579,27 @@
+@@ -17,9 +17,12 @@
+ 
+ #include <faiss/impl/DistanceComputer.h>
+ #include <faiss/impl/IDSelector.h>
++#include <faiss/impl/RaBitQUtils.h>
++#include <faiss/impl/RaBitQuantizer.h>
+ #include <faiss/impl/ResultHandler.h>
+ #include <faiss/impl/VisitedTable.h>
+ #include <faiss/impl/hnsw/MinimaxHeap.h>
++#include <faiss/utils/prefetch.h>
+ 
+ namespace faiss {
+ 
+@@ -579,6 +582,27 @@
      call(vts);
  }
  
@@ -582,7 +595,7 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
  /// Templated implementation of `HNSW::add_links_starting_from`.
  template <class C>
  void add_links_starting_from_impl(
-@@ -612,13 +633,19 @@
+@@ -612,13 +636,19 @@
      }
  
      locks.unlock(pt_id);
@@ -605,7 +618,7 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
  }
  
  } // namespace
-@@ -812,7 +839,7 @@
+@@ -812,7 +842,7 @@
          return;
      }
  
@@ -614,7 +627,7 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
  
      int level = hnsw.max_level; // level at which we start adding neighbors
      float d_nearest = ptdis(nearest);
-@@ -835,7 +862,7 @@
+@@ -835,7 +865,7 @@
                  keep_max_size_level0);
      }
  
@@ -623,6 +636,207 @@ diff --git a/faiss/impl/HNSW.cpp b/faiss/impl/HNSW.cpp
  
  #pragma omp critical
      {
+@@ -891,13 +921,64 @@
+     }
+ }
+ 
++// For RaBitQ codes: the distance by the first bit of each dimension and, if the
++// codes have more, the one by all of them only when, within the error bound of
++// the first, the row can still be a result, as in faiss 1.15.1 (#5526).
++// add_result(id, distance) is called for each of up to 4 neighbors.
++struct RaBitQCandidateDistanceEvaluator {
++    RaBitQDistanceComputer& qdis;
++    const bool is_similarity;
++
++    template <typename GetThreshold, typename AddResult>
++    size_t evaluate(
++            const size_t* ids,
++            int count,
++            GetThreshold&& get_threshold,
++            AddResult&& add_result) {
++        size_t ndis = count;
++        // The codes lie all over memory: fetching the parts read first of all
++        // of them together takes two thirds of the time.
++        const size_t first_part = (qdis.d + 7) / 8 +
++                sizeof(rabitq_utils::SignBitFactorsWithError);
++        for (int i = 0; i < count; i++) {
++            const uint8_t* code =
++                    qdis.codes + ids[i] * qdis.code_size;
++            for (size_t b = 0; b < first_part; b += 64) {
++                prefetch_L1(code + b);
++            }
++            prefetch_L1(code + first_part - 1);
++        }
++        for (int i = 0; i < count; i++) {
++            const uint8_t* code =
++                    qdis.codes + ids[i] * qdis.code_size;
++            const auto* factors = reinterpret_cast<
++                    const rabitq_utils::SignBitFactorsWithError*>(
++                    code + (qdis.d + 7) / 8);
++            float dis = qdis.distance_to_code_1bit(code);
++            if (qdis.nb_bits > 1 &&
++                rabitq_utils::should_refine_candidate(
++                        dis,
++                        factors->f_error,
++                        qdis.g_error,
++                        get_threshold(),
++                        is_similarity)) {
++                dis = qdis.distance_to_code_full(code);
++                ndis++;
++            }
++            add_result(ids[i], dis);
++        }
++        return ndis;
++    }
++};
++
+ /** Templated body of `search_from_candidates` — instantiated once per
+- * VisitedTable subclass × comparator.
++ * VisitedTable subclass × comparator, and for the RaBitQ evaluator in the place
++ * of the distance computer.
+  */
+-template <typename VTType, class C>
++template <typename VTType, class C, class Distances>
+ int search_from_candidates_fixVT(
+         const HNSW& hnsw,
+-        DistanceComputer& qdis,
++        Distances& qdis,
+         ResultHandler& res,
+         MinimaxHeapT<HC_for<C>>& candidates,
+         VTType& vt,
+@@ -905,6 +986,8 @@
+         int level,
+         int nres_in,
+         const SearchParameters* params) {
++    constexpr bool kIsRaBitQ =
++            std::is_same_v<Distances, RaBitQCandidateDistanceEvaluator>;
+     int nres = nres_in;
+     int ndis = 0;
+ 
+@@ -987,32 +1070,46 @@
+             counter += vt.set(v1) ? 1 : 0;
+ 
+             if (counter == 4) {
+-                float dis[4];
+-                qdis.distances_batch_4(
+-                        saved_j[0],
+-                        saved_j[1],
+-                        saved_j[2],
+-                        saved_j[3],
+-                        dis[0],
+-                        dis[1],
+-                        dis[2],
+-                        dis[3]);
++                if constexpr (kIsRaBitQ) {
++                    ndis += qdis.evaluate(
++                            saved_j,
++                            counter,
++                            [&] { return threshold; },
++                            add_to_heap);
++                    counter = 0;
++                } else {
++                    float dis[4];
++                    qdis.distances_batch_4(
++                            saved_j[0],
++                            saved_j[1],
++                            saved_j[2],
++                            saved_j[3],
++                            dis[0],
++                            dis[1],
++                            dis[2],
++                            dis[3]);
+ 
+-                for (size_t id4 = 0; id4 < 4; id4++) {
+-                    add_to_heap(saved_j[id4], dis[id4]);
+-                }
++                    for (size_t id4 = 0; id4 < 4; id4++) {
++                        add_to_heap(saved_j[id4], dis[id4]);
++                    }
+ 
+-                ndis += 4;
++                    ndis += 4;
+ 
+-                counter = 0;
++                    counter = 0;
++                }
+             }
+         }
+ 
+-        for (int icnt = 0; icnt < counter; icnt++) {
+-            float dis = qdis(saved_j[icnt]);
+-            add_to_heap(saved_j[icnt], dis);
++        if constexpr (kIsRaBitQ) {
++            ndis += qdis.evaluate(
++                    saved_j, counter, [&] { return threshold; }, add_to_heap);
++        } else {
++            for (int icnt = 0; icnt < counter; icnt++) {
++                float dis = qdis(saved_j[icnt]);
++                add_to_heap(saved_j[icnt], dis);
+ 
+-            ndis += 1;
++                ndis += 1;
++            }
+         }
+ 
+         nstep++;
+@@ -1033,8 +1130,8 @@
+     return nres;
+ }
+ 
+-/// Dispatches the VisitedTable concrete type for a given C, then calls
+-/// the templated `search_from_candidates_fixVT<VTType, C>`.
++/// Dispatches the VisitedTable concrete type for a given C, and RaBitQ codes,
++/// then calls the templated `search_from_candidates_fixVT`.
+ template <class C>
+ int search_from_candidates_dispatch(
+         const HNSW& hnsw,
+@@ -1046,23 +1143,31 @@
+         int level,
+         int nres_in,
+         const SearchParameters* params) {
+-    auto call = [&]<typename VTType>(VTType& vt_concrete) -> int {
+-        return search_from_candidates_fixVT<VTType, C>(
+-                hnsw,
+-                qdis,
+-                res,
+-                candidates,
+-                vt_concrete,
+-                stats,
+-                level,
+-                nres_in,
+-                params);
++    auto with_distances = [&](auto& distances) -> int {
++        auto call = [&]<typename VTType>(VTType& vt_concrete) -> int {
++            return search_from_candidates_fixVT<VTType, C>(
++                    hnsw,
++                    distances,
++                    res,
++                    candidates,
++                    vt_concrete,
++                    stats,
++                    level,
++                    nres_in,
++                    params);
++        };
++        if (VisitedTableVector* vtv = dynamic_cast<VisitedTableVector*>(&vt)) {
++            return call(*vtv);
++        }
++        VisitedTableSet& vts = dynamic_cast<VisitedTableSet&>(vt);
++        return call(vts);
+     };
+-    if (VisitedTableVector* vtv = dynamic_cast<VisitedTableVector*>(&vt)) {
+-        return call(*vtv);
++    auto* rabitq = dynamic_cast<RaBitQDistanceComputer*>(&qdis);
++    if (rabitq != nullptr) {
++        RaBitQCandidateDistanceEvaluator evaluator{*rabitq, hnsw.is_similarity};
++        return with_distances(evaluator);
+     }
+-    VisitedTableSet& vts = dynamic_cast<VisitedTableSet&>(vt);
+-    return call(vts);
++    return with_distances(qdis);
+ }
+ 
+ } // namespace
 diff --git a/faiss/impl/ProductQuantizer.cpp b/faiss/impl/ProductQuantizer.cpp
 --- a/faiss/impl/ProductQuantizer.cpp
 +++ b/faiss/impl/ProductQuantizer.cpp
@@ -858,7 +1072,21 @@ diff --git a/faiss/impl/RaBitQUtils.cpp b/faiss/impl/RaBitQUtils.cpp
              : norm_L2sqr;
      factors.dp_multiplier = inv_dp_oO * sqrt_norm_L2;
  
-@@ -136,11 +149,11 @@
+@@ -102,9 +115,10 @@
+         const float ip_resi_xucb = 0.5f * dp_oO;
+ 
+         float tmp_error = 0.0f;
+-        if (std::abs(ip_resi_xucb) > epsilon) {
+-            const float ratio_sq = (norm_L2sqr * xu_cb_norm_sqr) /
+-                    (ip_resi_xucb * ip_resi_xucb);
++        if (ip_resi_xucb > 0) {
++            const float ratio_sq = static_cast<float>(
++                    static_cast<double>(norm_L2sqr) * xu_cb_norm_sqr /
++                    (static_cast<double>(ip_resi_xucb) * ip_resi_xucb));
+             if (ratio_sq > 1.0f) {
+                 if (d == 1) {
+                     tmp_error = sqrt_norm_L2 * kConstEpsilon *
+@@ -136,11 +150,11 @@
          const float* centroid,
          MetricType metric_type,
          bool compute_error) {
@@ -912,7 +1140,28 @@ diff --git a/faiss/impl/RaBitQUtils.h b/faiss/impl/RaBitQUtils.h
 diff --git a/faiss/impl/RaBitQuantizer.cpp b/faiss/impl/RaBitQuantizer.cpp
 --- a/faiss/impl/RaBitQuantizer.cpp
 +++ b/faiss/impl/RaBitQuantizer.cpp
-@@ -116,7 +116,7 @@
+@@ -15,8 +15,10 @@
+ #include <faiss/impl/simd_dispatch.h>
+ #include <faiss/invlists/DirectMap.h>
+ #include <faiss/utils/distances.h>
++#include <faiss/utils/prefetch.h>
+ #include <faiss/utils/rabitq_simd.h>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstring>
+ #include <memory>
+@@ -97,8 +99,7 @@
+     const size_t ex_bits = nb_bits - 1;
+ 
+     // Compute codes
+-#pragma omp parallel for if (n > 1000)
+-    for (int64_t i = 0; i < static_cast<int64_t>(n); i++) {
++    auto encode_row = [&](int64_t i) {
+         // Pointer to this vector's code
+         uint8_t* code = codes + i * code_size;
+ 
+@@ -116,7 +117,7 @@
  
          // Step 1: Compute 1-bit quantization and base factors
          // Store residual for potential ex-bits quantization
@@ -921,7 +1170,7 @@ diff --git a/faiss/impl/RaBitQuantizer.cpp b/faiss/impl/RaBitQuantizer.cpp
  
          // Use shared utilities for computing factors
          SignBitFactorsWithError factors_data =
-@@ -144,7 +144,9 @@
+@@ -144,7 +145,9 @@
              const float centroid_val =
                      (centroid_in == nullptr) ? 0.0f : centroid_in[j];
              const float or_minus_c = x_val - centroid_val;
@@ -932,6 +1181,456 @@ diff --git a/faiss/impl/RaBitQuantizer.cpp b/faiss/impl/RaBitQuantizer.cpp
  
              const bool xb = (or_minus_c > 0.0f);
  
+@@ -173,7 +176,18 @@
+                     metric_type,
+                     centroid_in);
+         }
++    };
++
++    std::exception_ptr ex;
++#pragma omp parallel for if (n > 1000)
++    for (int64_t i = 0; i < static_cast<int64_t>(n); i++) {
++        try {
++            encode_row(i);
++        } catch (...) {
++            omp_capture_exception(ex);
++        }
+     }
++    omp_rethrow_if_exception(ex);
+ }
+ 
+ void RaBitQuantizer::decode(const uint8_t* codes, float* x, size_t n) const {
+@@ -226,6 +240,46 @@
+ 
+ namespace {
+ 
++// Calls scan_row(j) for each row j of a list that the selector lets through, in
++// order. What a row's estimate reads of its code is fetched when the row eight
++// such rows before it is scanned: the rest of a code is mostly skipped, and the
++// hardware does not follow steps as long as that.
++template <class ScanRow>
++void scan_selected_rows(
++        size_t list_size,
++        const uint8_t* codes,
++        const idx_t* ids,
++        size_t code_size,
++        size_t estimate_size,
++        idx_t list_no,
++        bool store_pairs,
++        const IDSelector* sel,
++        ScanRow&& scan_row) {
++    constexpr size_t kAhead = 8;
++    size_t pending[kAhead];
++    size_t count = 0;
++    for (size_t j = 0; j < list_size; j++) {
++        if (sel != nullptr &&
++            !sel->is_member(store_pairs ? lo_build(list_no, j) : ids[j])) {
++            continue;
++        }
++        const uint8_t* code = codes + j * code_size;
++        for (size_t b = 0; b < estimate_size; b += 64) {
++            prefetch_L1(code + b);
++        }
++        prefetch_L1(code + estimate_size - 1);
++        size_t& oldest = pending[count % kAhead];
++        if (count >= kAhead) {
++            scan_row(oldest);
++        }
++        oldest = j;
++        count++;
++    }
++    for (size_t i = count - std::min(count, kAhead); i < count; i++) {
++        scan_row(pending[i % kAhead]);
++    }
++}
++
+ // Distance computers templatized on SIMDLevel to avoid per-call dynamic
+ // dispatch. The SIMDLevel is baked in at construction time via
+ // get_distance_computer, so virtual calls through the base class go
+@@ -246,25 +300,27 @@
+             const SignBitFactors* base_fac) const {
+         // this is the baseline code
+         //
+-        // compute <q,o> using floats
++        // compute <q,o> using floats, eight at a time
++        float sums[8] = {};
++        size_t i = 0;
++        for (; i + 8 <= d; i += 8) {
++            const uint32_t bits = binary_data[i / 8];
++            const float* q = rotated_q.data() + i;
++            for (uint32_t j = 0; j < 8; j++) {
++                sums[j] += q[j] * static_cast<float>((bits >> j) & 1);
++            }
++        }
+         float dot_qo = 0;
+-        // It was a willful decision (after the discussion) to not to pre-cache
+-        //   the sum of all bits, just in order to reduce the overhead per
+-        //   vector.
+-        uint64_t sum_q = 0;
+-
+-        for (size_t i = 0; i < d; i++) {
+-            // Extract i-th bit
+-            bool bit = rabitq_utils::extract_bit_standard(binary_data, i);
+-            // accumulate dp
++        for (float sum : sums) {
++            dot_qo += sum;
++        }
++        for (; i < d; i++) {
++            const bool bit = rabitq_utils::extract_bit_standard(binary_data, i);
+             dot_qo += bit ? rotated_q[i] : 0;
+-            // accumulate sum-of-bits
+-            sum_q += bit ? 1 : 0;
+         }
+ 
+-        // Apply query factors
+-        float final_dot =
+-                query_fac.c1 * dot_qo + query_fac.c2 * sum_q - query_fac.c34;
++        // Apply query factors; c2, of the number of bits set, is 0
++        float final_dot = query_fac.c1 * dot_qo - query_fac.c34;
+ 
+         // pre_dist = ||or - c||^2 + ||qr - c||^2 -
+         //     2 * ||or - c|| * ||qr - c|| * <q,o> - (IP ? ||or||^2 : 0)
+@@ -391,20 +447,13 @@
+         FAISS_ASSERT(ex_bits > 0);
+ 
+         size_t nup = 0;
+-        for (size_t j = 0; j < list_size; j++) {
+-            if (sel != nullptr) {
+-                idx_t id = store_pairs ? lo_build(list_no, j) : ids[j];
+-                if (!sel->is_member(id)) {
+-                    codes += code_size;
+-                    continue;
+-                }
+-            }
+-
++        auto scan_row = [&](size_t j) {
++            const uint8_t* code = codes + j * code_size;
+             const auto* base_fac =
+                     reinterpret_cast<const SignBitFactorsWithError*>(
+-                            codes + code_size_base);
++                            code + code_size_base);
+             const float est_distance =
+-                    distance_to_code_1bit_impl(codes, base_fac);
++                    distance_to_code_1bit_impl(code, base_fac);
+ 
+             const bool should_refine = rabitq_utils::should_refine_candidate(
+                     est_distance,
+@@ -414,7 +463,7 @@
+                     keep_max);
+             if (should_refine) {
+                 handler.stats.scan_cnt++;
+-                const float dis = distance_to_code_full(codes);
++                const float dis = distance_to_code_full(code);
+                 idx_t id = store_pairs ? lo_build(list_no, j) : ids[j];
+ 
+                 if (handler.add_result(dis, id)) {
+@@ -422,8 +471,17 @@
+                     nup++;
+                 }
+             }
+-            codes += code_size;
+-        }
++        };
++        scan_selected_rows(
++                list_size,
++                codes,
++                ids,
++                code_size,
++                code_size_base + sizeof(SignBitFactorsWithError),
++                list_no,
++                store_pairs,
++                sel,
++                scan_row);
+ 
+         return nup;
+     }
+@@ -602,20 +660,13 @@
+         FAISS_ASSERT(ex_bits > 0);
+ 
+         size_t nup = 0;
+-        for (size_t j = 0; j < list_size; j++) {
+-            if (sel != nullptr) {
+-                idx_t id = store_pairs ? lo_build(list_no, j) : ids[j];
+-                if (!sel->is_member(id)) {
+-                    codes += code_size;
+-                    continue;
+-                }
+-            }
+-
++        auto scan_row = [&](size_t j) {
++            const uint8_t* code = codes + j * code_size;
+             const auto* base_fac =
+                     reinterpret_cast<const SignBitFactorsWithError*>(
+-                            codes + code_size_base);
++                            code + code_size_base);
+             const float est_distance =
+-                    distance_to_code_1bit_impl(codes, base_fac, code_size_base);
++                    distance_to_code_1bit_impl(code, base_fac, code_size_base);
+ 
+             const bool should_refine = rabitq_utils::should_refine_candidate(
+                     est_distance,
+@@ -625,7 +676,7 @@
+                     keep_max);
+             if (should_refine) {
+                 handler.stats.scan_cnt++;
+-                const float dis = distance_to_code_full(codes);
++                const float dis = distance_to_code_full(code);
+                 idx_t id = store_pairs ? lo_build(list_no, j) : ids[j];
+ 
+                 if (handler.add_result(dis, id)) {
+@@ -633,8 +684,17 @@
+                     nup++;
+                 }
+             }
+-            codes += code_size;
+-        }
++        };
++        scan_selected_rows(
++                list_size,
++                codes,
++                ids,
++                code_size,
++                code_size_base + sizeof(SignBitFactorsWithError),
++                list_no,
++                store_pairs,
++                sel,
++                scan_row);
+ 
+         return nup;
+     }
+diff --git a/faiss/impl/RaBitQuantizerMultiBit.cpp b/faiss/impl/RaBitQuantizerMultiBit.cpp
+--- a/faiss/impl/RaBitQuantizerMultiBit.cpp
++++ b/faiss/impl/RaBitQuantizerMultiBit.cpp
+@@ -16,7 +16,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+-#include <queue>
++#include <limits>
+ #include <vector>
+ 
+ namespace faiss {
+@@ -25,26 +25,37 @@
+ using rabitq_utils::ExtraBitsFactors;
+ using rabitq_utils::SignBitFactorsWithError;
+ 
+-constexpr float kTightStart[9] =
+-        {0.0f, 0.15f, 0.20f, 0.52f, 0.59f, 0.71f, 0.75f, 0.77f, 0.81f};
+-
+-constexpr double kEps = 1e-5;
++// Cosine between o_abs and its code at scale t; o_abs has unit length. levels:
++// room for d values.
++static float code_cosine(
++        const float* o_abs,
++        size_t d,
++        float t,
++        float max_code,
++        float* levels) {
++    for (size_t i = 0; i < d; i++) {
++        const float scaled = t * o_abs[i];
++        const float clipped = scaled < max_code ? scaled : max_code;
++        levels[i] = static_cast<float>(static_cast<int32_t>(clipped)) + 0.5f;
++    }
++    return fvec_inner_product(levels, o_abs, d) /
++            std::sqrt(fvec_norm_L2sqr(levels, d));
++}
+ 
+ /**
+- * Compute optimal scaling factor for ex-bits quantization using priority
+- * queue-based search.
+- *
+- * This function finds the optimal scaling factor 't' that maximizes the
+- * inner product between the normalized quantized vector and the normalized
+- * absolute residual. The algorithm uses a priority queue to efficiently
+- * explore different quantization levels.
++ * Find the scale t at which the codes min(floor(t * o_abs), 2^ex_bits - 1) +
++ * 0.5 point most nearly where the row does.
+  *
++ * faiss goes through every scale at which a code changes, up to d * 2^ex_bits
++ * of them, in a range that misses the best ones for few bits or dimensions. A
++ * few scales are as good: the coordinates of a rotated row are close to
++ * Gaussian, for which the best scale is known, and the cosine is flat near its
++ * maximum.
+  *
+- * @param o_abs Normalized absolute residual vector (must be positive, length
+- * d)
++ * @param o_abs Normalized absolute residual vector (length d)
+  * @param d Dimensionality of the vector
+  * @param nb_bits Number of bits per dimension (2-9)
+- * @return Optimal scaling factor 't'
++ * @return Scaling factor 't'
+  */
+ float compute_optimal_scaling_factor(
+         const float* o_abs,
+@@ -54,87 +65,47 @@
+     FAISS_THROW_IF_NOT_MSG(
+             ex_bits >= 1 && ex_bits <= 8, "ex_bits must be in range [1, 8]");
+ 
+-    const int kNEnum = 10;
+-    const int max_code = (1 << ex_bits) - 1;
++    // Step of the best uniform quantizer of 2^nb_bits levels for N(0, 1).
++    static constexpr float kGaussianStep[10] = {
++            0, 0, 0.9957f, 0.5860f, 0.3352f, 0.1881f, 0.1041f, 0.0569f, 0.0308f, 0.0165f};
++    constexpr int kCoarse = 12;
++    constexpr int kRounds = 2;
+ 
+-    float max_o = *std::max_element(o_abs, o_abs + d);
+-
+-    // Determine search range [t_start, t_end]
+-    float t_end = static_cast<float>(max_code + kNEnum) / max_o;
+-    float t_start = t_end * kTightStart[ex_bits];
+-
+-    std::vector<float> inv_o_abs(d);
+-    for (size_t i = 0; i < d; ++i) {
+-        inv_o_abs[i] = 1.0f / o_abs[i];
++    const float max_code = static_cast<float>((1 << ex_bits) - 1);
++    const float max_o = *std::max_element(o_abs, o_abs + d);
++    if (!(max_o > 0)) { // not a number
++        return 0;
+     }
+ 
+-    std::vector<int> cur_o_bar(d);
+-    float sqr_denominator = static_cast<float>(d) * 0.25f;
+-    float numerator = 0.0f;
+-
+-    for (size_t i = 0; i < d; ++i) {
+-        int cur = static_cast<int>((t_start * o_abs[i]) + kEps);
+-        cur_o_bar[i] = cur;
+-        sqr_denominator += static_cast<float>(cur * cur + cur);
+-        numerator += (cur + 0.5f) * o_abs[i];
+-    }
+-
+-    float inv_sqrt_denom = 1.0f / std::sqrt(sqr_denominator);
+-
+-    // Pair: (next_t, dimension_index)
+-    // Maximum size is d (one entry per dimension), so reserve exactly d
+-    std::vector<std::pair<float, size_t>> pq_storage;
+-    pq_storage.reserve(d);
+-    std::priority_queue<
+-            std::pair<float, size_t>,
+-            std::vector<std::pair<float, size_t>>,
+-            std::greater<>>
+-            next_t(std::greater<>(), std::move(pq_storage));
+-
+-    // Initialize queue with next quantization level for each dimension
+-    for (size_t i = 0; i < d; ++i) {
+-        float t_next = static_cast<float>(cur_o_bar[i] + 1) * inv_o_abs[i];
+-        if (t_next < t_end) {
+-            next_t.emplace(t_next, i);
++    // From the scale that clips no coordinate to twice the Gaussian optimum.
++    const float start = max_code / max_o;
++    const float end = 2 *
++            std::max(start,
++                     std::sqrt(static_cast<float>(d)) / kGaussianStep[nb_bits]);
++    float ratio = std::pow(end / start, 1.0f / (kCoarse - 1));
++    float best = start, best_cosine = 0;
++    std::vector<float> levels(d);
++    auto try_scale = [&](float t) {
++        const float cosine =
++                code_cosine(o_abs, d, t, max_code, levels.data());
++        if (cosine > best_cosine) {
++            best_cosine = cosine;
++            best = t;
+         }
++    };
++    float t = start;
++    for (int i = 0; i < kCoarse; i++, t *= ratio) {
++        try_scale(t);
+     }
+-
+-    float max_ip = 0.0f;
+-    float t = 0.0f;
+-
+-    while (!next_t.empty()) {
+-        float cur_t = next_t.top().first;
+-        size_t update_id = next_t.top().second;
+-        next_t.pop();
+-
+-        cur_o_bar[update_id]++;
+-        int update_o_bar = cur_o_bar[update_id];
+-
+-        float delta = 2.0f * update_o_bar;
+-        sqr_denominator += delta;
+-        numerator += o_abs[update_id];
+-
+-        float old_denom = sqr_denominator - delta;
+-        inv_sqrt_denom = inv_sqrt_denom *
+-                (1.0f - 0.5f * delta / (old_denom + delta * 0.5f));
+-
+-        float cur_ip = numerator * inv_sqrt_denom;
+-
+-        if (cur_ip > max_ip) {
+-            max_ip = cur_ip;
+-            t = cur_t;
+-        }
+-
+-        if (update_o_bar < max_code) {
+-            float t_next =
+-                    static_cast<float>(update_o_bar + 1) * inv_o_abs[update_id];
+-            if (t_next < t_end) {
+-                next_t.emplace(t_next, update_id);
+-            }
++    // Then around the best one, in steps of a third of the last.
++    for (int round = 0; round < kRounds; round++) {
++        ratio = std::cbrt(ratio);
++        const float center = best;
++        for (float f : {1 / (ratio * ratio), 1 / ratio, ratio, ratio * ratio}) {
++            try_scale(center * f);
+         }
+     }
+-
+-    return t;
++    return best;
+ }
+ 
+ /**
+@@ -264,10 +235,25 @@
+     float norm_sqr = fvec_norm_L2sqr(residual, d);
+     float norm = std::sqrt(norm_sqr);
+ 
++    // A row that is not finite, or too long for its squared length, is as far
++    // as can be from every query, as its 1-bit factors have it.
++    const float c_dot_r =
++            metric_type == MetricType::METRIC_INNER_PRODUCT && centroid
++            ? fvec_inner_product(residual, centroid, d)
++            : 0.0f;
++    if (!std::isfinite(norm_sqr) || !std::isfinite(c_dot_r)) {
++        memset(ex_code, 0, (d * ex_bits + 7) / 8);
++        const float inf = std::numeric_limits<float>::infinity();
++        ex_factors.f_add_ex =
++                metric_type == MetricType::METRIC_INNER_PRODUCT ? -inf : inf;
++        ex_factors.f_rescale_ex = 0.0f;
++        return;
++    }
++
+     // Handle degenerate case: residual is (near-)zero, meaning x ≈ centroid.
+     // For both L2 and IP, f_add_ex and f_rescale_ex are trivially zero:
+     //   L2: ||r||² ≈ 0, IP: <c,r> ≈ 0 and ||r||/ipnorm ≈ 0
+-    if (norm < 1e-10f) {
++    if (norm == 0) {
+         size_t code_size = (d * ex_bits + 7) / 8;
+         memset(ex_code, 0, code_size);
+         ex_factors.f_add_ex = 0.0f;
+@@ -296,15 +282,16 @@
+     int max_code = (1 << ex_bits) - 1;
+ 
+     for (size_t i = 0; i < d; i++) {
+-        tmp_code[i] = std::min(static_cast<int>(t * o_abs[i] + kEps), max_code);
++        tmp_code[i] = static_cast<int>(
++                std::min(static_cast<float>(max_code), t * o_abs[i]));
+         // Compute unnormalized inner product
+         ipnorm += (tmp_code[i] + 0.5) * o_abs[i];
+     }
+ 
+     // Step 6: Handle negative dimensions (flip bits)
+-    // For negative residuals, flip all bits: code' = ~code & max_code
++    // For negative or zero residuals, flip all bits: code' = ~code & max_code
+     for (size_t i = 0; i < d; i++) {
+-        if (residual[i] < 0) {
++        if (residual[i] <= 0) {
+             tmp_code[i] = (~tmp_code[i]) & max_code;
+         }
+     }
 diff --git a/faiss/impl/index_read.cpp b/faiss/impl/index_read.cpp
 --- a/faiss/impl/index_read.cpp
 +++ b/faiss/impl/index_read.cpp

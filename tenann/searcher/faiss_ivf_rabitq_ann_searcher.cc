@@ -85,7 +85,8 @@ void FaissIvfRaBitQAnnSearcher::AnnSearch(PrimitiveSeqView query_vector, int64_t
       return;
     }
 
-    const auto params = PrepareIvfParams<faiss::SearchParametersIVF>(search_params_, id_filter);
+    auto params = PrepareIvfParams<faiss::IVFRaBitQSearchParameters>(search_params_, id_filter);
+    params.ivf.qb = static_cast<uint8_t>(search_params_.rabitq_query_bits);
     std::vector<float> x = TransformQuery(query_vector);
     ProbedLists probed;
     const float scale = ProbeLists(&x, search_params_.nprobe, &probed);
@@ -117,7 +118,8 @@ void FaissIvfRaBitQAnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float
     result_distances->clear();
     if (!ivf_->is_trained) return;
 
-    const auto params = PrepareIvfParams<faiss::SearchParametersIVF>(search_params_, id_filter);
+    auto params = PrepareIvfParams<faiss::IVFRaBitQSearchParameters>(search_params_, id_filter);
+    params.ivf.qb = static_cast<uint8_t>(search_params_.rabitq_query_bits);
     std::vector<float> x = TransformQuery(query_vector);
     ProbedLists probed;
     const float scale = ProbeLists(&x, search_params_.nprobe, &probed);
@@ -144,6 +146,13 @@ void FaissIvfRaBitQAnnSearcher::OnSearchParamItemChange(const std::string& key, 
     if (key == FaissIvfRaBitQSearchParams::max_codes_key) {
       search_params_.max_codes = value.get<FaissIvfRaBitQSearchParams::max_codes_type>();
       search_params_.Validate();
+      return;
+    }
+    if (key == FaissIvfRaBitQSearchParams::rabitq_query_bits_key) {
+      auto params = search_params_;
+      params.rabitq_query_bits = value.get<FaissIvfRaBitQSearchParams::rabitq_query_bits_type>();
+      params.Validate();
+      search_params_ = params;
       return;
     }
   } catch (json::exception& e) {
