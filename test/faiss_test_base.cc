@@ -25,7 +25,12 @@
 
 namespace tenann {
 
+void FaissTestBase::TearDown() {
+  DefaultIndexCache::GetGlobalInstance()->SetCapacity(cache_capacity_);
+}
+
 void FaissTestBase::SetUp() {
+  cache_capacity_ = DefaultIndexCache::GetGlobalInstance()->capacity();
   SetVLogLevel(VERBOSE_DEBUG);
 
   meta_.common_params()["dim"] = 128;

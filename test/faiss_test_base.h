@@ -74,7 +74,8 @@ class FaissTestBase : public ::testing::Test {
  protected:
   void SetUp() override;
 
-  void TearDown() override {}
+  // Some tests shrink the cache that all tests of the process share.
+  void TearDown() override;
 
   void InitFaissHnswMeta();
   void InitFaissIvfPqMeta();
@@ -126,6 +127,7 @@ class FaissTestBase : public ::testing::Test {
   std::shared_ptr<IndexBuilder> faiss_hnsw_index_builder_;
   std::shared_ptr<IndexBuilder> faiss_ivf_pq_index_builder_;
   std::shared_ptr<AnnSearcher> ann_searcher_;
+  size_t cache_capacity_ = 0;
 
   // for multi-add
   float* base1_ = nullptr;

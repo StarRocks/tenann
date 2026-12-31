@@ -13,6 +13,7 @@
 #include "tenann/index/index.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <memory>
@@ -21,6 +22,11 @@
 
 #include "faiss/IndexHNSW.h"
 #include "faiss/index_factory.h"
+#include "tenann/builder/index_builder.h"
+#include "tenann/common/seq_view.h"
+#include "tenann/factory/index_factory.h"
+#include "tenann/index/index_reader.h"
+#include "tenann/store/index_meta.h"
 
 namespace tenann {
 
@@ -105,6 +111,71 @@ TEST(IndexMemoryUsage, StillChargesFlatHnswAsFp32) {
   const auto data = RandomVectors(kNumRows, kDim);
   auto flat = BuildHnsw("HNSW8,Flat", data);
   EXPECT_GE(flat->EstimateMemoryUsage(), static_cast<size_t>(kNumRows) * kDim * sizeof(float));
+}
+
+namespace {
+
+constexpr size_t kNlist = 48;
+constexpr size_t kPqM = 16;
+
+// Builds an IVF index, writes it and reads it back: what a cache is charged for.
+IndexRef BuildAndReadIvf(IndexType type, MetricType metric) {
+  IndexMeta meta;
+  meta.SetMetaVersion(0);
+  meta.SetIndexFamily(IndexFamily::kVectorIndex);
+  meta.SetIndexType(type);
+  meta.common_params()["dim"] = kDim;
+  meta.common_params()["is_vector_normed"] = false;
+  meta.common_params()["metric_type"] = metric;
+  meta.index_params()["nlist"] = kNlist;
+  meta.index_params()["nbits"] = 8;
+  if (type == IndexType::kFaissIvfPq) meta.index_params()["M"] = kPqM;
+
+  char path[] = "/tmp/tenann-memory-usage-XXXXXX";
+  const int fd = mkstemp(path);
+  EXPECT_NE(fd, -1);
+  close(fd);
+  auto data = RandomVectors(kNumRows, kDim);
+  ArraySeqView view{.data = reinterpret_cast<uint8_t*>(data.data()),
+                    .dim = kDim,
+                    .size = kNumRows,
+                    .elem_type = PrimitiveType::kFloatType};
+  IndexFactory::CreateBuilderFromMeta(meta)->Open(path).Add({view}).Flush().Close();
+  auto index = IndexFactory::CreateReaderFromMeta(meta)->ReadIndexFile(path);
+  unlink(path);
+  return index;
+}
+
+constexpr size_t kCentroidBytes = kNlist * kDim * sizeof(float);
+// An index object, a few vector headers per list.
+constexpr size_t kObjectBytes = 16 * 1024;
+
+}  // namespace
+
+// The table of distances between coarse and PQ centroids is not in the file and does not depend on
+// the number of rows: with many lists it is most of what a small segment's index takes.
+TEST(IndexMemoryUsage, ChargesIvfPqForItsTablesAndCentroids) {
+  const size_t l2 =
+      BuildAndReadIvf(IndexType::kFaissIvfPq, MetricType::kL2Distance)->EstimateMemoryUsage();
+  const size_t ip =
+      BuildAndReadIvf(IndexType::kFaissIvfPq, MetricType::kInnerProduct)->EstimateMemoryUsage();
+
+  // By inner product there is no such table. Per row: the code, the id and the reconstruction error.
+  const size_t rows = kNumRows * (kPqM + sizeof(int64_t) + sizeof(float));
+  const size_t codebook = 256 * kDim * sizeof(float);
+  EXPECT_GE(ip, rows + kCentroidBytes + codebook);
+  EXPECT_LE(ip, rows + kCentroidBytes + codebook + kObjectBytes);
+
+  // 48 * 16 * 256 floats, for which faiss allocates the next power of two.
+  EXPECT_EQ(l2 - ip, (size_t{1} << 18) * sizeof(float));
+}
+
+TEST(IndexMemoryUsage, ChargesIvfSqForItsCentroids) {
+  const size_t sq =
+      BuildAndReadIvf(IndexType::kFaissIvfSq, MetricType::kL2Distance)->EstimateMemoryUsage();
+  const size_t rows = kNumRows * (kDim + sizeof(int64_t));
+  EXPECT_GE(sq, rows + kCentroidBytes);
+  EXPECT_LE(sq, rows + kCentroidBytes + kObjectBytes);
 }
 
 }  // namespace tenann
