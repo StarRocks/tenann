@@ -172,4 +172,21 @@ TEST(IndexMetaTest, WriteAndRead) {
   EXPECT_EQ(read_index_meta.search_params()["nprobe"], 32);
   EXPECT_EQ(read_index_meta.extra_params()["metric_type"], 1);
 }
+
+// Neither Deserialize(), Read() nor Parse() requires the sections of parameters.
+TEST(IndexMetaTest, ReadsNoParameterFromAMissingSection) {
+  const json content = {{"meta_version", 0},
+                        {"family", IndexFamily::kVectorIndex},
+                        {"type", IndexType::kFaissIvfPq},
+                        {"common", {{"dim", 16}}}};
+  const IndexMeta meta = IndexMeta::Deserialize(json::to_msgpack(content));
+
+  EXPECT_EQ(meta.GetRequiredCommonParam<int>("dim"), 16);
+  EXPECT_FALSE(meta.GetOptionalSearchParam<int>("nprobe").has_value());
+  EXPECT_THROW(meta.GetRequiredIndexParam<int>("nlist"), Error);
+  for (const json* section : {&meta.index_params(), &meta.search_params(), &meta.extra_params(),
+                              &meta.index_writer_options(), &meta.index_reader_options()}) {
+    EXPECT_TRUE(section->is_null());
+  }
+}
 }  // namespace tenann

@@ -42,8 +42,8 @@ void AnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float range, int64_
 void AnnSearcher::RangeSearch(PrimitiveSeqView query_vector, float range, int64_t limit,
                               ResultOrder result_order, std::vector<int64_t>* result_ids,
                               const IdFilter* id_filter) {
-  std::vector<float> distanes;
-  RangeSearch(query_vector, range, limit, result_order, result_ids, &distanes);
+  std::vector<float> distances;
+  RangeSearch(query_vector, range, limit, result_order, result_ids, &distances, id_filter);
 }
 
 const float* AnnSearcher::PrepareCosineQuery(const float* query, size_t dim,

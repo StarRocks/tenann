@@ -47,7 +47,11 @@ class FaissIndexBuilderWithBuffer : public FaissIndexBuilder {
   IndexBuilder& SetFlushThresholdRows(size_t rows) override;
 
  protected:
+  // Keeps the first batch by reference if it outlives the builder, and copies any other. Flush()
+  // reads either the reference or the buffer, so the rows are never in both.
   void Merge(const TypedSliceIterator<float>& input_row_iterator, const idx_t* row_ids);
+  void AppendToBuffer(const TypedSliceIterator<float>& rows, const idx_t* row_ids);
+  void BufferReferencedRows();
   void AddRaw(const TypedSliceIterator<float>& input_row_iterator) override;
   void AddWithRowIds(const TypedSliceIterator<float>& input_row_iterator, const idx_t* row_ids) override;
   void AddWithRowIdsAndNullFlags(const TypedSliceIterator<float>& input_row_iterator, const idx_t* row_ids,
