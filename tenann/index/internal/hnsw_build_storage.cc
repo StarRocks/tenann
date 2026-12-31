@@ -362,9 +362,9 @@ void RowExtremes(const float* x, size_t d, float* low, float* high) {
 
 // The 8-bit range of a batch: the least and the largest value of its rows, each row multiplied by
 // what |factor| gives for it. No row is clipped, however far out: a clipped row seems close to rows
-// it is far from, and draws the links of the whole graph. Where a few rows stretch the range until
-// the others have only a few codes left, CodesTooCoarse() ends the 8-bit build. Returns false if
-// the rows hold no finite value.
+// it is far from, and draws the links of the whole graph. Where a few rows, or one value of every
+// row, stretch the range until the rest has only a few codes left, CodesTooCoarse() ends the 8-bit
+// build. Returns false if the rows hold no finite value.
 template <class Factor>
 bool BatchRange(const float* x, size_t rows, size_t d, Factor factor, float* lo, float* hi) {
   float mn = std::numeric_limits<float>::infinity(), mx = -std::numeric_limits<float>::infinity();
@@ -581,11 +581,10 @@ bool L2U8WithLevel(const char* level, const uint8_t* q, const uint8_t* const* y,
 }  // namespace hnsw_build_internal
 
 HnswBuildStorage::HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric,
-                                   MemoryAccountantPtr accountant, bool int8_build, bool normalized)
+                                   MemoryAccountantPtr accountant, bool int8_build)
     : faiss::IndexFlat(d, metric),
       accountant_(std::move(accountant)),
-      int8_stride_(d + (metric == faiss::METRIC_INNER_PRODUCT ? sizeof(float) : 0)),
-      normalized_(normalized) {
+      int8_stride_(d + (metric == faiss::METRIC_INNER_PRODUCT ? sizeof(float) : 0)) {
   int8_on_ = int8_build && (metric == faiss::METRIC_L2 || metric == faiss::METRIC_INNER_PRODUCT) &&
              HasInt8Kernel();
 }
@@ -762,7 +761,7 @@ void HnswBuildStorage::Encode(size_t from, size_t to) {
   if (!EncodeRows(from, to)) {
     T_LOG(WARNING) << "HNSW build: a row holds a non-finite value, building with float distances";
     DropInt8();
-  } else if ((!normalized_ || inner_product) && CodesTooCoarse(to)) {
+  } else if (CodesTooCoarse(to)) {
     T_LOG(INFO) << "HNSW build: 8-bit codes can't tell the rows apart, building with float "
                    "distances";
     DropInt8();
@@ -778,23 +777,43 @@ float HnswBuildStorage::EncodeFactor(size_t row) const {
 
 bool HnswBuildStorage::CodesTooCoarse(size_t rows) const {
   // Few rows can be close together by chance; a later batch asks again.
-  constexpr size_t kMinRows = 1000, kPairs = 1024;
+  constexpr size_t kMinRows = 1000, kQueries = 64, kCandidates = 2048;
   // Rounding leaves the squared distance of two rows D code steps apart off by about 0.8 / D of
-  // itself. Near neighbors are several times closer than rows drawn at random, so half of the
-  // random pairs must be at least this many steps apart: 2.5% off, 10% for rows 4 times closer.
-  constexpr int64_t kMinSteps = 32;
+  // itself, and the graph is made of near rows. So near rows are what has to be this many steps
+  // apart, 5% off: rows drawn at random say nothing about them where one value has a much wider
+  // range than the others, which then share a code or two.
+  constexpr int64_t kMinSteps = 16;
   if (rows < kMinRows) return false;
   const Kernels& kernels = GetKernels();
   std::mt19937_64 rng(rows);  // the same rows get the same answer
-  size_t pairs = 0, close = 0;
-  for (size_t i = 0; i < kPairs; i++) {
-    const size_t a = rng() % rows, b = rng() % rows;
-    if (memcmp(xb() + a * d, xb() + b * d, code_size) == 0) continue;  // repeated rows say nothing
-    pairs++;
-    close +=
-        kernels.one(int8_ + a * int8_stride_, int8_ + b * int8_stride_, d) < kMinSteps * kMinSteps;
+  size_t candidates[kCandidates];
+  for (size_t& c : candidates) c = rng() % rows;
+  size_t queries = 0, close = 0;
+  for (size_t i = 0; i < kQueries; i++) {
+    const size_t q = rng() % rows;
+    int64_t nearest = std::numeric_limits<int64_t>::max();
+    for (size_t c : candidates) {
+      const int64_t dis = kernels.one(int8_ + q * int8_stride_, int8_ + c * int8_stride_, d);
+      if (dis >= nearest) continue;
+      if (dis == 0 && SameEncodedRow(q, c)) continue;  // repeated rows say nothing
+      nearest = dis;
+    }
+    if (nearest == std::numeric_limits<int64_t>::max()) continue;
+    queries++;
+    close += nearest < kMinSteps * kMinSteps;
   }
-  return close * 2 > pairs;
+  return close * 2 > queries;
+}
+
+bool HnswBuildStorage::SameEncodedRow(size_t a, size_t b) const {
+  const float *x = xb() + a * d, *y = xb() + b * d;
+  if (metric_type != faiss::METRIC_INNER_PRODUCT) return memcmp(x, y, code_size) == 0;
+  // Directions: two that come from rows of different lengths differ by rounding.
+  const float fx = EncodeFactor(a), fy = EncodeFactor(b);
+  for (size_t i = 0; i < static_cast<size_t>(d); i++) {
+    if (std::abs(x[i] * fx - y[i] * fy) > 1e-6f) return false;
+  }
+  return true;
 }
 
 bool HnswBuildStorage::EncodeRows(size_t from, size_t to) {

@@ -411,8 +411,7 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductsKeepTheLengths) {
     for (size_t i = 1; i < 1000; i++) {
       for (uint32_t j = 0; j < dim; j++) data[(1000 + i) * dim + j] = 10 * data[i * dim + j];
     }
-    HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true,
-                             /*normalized=*/false);
+    HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true);
     storage.add(n, data.data());
     std::unique_ptr<faiss::DistanceComputer> dis(storage.get_distance_computer());
     ASSERT_TRUE(storage.int8_used());
@@ -528,8 +527,7 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductRangeWidensForLaterBatches) {
     const float norm = std::sqrt(faiss::fvec_norm_L2sqr(x, dim));
     for (uint32_t j = 0; j < dim; j++) x[j] *= length / norm;
   }
-  HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true,
-                           /*normalized=*/false);
+  HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true);
   const auto length = [&](size_t i) {
     return std::sqrt(faiss::fvec_norm_L2sqr(&data[i * dim], dim));
   };
@@ -684,6 +682,48 @@ TEST_F(HnswBuildStorageTest, Int8BuildGivesWayWhenItsCodesAreTooCoarse) {
   }
 }
 
+// One value of every row has a range far wider than the others: rows drawn at random are many code
+// steps apart by it, but near rows, which only the other values tell apart, encode alike. The build
+// goes on with float distances, also for the directions of such rows, which are close together.
+TEST_F(HnswBuildStorageTest, Int8BuildGivesWayToOneWideValue) {
+  if (!HnswBuildStorage::Int8BuildSupported()) {
+    GTEST_SKIP() << "this CPU has no 8-bit distance kernel, so the build stays float";
+  }
+  struct Case {
+    MetricType metric;
+    const char* cosine_backend = "l2";
+  };
+  const uint32_t dim = 32;
+  const size_t n = 20000, k = 10;
+  auto data = ManifoldVectors(n, dim, 5, 95);
+  auto queries = ManifoldVectors(200, dim, 5, 96);
+  std::mt19937 rng(97);
+  std::uniform_real_distribution<float> wide(1000.0f, 5000.0f);
+  for (auto* v : {&data, &queries}) {
+    for (size_t i = 0; i < v->size(); i += dim) (*v)[i] = wide(rng);
+  }
+  for (Case c : {Case{MetricType::kL2Distance}, Case{MetricType::kCosineSimilarity},
+                 Case{MetricType::kCosineSimilarity, "inner_product"},
+                 Case{MetricType::kInnerProduct}}) {
+    SCOPED_TRACE(std::to_string(static_cast<int>(c.metric)) + " " + c.cosine_backend);
+    const bool cosine = c.metric == MetricType::kCosineSimilarity;
+    auto truth =
+        ExactTopK(data, queries, dim, k, cosine, nullptr, c.metric == MetricType::kInnerProduct);
+    float recall[2];
+    for (int int8 = 0; int8 < 2; int8++) {
+      auto meta = MakeMeta(dim, c.metric, int8 == 1);
+      meta.index_writer_options()["cosine_backend"] = c.cosine_backend;
+      auto path = TempPath("wide");
+      EXPECT_FALSE(Build(meta, data, dim, 8000, path)) << "8-bit distances used";
+      recall[int8] = Recall(meta, path, queries, dim, k, truth);
+      std::remove(path.c_str());
+    }
+    EXPECT_GE(recall[1], recall[0] - 0.05f) << "float " << recall[0] << " int8 " << recall[1];
+    printf("one wide value, metric %d %s: recall@10 float build %.4f, int8 build %.4f\n",
+           static_cast<int>(c.metric), c.cosine_backend, recall[0], recall[1]);
+  }
+}
+
 // Values so small that the square of a code step is no normal float: the build distances must
 // still tell near rows from far ones.
 TEST_F(HnswBuildStorageTest, Int8BuildWorksOnTinyValues) {
@@ -751,8 +791,7 @@ TEST_F(HnswBuildStorageTest, Int8InnerProductBuildFallsBackOnNonFinite) {
     SCOPED_TRACE(bad);
     auto data = ManifoldVectors(n, dim, 5, 61);
     std::fill_n(&data[1500 * dim], dim, bad);
-    HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true,
-                             /*normalized=*/false);
+    HnswBuildStorage storage(dim, faiss::METRIC_INNER_PRODUCT, nullptr, /*int8_build=*/true);
     storage.add(1000, data.data());
     std::unique_ptr<faiss::DistanceComputer> before(storage.get_distance_computer());
     before->set_query(storage.get_xb());
@@ -929,7 +968,7 @@ TEST_F(HnswBuildStorageTest, StorageTrimmedAfterBuild) {
     SCOPED_TRACE(mapped ? "mapped" : "heap");
     auto accountant = std::make_shared<CountingAccountant>();
     HnswBuildStorage storage(dim, faiss::METRIC_L2, mapped ? accountant : nullptr,
-                             /*int8_build=*/false, /*normalized=*/false);
+                             /*int8_build=*/false);
     for (size_t i = 0; i < n; i++) memcpy(storage.StageRow(), data.data() + i * dim, dim * 4);
     storage.add(n, storage.staged_data());
     EXPECT_GT(storage.capacity(), n);
@@ -957,8 +996,7 @@ TEST_F(HnswBuildStorageTest, StorageTrimmedAfterBuild) {
 TEST_F(HnswBuildStorageTest, InPlaceResizeThrows) {
   const uint32_t dim = 8;
   auto data = ClusteredVectors(100, dim, 3);
-  HnswBuildStorage storage(dim, faiss::METRIC_L2, nullptr, /*int8_build=*/false,
-                           /*normalized=*/false);
+  HnswBuildStorage storage(dim, faiss::METRIC_L2, nullptr, /*int8_build=*/false);
   storage.add(100, data.data());
   faiss::IDSelectorRange first(0, 1);
   EXPECT_THROW(storage.remove_ids(first), faiss::FaissException);

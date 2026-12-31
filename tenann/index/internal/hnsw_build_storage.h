@@ -45,10 +45,8 @@ namespace tenann {
 /// (faiss::clone_index) must not outlive it. Read it back from its serialized form instead.
 class HnswBuildStorage : public faiss::IndexFlat {
  public:
-  /// |normalized|: the rows have length 1, so under L2 no few of them can stretch the 8-bit range
-  /// until its codes are too coarse for the others, and the build does not check for it.
   HnswBuildStorage(faiss::idx_t d, faiss::MetricType metric, MemoryAccountantPtr accountant,
-                   bool int8_build, bool normalized);
+                   bool int8_build);
   ~HnswBuildStorage() override;
 
   T_FORBID_COPY_AND_ASSIGN(HnswBuildStorage);
@@ -92,8 +90,11 @@ class HnswBuildStorage : public faiss::IndexFlat {
   // What a row is multiplied by before it is encoded: the inverse of its length for inner product,
   // whose codes are of directions, and 1 for L2.
   float EncodeFactor(size_t row) const;
-  // Whether the codes of the first |rows| rows leave most pairs of them only a few steps apart.
+  // Whether the codes of the first |rows| rows leave most of them only a few steps from the nearest
+  // of the others.
   bool CodesTooCoarse(size_t rows) const;
+  // Whether two rows are the same in what is encoded of them: for inner product their directions.
+  bool SameEncodedRow(size_t a, size_t b) const;
   // Returns false if a value in the rows is not finite.
   bool EncodeRows(size_t from, size_t to);
   void FreeRows() noexcept;
@@ -107,7 +108,6 @@ class HnswBuildStorage : public faiss::IndexFlat {
   size_t capacity_ = 0;
   size_t int8_capacity_ = 0;  // tracked apart from capacity_: the blocks grow one after the other
   faiss::idx_t num_staged_ = 0;
-  bool normalized_ = false;
   bool has_range_ = false;
   float lo_ = 0;
   float scale_ = 1;  // code = round((x - lo_) * scale_)
