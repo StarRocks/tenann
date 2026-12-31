@@ -32,8 +32,7 @@ class FaissIvfSqAnnSearcher final : public AnnSearcher {
   T_FORBID_MOVE(FaissIvfSqAnnSearcher);
   T_FORBID_COPY_AND_ASSIGN(FaissIvfSqAnnSearcher);
 
-  void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
-                 const IdFilter* id_filter = nullptr) override;
+  using AnnSearcher::AnnSearch;
 
   void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
                  uint8_t* result_distances, const IdFilter* id_filter = nullptr) override;
@@ -45,7 +44,7 @@ class FaissIvfSqAnnSearcher final : public AnnSearcher {
 
  protected:
   void OnSearchParamItemChange(const std::string& key, const json& value) override;
-  void OnSearchParamsChange(const json& value) override;
+
   void OnIndexLoaded() override;
 
  private:

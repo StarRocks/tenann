@@ -105,7 +105,11 @@ class Searcher {
  protected:
   virtual void OnSearchParamItemChange(const std::string& key, const json& value) = 0;
 
-  virtual void OnSearchParamsChange(const json& value) = 0;
+  virtual void OnSearchParamsChange(const json& value) {
+    for (auto it = value.begin(); it != value.end(); ++it) {
+      OnSearchParamItemChange(it.key(), it.value());
+    }
+  }
 
   virtual void OnIndexLoaded(){};
 

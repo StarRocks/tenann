@@ -33,9 +33,7 @@ class FaissIvfPqAnnSearcher : public AnnSearcher {
   T_FORBID_MOVE(FaissIvfPqAnnSearcher);
   T_FORBID_COPY_AND_ASSIGN(FaissIvfPqAnnSearcher);
 
-  /// ANN search interface, returns only the IDs of k nearest neighbors
-  void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_id,
-                 const IdFilter* id_filter = nullptr) override;
+  using AnnSearcher::AnnSearch;
 
   void AnnSearch(PrimitiveSeqView query_vector, int64_t k, int64_t* result_ids,
                  uint8_t* result_distances, const IdFilter* id_filter = nullptr) override;
@@ -47,7 +45,7 @@ class FaissIvfPqAnnSearcher : public AnnSearcher {
 
  protected:
   void OnSearchParamItemChange(const std::string& key, const json& value) override;
-  void OnSearchParamsChange(const json& value) override;
+
   void OnIndexLoaded() override;
 
  private:
