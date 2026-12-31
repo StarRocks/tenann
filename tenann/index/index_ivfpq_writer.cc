@@ -34,7 +34,7 @@ namespace tenann {
 
 IndexIvfPqWriter::~IndexIvfPqWriter() = default;
 
-void write_index_header(const faiss::Index* idx, faiss::IOWriter* f) {
+static void write_index_header(const faiss::Index* idx, faiss::IOWriter* f) {
   WRITE1(idx->d);
   WRITE1(idx->ntotal);
   faiss::idx_t dummy = 1 << 20;
@@ -80,19 +80,21 @@ void IndexIvfPqWriter::WriteIndexFile(IndexRef index, const std::string& path) {
   }
 }
 
+// faiss' index, followed by the fields IndexIvfPq adds to it.
+static void WriteIvfPq(const IndexIvfPq* index, faiss::IOWriter* f) {
+  faiss::write_index(index, f);
+  WRITE1(index->range_search_confidence);
+  size_t num_invlists = index->reconstruction_errors.size();
+  WRITE1(num_invlists);
+  for (const auto& errors : index->reconstruction_errors) {
+    WRITEVECTOR(errors);
+  }
+}
+
 void IndexIvfPqWriter::WriteIndexContent(const faiss::Index* faiss_index, faiss::IOWriter* f) {
-  if (const IndexIvfPq* index_ivfpq = dynamic_cast<const IndexIvfPq*>(faiss_index)) {
-    faiss::write_index(index_ivfpq, f);
-    // write range_search_confidence
-    WRITE1(index_ivfpq->range_search_confidence);
-    // write reconstruction errors
-    size_t vec_size = index_ivfpq->reconstruction_errors.size();
-    WRITE1(vec_size);
-    for (const auto& sub_vec : index_ivfpq->reconstruction_errors) {
-      WRITEVECTOR(sub_vec);
-    }
-  } else if (const faiss::IndexPreTransform* ixpt =
-                 dynamic_cast<const faiss::IndexPreTransform*>(faiss_index)) {
+  if (const auto* index_ivfpq = dynamic_cast<const IndexIvfPq*>(faiss_index)) {
+    WriteIvfPq(index_ivfpq, f);
+  } else if (const auto* ixpt = dynamic_cast<const faiss::IndexPreTransform*>(faiss_index)) {
     uint32_t h = faiss::fourcc("IxPT");
     WRITE1(h);
     write_index_header(ixpt, f);
@@ -101,15 +103,7 @@ void IndexIvfPqWriter::WriteIndexContent(const faiss::Index* faiss_index, faiss:
     for (int i = 0; i < nt; i++) {
       write_VectorTransform(ixpt->chain[i], f);
     }
-    const IndexIvfPq* index_ivfpq = dynamic_cast<const IndexIvfPq*>(ixpt->index);
-    faiss::write_index(index_ivfpq, f);
-    WRITE1(index_ivfpq->range_search_confidence);
-    // write reconstruction errors
-    size_t vec_size = index_ivfpq->reconstruction_errors.size();
-    WRITE1(vec_size);
-    for (const auto& sub_vec : index_ivfpq->reconstruction_errors) {
-      WRITEVECTOR(sub_vec);
-    }
+    WriteIvfPq(dynamic_cast<const IndexIvfPq*>(ixpt->index), f);
   } else {
     faiss::write_index(faiss_index, f);
     T_LOG(INFO) << "Unknow index to writer. using faiss::write_index()";

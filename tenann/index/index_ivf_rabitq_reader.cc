@@ -19,21 +19,20 @@
 
 #include "tenann/index/index_ivf_rabitq_reader.h"
 
-#include <algorithm>
-#include <cerrno>
-#include <cstdio>
-#include <cstring>
+#include <memory>
 
-#include "faiss/Index.h"
-#include "faiss/impl/FaissException.h"
+#include "faiss/IndexIVFRaBitQ.h"
+#include "faiss/IndexPreTransform.h"
+#include "faiss/impl/FaissAssert.h"
+#include "faiss/impl/index_read_utils.h"
 #include "faiss/impl/io.h"
-#include "tenann/common/logging.h"
-#include "tenann/index/faiss_io_reader_adapter.h"
-#include "tenann/index/index_ivfpq_reader.h"
-#include "tenann/util/defer.h"
-#include "tenann/util/stop_watch.h"
+#include "faiss/impl/io_macros.h"
+#include "tenann/index/internal/ivf_read_util.h"
 
 namespace tenann {
+
+using faiss::fourcc;
+using faiss::fourcc_inv_printable;
 
 IndexIvfRaBitQReader::~IndexIvfRaBitQReader() = default;
 
@@ -42,42 +41,50 @@ IndexRef IndexIvfRaBitQReader::ReadIndexFile(const std::string& path) {
     return FaissIndexReader::ReadIndexFile(path);
   }
 
-  auto make_index = [](faiss::Index* index) {
-    return std::make_shared<Index>(index, IndexType::kFaissIvfRaBitQ,
-                                   [](void* p) { delete static_cast<faiss::Index*>(p); });
-  };
-  MonotonicStopWatch total_sw;
-  total_sw.start();
-  try {
-    if (file_reader_) {
-      FaissIOReaderAdapter reader(file_reader_);
-      faiss::Index* index =
-          faiss::read_ivf_rabitq_with_block_cache(&reader, index_cache(), file_reader_);
-      total_sw.stop();
-      // Clamped: per-call stopwatch overhead can put the I/O time slightly above the total.
-      const int64_t total_ns = static_cast<int64_t>(total_sw.elapsed_time());
-      const int64_t io_ns = static_cast<int64_t>(reader.io_time_ns());
-      read_timing_stats_.read_file_ns += io_ns;
-      read_timing_stats_.init_index_ns += std::max<int64_t>(0, total_ns - io_ns);
-      return make_index(index);
-    }
+  auto read = [this](faiss::IOReader* f, int64_t*) -> std::unique_ptr<faiss::Index> {
+    // The transform chain: an IVF-RaBitQ index always has its rotation in one.
+    uint32_t h;
+    READ1(h);
+    FAISS_THROW_IF_NOT_FMT(h == fourcc("IxPT"),
+                           "an IVF-RaBitQ index starts with its transform chain (IxPT), got %s",
+                           fourcc_inv_printable(h).c_str());
+    auto index = ReadTransformChain(f);
+    FAISS_THROW_IF_NOT_FMT(!index->chain.empty(), "invalid transform chain length %zu",
+                           index->chain.size());
 
-    FILE* file = fopen(path.c_str(), "rb");
-    Defer defer([file]() {
-      if (file != nullptr) fclose(file);
-    });
-    T_LOG_IF(ERROR, file == nullptr)
-        << "could not open [" << path << "] for reading: " << strerror(errno);
-    faiss::FileIOReader reader(file);
-    reader.name = path;
-    faiss::Index* index = faiss::read_ivf_rabitq_with_block_cache(&reader, index_cache(), nullptr);
-    total_sw.stop();
-    read_timing_stats_.read_file_ns += static_cast<int64_t>(total_sw.elapsed_time());
-    return make_index(index);
-  } catch (faiss::FaissException& e) {
-    T_LOG(ERROR) << e.what();
-  }
-  return nullptr;
+    // The IndexIVFRaBitQ, read as faiss reads it, except for its inverted lists.
+    READ1(h);
+    FAISS_THROW_IF_NOT_FMT(h == fourcc("Iwrq") || h == fourcc("Iwrr"),
+                           "expected an IndexIVFRaBitQ (Iwrq or Iwrr), got %s",
+                           fourcc_inv_printable(h).c_str());
+    auto ivrq = std::make_unique<faiss::IndexIVFRaBitQ>();
+    faiss::read_ivf_header(ivrq.get(), f);
+    READ1(ivrq->rabitq.d);
+    READ1(ivrq->rabitq.code_size);
+    int metric_type;
+    READ1(metric_type);
+    ivrq->rabitq.metric_type = static_cast<faiss::MetricType>(metric_type);
+    if (h == fourcc("Iwrr")) {
+      READ1(ivrq->rabitq.nb_bits);
+    } else {
+      ivrq->rabitq.nb_bits = 1;
+    }
+    FAISS_THROW_IF_NOT_FMT(ivrq->rabitq.d == static_cast<size_t>(ivrq->d),
+                           "RaBitQuantizer dimension mismatch: rabitq.d=%zu vs index d=%d",
+                           ivrq->rabitq.d, ivrq->d);
+    READ1(ivrq->code_size);
+    READ1_BOOL(ivrq->by_residual);
+    READ1(ivrq->qb);
+    FAISS_THROW_IF_NOT_FMT(ivrq->qb <= 8, "invalid RaBitQ qb=%d (must be in [0, 8])", ivrq->qb);
+    ivrq->rabitq.code_size = ivrq->rabitq.compute_code_size(ivrq->d, ivrq->rabitq.nb_bits);
+    ivrq->code_size = ivrq->rabitq.code_size;
+    // The lists hold, per list, the codes and then the row ids, whatever the code format is; the
+    // block cache only needs the code size.
+    OpenInvertedListsThroughCache(ivrq.get(), f, index_cache(), file_reader_);
+    index->index = ivrq.release();
+    return index;
+  };
+  return ReadIndexWith(path, file_reader_, IndexType::kFaissIvfRaBitQ, &read_timing_stats_, read);
 }
 
 }  // namespace tenann

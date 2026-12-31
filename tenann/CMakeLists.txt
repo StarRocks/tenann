@@ -49,7 +49,9 @@ set(TENANN_SRC
     index/internal/pipnn/int8_rows_dotprod.cc
     index/internal/pipnn/partition.cc
     index/internal/pipnn/pipnn_graph.cc
+    index/internal/block_cache_inverted_lists.cc
     index/internal/index_ivfpq.cc
+    index/internal/ivf_read_util.cc
     index/internal/emeans.cc
     index/internal/ivf_training.cc
     index/internal/parallel_flat.cc
