@@ -124,7 +124,7 @@ IndexRef FaissHnswIndexBuilder::InitIndex() {
                               common_params_.is_vector_normed);
       auto build_storage = std::make_unique<HnswBuildStorage>(
           common_params_.dim, faiss_metric, memory_accountant_,
-          index_writer_options_.hnsw_int8_build && !quantizer_->BuildsGraphOnCodes(), unit_rows_);
+          index_writer_options_.hnsw_int8_build && !quantizer_->BuildsGraphOnCodes());
       untrained_storage_.reset(index_hnsw->storage);
       build_storage_ = build_storage.release();
       index_hnsw->storage = build_storage_;
